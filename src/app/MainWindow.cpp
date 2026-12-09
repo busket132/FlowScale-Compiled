@@ -156,6 +156,35 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
 
+    case WM_DPICHANGED: {
+        // Keep the window and every child control in the same physical-pixel
+        // coordinate space when moving between monitors with different DPI.
+        const UINT newDpi = HIWORD(wp) ? HIWORD(wp) : LOWORD(wp);
+        dpi_ = newDpi ? newDpi : 96;
+
+        const RECT* suggested = reinterpret_cast<const RECT*>(lp);
+        if (suggested) {
+            SetWindowPos(h, nullptr,
+                         suggested->left, suggested->top,
+                         suggested->right - suggested->left,
+                         suggested->bottom - suggested->top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+
+        D2DCreateDpiResources();
+
+        // Existing native controls keep the old HFONT until explicitly updated.
+        const int controlIds[] = { IDC_TARGET, IDC_ALGO, IDC_FGMODE, IDC_QUAL, IDC_FPS_CAP };
+        for (int id : controlIds) {
+            if (HWND control = GetDlgItem(h, id))
+                SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(gfont_), TRUE);
+        }
+
+        Layout();
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    }
+
     case WM_SIZE: {
         if (wp == SIZE_MINIMIZED) return 0;
 
@@ -301,6 +330,8 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         KillTimer(h, kTimerCount);
         UnregisterHotKey(h, 1); UnregisterHotKey(h, 2); UnregisterHotKey(h, 3);
         Engine::I().Stop();
+        if (gfont_) { DeleteObject(gfont_); gfont_ = nullptr; }
+        if (gdiPanelBrush_) { DeleteObject(gdiPanelBrush_); gdiPanelBrush_ = nullptr; }
         PostQuitMessage(0);
         return 0;
     }
@@ -315,6 +346,13 @@ void MainWindow::D2DInit() {
                                       reinterpret_cast<IUnknown**>(dwrite_.GetAddressOf())),
                   "DWriteCreateFactory");
 
+    D2DCreateDpiResources();
+}
+
+void MainWindow::D2DCreateDpiResources() {
+    // All layout coordinates are converted to physical pixels by Dp()/Dpf().
+    // The D2D render target is pinned to 96 DPI, so one D2D unit equals one
+    // physical pixel and native child HWNDs line up with the painted UI.
     auto mk = [&](float px, DWRITE_FONT_WEIGHT w, DWRITE_TEXT_ALIGNMENT ta,
                   DWRITE_PARAGRAPH_ALIGNMENT pa) {
         CPtr<IDWriteTextFormat> f;
@@ -342,11 +380,16 @@ void MainWindow::D2DInit() {
     fCount_   = mk(22.f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER,
                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-    // GDI side: font + dark background brush for the native combo/edit.
+    // GDI font for native controls must be recreated at the new monitor DPI.
+    if (gfont_) {
+        DeleteObject(gfont_);
+        gfont_ = nullptr;
+    }
     gfont_ = CreateFontW(-int(Dp(13)), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                          DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                          CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    gdiPanelBrush_ = CreateSolidBrush(pal::Panel);
+    if (!gdiPanelBrush_)
+        gdiPanelBrush_ = CreateSolidBrush(pal::Panel);
 }
 
 void MainWindow::RTEnsure() {
@@ -358,6 +401,11 @@ void MainWindow::RTEnsure() {
                                                D2D1::HwndRenderTargetProperties(hwnd_, size),
                                                rt_.GetAddressOf()),
                   "CreateHwndRenderTarget");
+
+    // Dp()/Dpf() already convert all layout values to physical pixels.
+    // Leaving the HWND render target at the monitor's DPI would scale those
+    // coordinates a second time and misalign D2D artwork with native controls.
+    rt_->SetDpi(96.0f, 96.0f);
     brushCache_.clear();
 }
 

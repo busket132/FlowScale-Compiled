@@ -41,7 +41,8 @@ private:
     };
 
     // ---- D2D ----
-    void    D2DInit();                                   // factories + text formats
+    void    D2DInit();                                   // factories + initial resources
+    void    D2DCreateDpiResources();                       // DWrite formats + DPI-sized GDI font
     void    RTEnsure();                                  // (re)create hwnd render target
     void    RTPaint();
     void    PaintSidebar();
