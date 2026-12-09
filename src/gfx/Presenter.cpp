@@ -132,9 +132,15 @@ bool Presenter::CreateSwapchain(bool tryHdr) {
         const HRESULT latencyHr = swap2_->SetMaximumFrameLatency(1);
         if (FAILED(latencyHr))
             LOGW("SetMaximumFrameLatency(1) failed: 0x%08lX", (unsigned long)latencyHr);
-        waitable_ = swap2_->GetFrameLatencyWaitableObject();
-        if (!waitable_)
-            LOGW("Frame-latency waitable handle unavailable; using present-mode pacing");
+        
+        // DISABLED: Frame-latency waitable can cause WAIT_TIMEOUT on some systems
+        // especially with dynamic power management (RTX 3070 laptop).
+        // This results in Present calls being skipped, creating perceived frame drops.
+        // Using VSync alone is more reliable for consistent frame delivery.
+        // waitable_ = swap2_->GetFrameLatencyWaitableObject();
+        waitable_ = nullptr;  // Always disable waitable
+        
+        LOGI("Frame-latency waitable disabled; using VSync for frame pacing");
     } else {
         LOGW("IDXGISwapChain2 unavailable; frame-latency waitable object disabled");
     }
