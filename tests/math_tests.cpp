@@ -164,6 +164,19 @@ static void TestPacerMonotonicAndBounded() {
 }
 
 // --------------------------------------------------------------- flow math --
+static void TestMatchConfidenceRejectsAmbiguousPatches() {
+    // Uniform/flat regions must not receive arbitrary motion vectors.
+    CHECK(Near(fs::flow::MatchConfidence(0.0f, 0.0f, 0.0f), 0.0f));
+    CHECK(Near(fs::flow::MatchConfidence(0.1f, 0.1f, 0.08f), 0.0f));
+
+    // A textured patch with a clearly better match should be trusted.
+    const float confident = fs::flow::MatchConfidence(0.1f, 0.6f, 0.08f);
+    CHECK(confident > 0.8f && confident <= 1.0f);
+
+    // Poor photometric match is rejected even when the winner is unique.
+    CHECK(Near(fs::flow::MatchConfidence(3.0f, 4.0f, 0.08f), 0.0f));
+}
+
 static void TestParabolaSubPixel() {
     CHECK(Near(fs::flow::ParabolaSubPixel(2.0f, 1.0f, 2.0f), 0.0f));
     // Parabola through (-1,3),(0,1),(1,2): vertex at x = 1/6 (slightly right).
@@ -250,6 +263,7 @@ int main() {
     TestPacerRejectsDuplicateAndOutOfOrderTimestamps();
     TestPacerLargeGapResetsToCurrent();
     TestPacerMonotonicAndBounded();
+    TestMatchConfidenceRejectsAmbiguousPatches();
     TestParabolaSubPixel();
     TestBilinearSample();
     TestSad();

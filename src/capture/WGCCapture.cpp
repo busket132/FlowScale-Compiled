@@ -77,6 +77,8 @@ bool WgcAvailable() {
 
 bool WGCCapture::Start(Device& dev, HWND hwnd) {
     try {
+        framesArrived_.store(0, std::memory_order_relaxed);
+        framesDropped_.store(0, std::memory_order_relaxed);
         ctx_ = dev.Ctx();
         item_ = nullptr;
         auto* interop = CaptureInterop();
@@ -95,21 +97,22 @@ bool WGCCapture::Start(Device& dev, HWND hwnd) {
                                                                2, size);
         // TypedEventHandler<FramePool, IInspectable> — the handler must accept both args.
         arrived_ = pool_.FrameArrived(winrt::auto_revoke, [this](auto&& sender, auto&&) {
-            auto frame = sender.TryGetNextFrame();
-            if (!frame) return;
-            {
-                std::lock_guard<std::mutex> g(pendingMtx_);
-                pending_ = frame;                    // refcounted copy; MTA process-wide
+            auto storeNewest = [this](const Direct3D11CaptureFrame& frame) {
+                if (!frame) return;
+                framesArrived_.fetch_add(1, std::memory_order_relaxed);
                 const auto qpcTime = frame.SystemRelativeTime().count();
-                pendingTime_ = qpcTime > 0 ? static_cast<double>(qpcTime) / 10'000'000.0 : Timer::Now();
-            }
-            // Drain older frames so latency stays at exactly one capture frame.
-            while (auto older = sender.TryGetNextFrame()) {
+                const double timestamp = qpcTime > 0
+                    ? static_cast<double>(qpcTime) / 10'000'000.0 : Timer::Now();
                 std::lock_guard<std::mutex> g(pendingMtx_);
-                pending_ = older;
-                const auto qpcTime = older.SystemRelativeTime().count();
-                pendingTime_ = qpcTime > 0 ? static_cast<double>(qpcTime) / 10'000'000.0 : Timer::Now();
-            }
+                if (pending_) framesDropped_.fetch_add(1, std::memory_order_relaxed);
+                pending_ = frame;  // keep only the newest frame for low latency
+                pendingTime_ = timestamp;
+            };
+
+            storeNewest(sender.TryGetNextFrame());
+            // The pool may contain several queued frames. Count each one and
+            // retain the newest; every overwritten pending frame is a drop.
+            while (auto newer = sender.TryGetNextFrame()) storeNewest(newer);
         });
 
         closedRevoker_ = item_.Closed(winrt::auto_revoke, [this](auto&&, auto&&) {

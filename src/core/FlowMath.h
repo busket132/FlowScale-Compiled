@@ -39,6 +39,17 @@ inline float Sad8x8(const std::vector<float>& a, const std::vector<float>& b,
     return sum / 64.0f;
 }
 
+
+// Confidence for a block-matching result. A flat patch has no unique motion
+// solution and must not be used to warp pixels, even if its minimum SAD is 0.
+// `textureEnergy` is mean absolute deviation of the current patch from its mean.
+inline float MatchConfidence(float bestSad, float secondSad, float textureEnergy) {
+    const float uniqueness = std::clamp((secondSad - bestSad) * 12.0f, 0.0f, 1.0f);
+    const float texture = std::clamp(textureEnergy * 24.0f, 0.0f, 1.0f);
+    const float match = std::clamp(1.0f - bestSad / 2.25f, 0.0f, 1.0f);
+    return uniqueness * texture * match;
+}
+
 // ------------------------------------------------------------ sub-pixel fit --
 // Vertex of the parabola through (-1,s1),(0,s0),(+1,s2): in [-0.5, +0.5] when the
 // center sample is the minimum. This is the exact formula used by flow_refine.hlsl.

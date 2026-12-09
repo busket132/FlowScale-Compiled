@@ -6,6 +6,7 @@
 #pragma once
 #include "capture/ICapture.h"
 #include <atomic>
+#include <cstdint>
 #include <mutex>
 #include <winrt/Windows.Graphics.h>
 #include <winrt/Windows.Graphics.Capture.h>
@@ -29,6 +30,8 @@ public:
     bool CopyPendingSurface(ID3D11Texture2D* destination, double* arrivalTimeOut);
     // True when the user closed the captured window; engine stops itself.
     bool TargetClosed() const { return closed_.load(std::memory_order_relaxed); }
+    uint64_t FramesArrived() const { return framesArrived_.load(std::memory_order_relaxed); }
+    uint64_t FramesDropped() const { return framesDropped_.load(std::memory_order_relaxed); }
 
 private:
     void RecreateFramePool(Device& dev, const winrt::Windows::Graphics::SizeInt32& size);
@@ -52,6 +55,11 @@ private:
     double   pendingTime_ = 0.0;
     uint32_t width_ = 0, height_ = 0;
     std::atomic<bool> closed_{ false };
+    // Counts all frames obtained from the WGC pool, including frames later
+    // superseded by a newer pending frame. This separates capture cadence from
+    // the present thread's consumption cadence.
+    std::atomic<uint64_t> framesArrived_{ 0 };
+    std::atomic<uint64_t> framesDropped_{ 0 };
 };
 
 } // namespace fs

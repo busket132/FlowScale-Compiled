@@ -92,7 +92,7 @@ void FrameGen::RecomputeFlow() {
         return p;
     };
 
-    // Coarse: quart prev/cur -> flowA.
+    // Coarse: quart prev/cur -> flowA (xy vector, z confidence, w SAD).
     {
         UploadCb(ctx, cb_.Get(), baseParams(coarseR_, refineR_));
         ID3D11ShaderResourceView* srvs[3] = { a_.quartSrv.Get(), b_.quartSrv.Get(), nullptr };
@@ -105,7 +105,7 @@ void FrameGen::RecomputeFlow() {
         ctx->CSSetShaderResources(0, 2, nullSrv);
     }
 
-    // Refine: half prev/cur + flowA -> flowB.
+    // Refine: half prev/cur + flowA -> flowB, retaining confidence.
     if (useRefine_) {
         UploadCb(ctx, cb_.Get(), baseParams(coarseR_, refineR_));
         ID3D11ShaderResourceView* srvs[3] = { a_.halfSrv.Get(), b_.halfSrv.Get(), flowASrv_.Get() };
@@ -139,7 +139,7 @@ bool FrameGen::Init(Device& dev, uint32_t srcW, uint32_t srcH, FgQuality q, floa
     // These formats are written by compute shaders. Query the actual adapter
     // before allocating resources so unsupported formats produce a useful log.
     RequireTypedUavFormat(dev.Dev(), DXGI_FORMAT_R8_UNORM, "R8_UNORM");
-    RequireTypedUavFormat(dev.Dev(), DXGI_FORMAT_R16G16_FLOAT, "R16G16_FLOAT");
+    RequireTypedUavFormat(dev.Dev(), DXGI_FORMAT_R16G16B16A16_FLOAT, "R16G16B16A16_FLOAT");
     RequireTypedUavFormat(dev.Dev(), DXGI_FORMAT_R8G8B8A8_UNORM, "R8G8B8A8_UNORM");
 
     const std::wstring dir = FgShaderDir();
@@ -160,14 +160,14 @@ bool FrameGen::Init(Device& dev, uint32_t srcW, uint32_t srcH, FgQuality q, floa
                       CPtr<ID3D11UnorderedAccessView>& uav) {
         D3D11_TEXTURE2D_DESC td{};
         td.Width = gw_; td.Height = gh_; td.MipLevels = 1; td.ArraySize = 1;
-        td.Format = DXGI_FORMAT_R16G16_FLOAT; td.SampleDesc.Count = 1;
+        td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; td.SampleDesc.Count = 1;
         td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
         ThrowIfFailed(dev.Dev()->CreateTexture2D(&td, nullptr, tex.GetAddressOf()), "flow tex");
         D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
-        sd.Format = DXGI_FORMAT_R16G16_FLOAT; sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        sd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
         sd.Texture2D.MipLevels = 1;
         D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
-        ud.Format = DXGI_FORMAT_R16G16_FLOAT; ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+        ud.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
         ThrowIfFailed(dev.Dev()->CreateShaderResourceView(tex.Get(), &sd, srv.GetAddressOf()), "flow srv");
         ThrowIfFailed(dev.Dev()->CreateUnorderedAccessView(tex.Get(), &ud, uav.GetAddressOf()), "flow uav");
     };

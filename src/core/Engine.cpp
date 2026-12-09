@@ -211,9 +211,12 @@ bool Engine::EnsureFrameGen(const Settings& s) {
 void Engine::PresentLoop(std::stop_token st) {
     double lastRealArrival = 0.0;
     double lastStatUpdate = Timer::Now();
-    uint32_t sourceFrames = 0;
+    uint32_t sourceFrames = 0; // consumed source frames (also used for DDA)
     uint32_t presents = 0;
     uint32_t generated = 0;
+    auto* wgcStats = dynamic_cast<WGCCapture*>(capture_.get());
+    uint64_t lastCaptureCount = wgcStats ? wgcStats->FramesArrived() : 0;
+    uint64_t lastDroppedCount = wgcStats ? wgcStats->FramesDropped() : 0;
     FgMode activeFgMode = CurrentSettings().fgMode;
     bool fgReadyLogged = false;
     bool firstGeneratedLogged = false;
@@ -337,7 +340,20 @@ void Engine::PresentLoop(std::stop_token st) {
             // The old HUD used 1 / last source-frame interval, which is not an
             // FPS average and can look frozen at (for example) 55.0 indefinitely.
             const double statsElapsed = std::max(now - lastStatUpdate, 1e-3);
-            stats.SetSrcFps(float(double(sourceFrames) / statsElapsed));
+            const double consumedRate = double(sourceFrames) / statsElapsed;
+            double captureRate = consumedRate;
+            double droppedRate = 0.0;
+            if (wgcStats) {
+                const uint64_t captureCount = wgcStats->FramesArrived();
+                const uint64_t droppedCount = wgcStats->FramesDropped();
+                captureRate = double(captureCount - lastCaptureCount) / statsElapsed;
+                droppedRate = double(droppedCount - lastDroppedCount) / statsElapsed;
+                lastCaptureCount = captureCount;
+                lastDroppedCount = droppedCount;
+            }
+            stats.SetSrcFps(float(captureRate));
+            stats.SetConsumedFps(float(consumedRate));
+            stats.SetDroppedFps(float(droppedRate));
             stats.SetOutFps(float(double(presents) / statsElapsed));
             stats.SetGenFps(float(double(generated) / statsElapsed));
             sourceFrames = 0;

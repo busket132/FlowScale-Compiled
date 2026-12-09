@@ -33,7 +33,9 @@ private:
 
 // Snapshot the present thread pushes to the UI/HUD once per interval.
 struct HudState {
-    float srcFps = 0;       // measured source (capture) FPS
+    float srcFps = 0;       // frames delivered by capture backend per second
+    float consumedFps = 0;  // capture frames actually consumed by the present thread
+    float droppedFps = 0;   // capture frames superseded before consumption per second
     float outFps = 0;       // presented FPS
     float genFps = 0;       // generated-frame share of outFps
     float latencyP50 = 0;   // capture->present ms
@@ -62,12 +64,16 @@ public:
         srcFps_.store(0.f, std::memory_order_relaxed);
         outFps_.store(0.f, std::memory_order_relaxed);
         genFps_.store(0.f, std::memory_order_relaxed);
+        consumedFps_.store(0.f, std::memory_order_relaxed);
+        droppedFps_.store(0.f, std::memory_order_relaxed);
     }
 
-    // Exponential moving averages for FPS reporting.
+    // One-second rolling-window rates supplied by the present thread.
     void SetSrcFps(float fps)  { srcFps_.store(fps, std::memory_order_relaxed); }
     void SetOutFps(float fps)  { outFps_.store(fps, std::memory_order_relaxed); }
     void SetGenFps(float fps)  { genFps_.store(fps, std::memory_order_relaxed); }
+    void SetConsumedFps(float fps) { consumedFps_.store(fps, std::memory_order_relaxed); }
+    void SetDroppedFps(float fps)  { droppedFps_.store(fps, std::memory_order_relaxed); }
 
     // Reader side (UI/HUD) --------------------------------------------------
     HudState Snapshot() const;
@@ -76,6 +82,7 @@ private:
     mutable std::mutex ringMtx_;
     MetricRing srcArrivals_{ 240 }, presents_{ 240 }, latency_{ 240 };
     std::atomic<float> srcFps_{ 0 }, outFps_{ 0 }, genFps_{ 0 };
+    std::atomic<float> consumedFps_{ 0 }, droppedFps_{ 0 };
 };
 
 } // namespace fs

@@ -76,16 +76,16 @@ void Hud::Draw(ID3D11Texture2D* target, const HudState& s) {
 
     // Translucent rounded pill, LS-style: two stat blocks (BASE / GENERATED)
     // plus a small summary line. Drawn every frame onto the presented frame.
-    const D2D1_ROUNDED_RECT pill = { { 8.f, 8.f, 336.f, 106.f }, 12.f, 12.f };
+    const D2D1_ROUNDED_RECT pill = { { 8.f, 8.f, 438.f, 106.f }, 12.f, 12.f };
     ctx_->FillRoundedRectangle(pill, brushBg_.Get());
 
-    const D2D1_RECT_F rBaseLbl = { 26.f, 20.f, 140.f, 36.f };
-    const D2D1_RECT_F rBaseVal = { 26.f, 36.f, 150.f, 76.f };
-    const D2D1_RECT_F rGenLbl  = { 160.f, 20.f, 322.f, 36.f };
-    const D2D1_RECT_F rGenVal  = { 160.f, 36.f, 322.f, 76.f };
-    const D2D1_RECT_F rSub     = { 26.f, 76.f, 324.f, 96.f };
+    const D2D1_RECT_F rBaseLbl = { 26.f, 20.f, 160.f, 36.f };
+    const D2D1_RECT_F rBaseVal = { 26.f, 36.f, 170.f, 76.f };
+    const D2D1_RECT_F rGenLbl  = { 190.f, 20.f, 420.f, 36.f };
+    const D2D1_RECT_F rGenVal  = { 190.f, 36.f, 420.f, 76.f };
+    const D2D1_RECT_F rSub     = { 26.f, 76.f, 420.f, 96.f };
 
-    ctx_->DrawTextW(L"BASE", 4, fmtTiny_.Get(), rBaseLbl, brushLabel_.Get());
+    ctx_->DrawTextW(L"CAPTURE", 7, fmtTiny_.Get(), rBaseLbl, brushLabel_.Get());
     wchar_t num[32];
     swprintf_s(num, L"%.0f", double(s.srcFps));
     ctx_->DrawTextW(num, UINT32(wcslen(num)), fmtBig_.Get(), rBaseVal, brushWhite_.Get());
@@ -99,8 +99,9 @@ void Hud::Draw(ID3D11Texture2D* target, const HudState& s) {
     }
 
     wchar_t sub[160];
-    swprintf_s(sub, L"out %.0f fps   %ls   p50 %.1f / p95 %.1f ms",
-               double(s.outFps), s.fgLabel.c_str(), double(s.latencyP50), double(s.latencyP95));
+    swprintf_s(sub, L"used %.0f   skip %.0f/s   out %.0f   p95 %.1f ms",
+               double(s.consumedFps), double(s.droppedFps),
+               double(s.outFps), double(s.latencyP95));
     ctx_->DrawTextW(sub, UINT32(wcslen(sub)), fmtSmall_.Get(), rSub, brushLabel_.Get());
 
     ctx_->EndDraw();
