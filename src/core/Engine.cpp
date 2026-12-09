@@ -244,9 +244,6 @@ void Engine::PresentLoop(std::stop_token st) {
     bool firstGeneratedLogged = false;
     bool startupQueued = false;
     bool frameGenActive = false;
-    int effectiveOutputFactor = FrameFactor(CurrentSettings().fgMode);
-    int lastLoggedConfiguredFactor = -1;
-    int lastLoggedEffectiveFactor = -1;
 
     auto releaseOutput = [&](const QueuedOutput& item) {
         if (item.slot < slots.size()) slots[item.slot].busy = false;
@@ -382,9 +379,6 @@ void Engine::PresentLoop(std::stop_token st) {
                 lastSourceTime = 0.0;
                 haveSourceIntervalEstimate = false;
                 startupQueued = false;
-                effectiveOutputFactor = FrameFactor(s.fgMode);
-                lastLoggedConfiguredFactor = -1;
-                lastLoggedEffectiveFactor = -1;
                 activeFgMode = s.fgMode;
                 LOGI("FG mode changed; playout/history flushed");
             }
@@ -417,8 +411,8 @@ void Engine::PresentLoop(std::stop_token st) {
                         sourceIntervalEma = delta;
                         haveSourceIntervalEstimate = true;
                     } else if (delta < sourceIntervalEma) {
-                        // React quickly when the source speeds up so we do not
-                        // schedule more generated frames than the display can show.
+                        // React quickly when the source speeds up so the playout
+                        // delay tracks the current source cadence.
                         sourceIntervalEma = sourceIntervalEma * 0.35 + delta * 0.65;
                     } else {
                         sourceIntervalEma = sourceIntervalEma * 0.85 + delta * 0.15;
@@ -426,35 +420,7 @@ void Engine::PresentLoop(std::stop_token st) {
                 }
 
                 const int configuredFactor = FrameFactor(s.fgMode);
-                const double outputRateLimit = s.fpsCap > 0
-                    ? std::min(presenter_.RefreshRateHz(), static_cast<double>(s.fpsCap))
-                    : presenter_.RefreshRateHz();
-                const double availableOutputSlots = outputRateLimit * sourceIntervalEma;
-                const int maxFactorByRate = std::clamp(
-                    static_cast<int>(std::floor(availableOutputSlots + 0.05)), 1, 4);
-                const int factor = validSourceDelta
-                    ? std::min(configuredFactor, maxFactorByRate) : configuredFactor;
-                effectiveOutputFactor = factor;
-
-                const bool effectiveFactorChanged = validSourceDelta &&
-                    lastLoggedConfiguredFactor >= 0 &&
-                    configuredFactor == lastLoggedConfiguredFactor &&
-                    factor != lastLoggedEffectiveFactor;
-                if (effectiveFactorChanged) {
-                    flushOutput();
-                    startupQueued = false;
-                }
-
-                if (validSourceDelta && (configuredFactor != lastLoggedConfiguredFactor ||
-                    factor != lastLoggedEffectiveFactor)) {
-                    if (factor < configuredFactor) {
-                        LOGI("FrameGen output factor limited x%d -> x%d (source %.1f FPS, output limit %.1f Hz)",
-                             configuredFactor, factor, 1.0 / sourceIntervalEma,
-                             outputRateLimit);
-                    }
-                    lastLoggedConfiguredFactor = configuredFactor;
-                    lastLoggedEffectiveFactor = factor;
-                }
+                const int factor = configuredFactor;
 
                 if (validSourceDelta) {
                     playoutDelay = RecommendedPlayoutDelay(
@@ -494,8 +460,7 @@ void Engine::PresentLoop(std::stop_token st) {
                 } else {
                     if (frameGenActive) frameGen_.ResetHistory();
                     frameGenActive = false;
-                    // No output-rate headroom: skip flow computation and pass
-                    // the latest captured frame directly to the presenter.
+                    // FG is off: pass the captured frame directly to the presenter.
                     frameGenReady = false;
                 }
 
@@ -556,11 +521,8 @@ void Engine::PresentLoop(std::stop_token st) {
                 HudState hud = stats.Snapshot();
                 if (s.fgMode == FgMode::Off) {
                     hud.fgLabel = L"OFF";
-                } else if (effectiveOutputFactor < FrameFactor(s.fgMode)) {
-                    hud.fgLabel = L"x" + std::to_wstring(effectiveOutputFactor) +
-                        L"/x" + std::to_wstring(FrameFactor(s.fgMode));
                 } else {
-                    hud.fgLabel = L"x" + std::to_wstring(effectiveOutputFactor);
+                    hud.fgLabel = L"x" + std::to_wstring(FrameFactor(s.fgMode));
                 }
                 hud.outputQueueDepth = static_cast<float>(output.size());
                 hud.outputQueueTarget = static_cast<float>(kMaxOutputQueue);
