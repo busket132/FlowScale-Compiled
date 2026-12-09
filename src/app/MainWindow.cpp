@@ -18,6 +18,11 @@
 
 namespace fs {
 
+// Resizable top-level window. Keep this style identical in Create() and WM_CREATE.
+constexpr DWORD kMainWindowStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU |
+                                   WS_MINIMIZEBOX | WS_THICKFRAME | WS_MAXIMIZEBOX;
+constexpr DWORD kMainWindowExStyle = WS_EX_APPWINDOW;
+
 // ------------------------------------------------------------------ palette --
 namespace pal {
     constexpr unsigned Bg      = 0x1B1C21;   // window background
@@ -78,10 +83,10 @@ bool MainWindow::Create(HINSTANCE hInst) {
     profiles_.Load();
     ui_ = Settings{};
 
-    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    const DWORD style = kMainWindowStyle;
     RECT r{ 0, 0, kClientW, kClientH };            // 96-dpi size; re-scaled on WM_CREATE
-    AdjustWindowRectEx(&r, style, FALSE, WS_EX_APPWINDOW);
-    hwnd_ = CreateWindowExW(WS_EX_APPWINDOW, kClass, L"FlowScale", style,
+    AdjustWindowRectEx(&r, style, FALSE, kMainWindowExStyle);
+    hwnd_ = CreateWindowExW(kMainWindowExStyle, kClass, L"FlowScale", style,
                             CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top,
                             nullptr, nullptr, hInst, this);
     if (!hwnd_) return false;
@@ -119,9 +124,9 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         // below need a valid parent), then re-scale the window to the real DPI.
         hwnd_ = h;
         dpi_ = GetDpiForWindow(h);
-        const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        const DWORD style = kMainWindowStyle;
         RECT r{ 0, 0, Dp(kClientW), Dp(kClientH) };
-        AdjustWindowRectEx(&r, style, FALSE, WS_EX_APPWINDOW);
+        AdjustWindowRectExForDpi(&r, style, FALSE, kMainWindowExStyle, dpi_);
         SetWindowPos(h, nullptr, 0, 0, r.right - r.left, r.bottom - r.top,
                      SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
         D2DInit();
@@ -135,6 +140,37 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         RegisterHotKey(h, 3, MOD_CONTROL | MOD_ALT, 'H');   // toggle FPS overlay
         SetTimer(h, kTimerStatus, 1000, nullptr);
         UpdateStatus();
+        return 0;
+    }
+
+    case WM_GETMINMAXINFO: {
+        // Keep the full designed layout visible; the user can enlarge the
+        // window, but cannot shrink it below the original client dimensions.
+        auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
+        RECT minRect{ 0, 0, Dp(kClientW), Dp(kClientH) };
+        const DWORD style = DWORD(GetWindowLongPtrW(h, GWL_STYLE));
+        const DWORD exStyle = DWORD(GetWindowLongPtrW(h, GWL_EXSTYLE));
+        AdjustWindowRectExForDpi(&minRect, style, FALSE, exStyle, dpi_ ? dpi_ : 96);
+        mmi->ptMinTrackSize.x = minRect.right - minRect.left;
+        mmi->ptMinTrackSize.y = minRect.bottom - minRect.top;
+        return 0;
+    }
+
+    case WM_SIZE: {
+        if (wp == SIZE_MINIMIZED) return 0;
+
+        RECT client{};
+        GetClientRect(h, &client);
+        if (rt_) {
+            const D2D1_SIZE_U size{ UINT(client.right - client.left),
+                                    UINT(client.bottom - client.top) };
+            if (FAILED(rt_->Resize(size))) rt_.Reset();
+        }
+
+        // Reposition native combo/edit controls and recalculate all D2D hit
+        // regions whenever the client area changes.
+        Layout();
+        InvalidateRect(h, nullptr, FALSE);
         return 0;
     }
 
