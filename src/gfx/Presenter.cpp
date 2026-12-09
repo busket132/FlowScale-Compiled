@@ -16,7 +16,7 @@ Presenter::~Presenter() { Shutdown(); }
 
 LRESULT CALLBACK Presenter::WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
-    case WM_NCHITTEST:          return HTCLIENT;      // never draggable mid-run
+    case WM_NCHITTEST:          return HTTRANSPARENT; // pass input through to the captured app
     case WM_SETCURSOR:
         // The presenter covers the game window. Keep the desktop cursor from
         // being drawn over its frame even when the game hides its own cursor.
@@ -62,11 +62,17 @@ bool Presenter::Init(Device& dev, HMONITOR monitor, bool tryHdr) {
         LOGW("Could not query target monitor refresh rate; assuming 60 Hz");
     }
 
-    hwnd_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+    hwnd_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE |
+                                WS_EX_LAYERED | WS_EX_TRANSPARENT,
                             kPresenterClass, L"FlowScale", WS_POPUP,
                             mx, my, static_cast<int>(width_), static_cast<int>(height_),
                             nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (!hwnd_) { LOGE("Create presenter window failed"); return false; }
+    if (!SetLayeredWindowAttributes(hwnd_, 0, 255, LWA_ALPHA)) {
+        LOGE("SetLayeredWindowAttributes for click-through presenter failed");
+        Shutdown();
+        return false;
+    }
 
     if (!CreateSwapchain(tryHdr)) { Shutdown(); return false; }
 

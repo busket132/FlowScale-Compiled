@@ -318,9 +318,9 @@ void FrameGen::ApplySettings(FgQuality q, float artifactSup) {
     switch (q) {
     case FgQuality::Performance:
         if (isAggressiveMode) {
-            // Ultra-aggressive for RTX 3070 laptop: x2 60fps interpolation
-            // 5x5 search space, NO refinement, coarse 24-pixel grid
-            coarseR_ = 2; refineR_ = 0; useRefine_ = false; gridStep_ = 24;
+            // High-resolution performance keeps enough motion range to make
+            // generated frames visible while using a sparse flow grid.
+            coarseR_ = 4; refineR_ = 1; useRefine_ = true; gridStep_ = 24;
         } else {
             // Standard performance: 7x7 coarse search, no refinement
             coarseR_ = 3; refineR_ = 0; useRefine_ = false; gridStep_ = 20;

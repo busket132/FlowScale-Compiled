@@ -94,7 +94,10 @@ void Hud::Draw(ID3D11Texture2D* target, const HudState& s) {
     swprintf_s(num, L"%.0f", double(s.srcFps));
     ctx_->DrawTextW(num, UINT32(wcslen(num)), fmtBig_.Get(), rBaseVal, brushWhite_.Get());
 
-    ctx_->DrawTextW(L"GENERATED", 9, fmtTiny_.Get(), rGenLbl, brushLabel_.Get());
+    const std::wstring genLabel = s.fgLabel.empty()
+        ? L"GENERATED" : L"GENERATED " + s.fgLabel;
+    ctx_->DrawTextW(genLabel.c_str(), UINT32(genLabel.size()),
+                    fmtTiny_.Get(), rGenLbl, brushLabel_.Get());
     if (s.genFps > 0.5f) {
         swprintf_s(num, L"+%.0f", double(s.genFps));
         ctx_->DrawTextW(num, UINT32(wcslen(num)), fmtBig_.Get(), rGenVal, brushAccent_.Get());

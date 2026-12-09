@@ -225,6 +225,7 @@ void Engine::PresentLoop(std::stop_token st) {
     std::deque<QueuedOutput> output;
     double lastSourceTime = 0.0;
     double sourceIntervalEma = 1.0 / 60.0;
+    bool haveSourceIntervalEstimate = false;
     double playoutDelay = kMinPlayoutDelay;
     double lastPresentTime = 0.0;
     double lastStatUpdate = Timer::Now();
@@ -242,6 +243,8 @@ void Engine::PresentLoop(std::stop_token st) {
     bool fgReadyLogged = false;
     bool firstGeneratedLogged = false;
     bool startupQueued = false;
+    bool frameGenActive = false;
+    int effectiveOutputFactor = FrameFactor(CurrentSettings().fgMode);
     int lastLoggedConfiguredFactor = -1;
     int lastLoggedEffectiveFactor = -1;
 
@@ -373,10 +376,13 @@ void Engine::PresentLoop(std::stop_token st) {
                 flushOutput();
                 frameGen_.Shutdown();
                 frameGenInitFailed_ = false;
+                frameGenActive = false;
                 fgReadyLogged = false;
                 firstGeneratedLogged = false;
                 lastSourceTime = 0.0;
+                haveSourceIntervalEstimate = false;
                 startupQueued = false;
+                effectiveOutputFactor = FrameFactor(s.fgMode);
                 lastLoggedConfiguredFactor = -1;
                 lastLoggedEffectiveFactor = -1;
                 activeFgMode = s.fgMode;
@@ -405,8 +411,18 @@ void Engine::PresentLoop(std::stop_token st) {
                 const bool discontinuity = previousSourceTime > 0.0 &&
                     (delta <= 0.0 || delta > 0.250);
 
-                if (delta > 0.004 && delta < 0.250) {
-                    sourceIntervalEma = sourceIntervalEma * 0.85 + delta * 0.15;
+                const bool validSourceDelta = delta > 0.001 && delta < 0.250;
+                if (validSourceDelta) {
+                    if (!haveSourceIntervalEstimate) {
+                        sourceIntervalEma = delta;
+                        haveSourceIntervalEstimate = true;
+                    } else if (delta < sourceIntervalEma) {
+                        // React quickly when the source speeds up so we do not
+                        // schedule more generated frames than the display can show.
+                        sourceIntervalEma = sourceIntervalEma * 0.35 + delta * 0.65;
+                    } else {
+                        sourceIntervalEma = sourceIntervalEma * 0.85 + delta * 0.15;
+                    }
                 }
 
                 const int configuredFactor = FrameFactor(s.fgMode);
@@ -415,10 +431,13 @@ void Engine::PresentLoop(std::stop_token st) {
                     : presenter_.RefreshRateHz();
                 const double availableOutputSlots = outputRateLimit * sourceIntervalEma;
                 const int maxFactorByRate = std::clamp(
-                    static_cast<int>(std::floor(availableOutputSlots + 0.02)), 1, 4);
-                const int factor = std::min(configuredFactor, maxFactorByRate);
+                    static_cast<int>(std::floor(availableOutputSlots + 0.05)), 1, 4);
+                const int factor = validSourceDelta
+                    ? std::min(configuredFactor, maxFactorByRate) : configuredFactor;
+                effectiveOutputFactor = factor;
 
-                const bool effectiveFactorChanged = lastLoggedConfiguredFactor >= 0 &&
+                const bool effectiveFactorChanged = validSourceDelta &&
+                    lastLoggedConfiguredFactor >= 0 &&
                     configuredFactor == lastLoggedConfiguredFactor &&
                     factor != lastLoggedEffectiveFactor;
                 if (effectiveFactorChanged) {
@@ -426,8 +445,8 @@ void Engine::PresentLoop(std::stop_token st) {
                     startupQueued = false;
                 }
 
-                if (configuredFactor != lastLoggedConfiguredFactor ||
-                    factor != lastLoggedEffectiveFactor) {
+                if (validSourceDelta && (configuredFactor != lastLoggedConfiguredFactor ||
+                    factor != lastLoggedEffectiveFactor)) {
                     if (factor < configuredFactor) {
                         LOGI("FrameGen output factor limited x%d -> x%d (source %.1f FPS, output limit %.1f Hz)",
                              configuredFactor, factor, 1.0 / sourceIntervalEma,
@@ -437,7 +456,7 @@ void Engine::PresentLoop(std::stop_token st) {
                     lastLoggedEffectiveFactor = factor;
                 }
 
-                if (delta > 0.004 && delta < 0.250) {
+                if (validSourceDelta) {
                     playoutDelay = RecommendedPlayoutDelay(
                         sourceIntervalEma, factor,
                         frameGen_.FlowGpuMs(), frameGen_.BlendGpuMs(),
@@ -448,6 +467,7 @@ void Engine::PresentLoop(std::stop_token st) {
                 if (discontinuity) {
                     frameGen_.ResetHistory();
                     flushOutput();
+                    haveSourceIntervalEstimate = false;
                     startupQueued = false;
                     LOGW("Capture discontinuity %.1f ms; reset temporal and output queues",
                          delta * 1000.0);
@@ -455,21 +475,31 @@ void Engine::PresentLoop(std::stop_token st) {
 
                 ID3D11Texture2D* currentEndpoint = realTex_.Get();
                 bool frameGenReady = false;
-                if (s.fgMode != FgMode::Off && EnsureFrameGen(s)) {
-                    frameGen_.OnNewRealFrame(realTex_.Get());
-                    frameGenReady = frameGen_.Ready();
-                    if (frameGenReady && !fgReadyLogged) {
-                        LOGI("FrameGen temporal history ready (%ux%u)", capW_, capH_);
-                        fgReadyLogged = true;
+                if (s.fgMode != FgMode::Off && factor > 1) {
+                    if (!frameGenActive) {
+                        frameGen_.ResetHistory();
+                        frameGenActive = true;
+                        fgReadyLogged = false;
                     }
-                    if (frameGen_.CurrentFrame())
-                        currentEndpoint = frameGen_.CurrentFrame();
+                    if (EnsureFrameGen(s)) {
+                        frameGen_.OnNewRealFrame(realTex_.Get());
+                        frameGenReady = frameGen_.Ready();
+                        if (frameGenReady && !fgReadyLogged) {
+                            LOGI("FrameGen temporal history ready (%ux%u)", capW_, capH_);
+                            fgReadyLogged = true;
+                        }
+                        if (frameGen_.CurrentFrame())
+                            currentEndpoint = frameGen_.CurrentFrame();
+                    }
                 } else {
-                    // FG OFF: skip GPU work, just use captured frame directly
+                    if (frameGenActive) frameGen_.ResetHistory();
+                    frameGenActive = false;
+                    // No output-rate headroom: skip flow computation and pass
+                    // the latest captured frame directly to the presenter.
                     frameGenReady = false;
                 }
 
-                if (!frameGenReady || s.fgMode == FgMode::Off || delta <= 0.004 ||
+                if (!frameGenReady || s.fgMode == FgMode::Off || !validSourceDelta ||
                     discontinuity || !startupQueued || factor <= 1) {
                     // This is a standalone source frame (startup, FG-off, or
                     // discontinuity), not an interpolation segment.
@@ -524,7 +554,14 @@ void Engine::PresentLoop(std::stop_token st) {
                 ID3D11Texture2D* frame = slots[item.slot].texture.Get();
 
                 HudState hud = stats.Snapshot();
-                hud.fgLabel = Settings::FgModeName(s.fgMode);
+                if (s.fgMode == FgMode::Off) {
+                    hud.fgLabel = L"OFF";
+                } else if (effectiveOutputFactor < FrameFactor(s.fgMode)) {
+                    hud.fgLabel = L"x" + std::to_wstring(effectiveOutputFactor) +
+                        L"/x" + std::to_wstring(FrameFactor(s.fgMode));
+                } else {
+                    hud.fgLabel = L"x" + std::to_wstring(effectiveOutputFactor);
+                }
                 hud.outputQueueDepth = static_cast<float>(output.size());
                 hud.outputQueueTarget = static_cast<float>(kMaxOutputQueue);
                 if (wgcStats)
