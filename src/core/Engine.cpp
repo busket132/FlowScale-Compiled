@@ -569,7 +569,8 @@ void Engine::PresentLoop(std::stop_token st) {
             }
 
             if (!newReal && !didPresent)
-                Sleep(1);
+                Sleep(0);  // Changed from Sleep(1) to Sleep(0) - yield but don't block
+                           // Prevents missing capture frames from WGC pool
         }
     } catch (const std::exception& e) {
         LOGE("Present loop aborted: %s", e.what());
