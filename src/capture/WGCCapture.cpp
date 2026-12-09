@@ -82,22 +82,7 @@ void DisableCursorCapture(const wgc::GraphicsCaptureSession& session) {
     }
 }
 
-double TargetMonitorRefreshRate(HWND hwnd) {
-    const HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-    MONITORINFOEXW monitorInfo{};
-    monitorInfo.cbSize = sizeof(monitorInfo);
-    if (!GetMonitorInfoW(monitor, &monitorInfo)) return 60.0;
-
-    DEVMODEW displayMode{};
-    displayMode.dmSize = sizeof(displayMode);
-    if (EnumDisplaySettingsW(monitorInfo.szDevice, ENUM_CURRENT_SETTINGS, &displayMode) &&
-        displayMode.dmDisplayFrequency >= 24 && displayMode.dmDisplayFrequency <= 1000) {
-        return static_cast<double>(displayMode.dmDisplayFrequency);
-    }
-    return 60.0;
-}
-
-void LimitCaptureRateToMonitor(const wgc::GraphicsCaptureSession& session, HWND hwnd) {
+void RequestUnthrottledCapture(const wgc::GraphicsCaptureSession& session) {
     CPtr<IGraphicsCaptureSessionRateControl> rateControl;
     const HRESULT queryHr = winrt::get_unknown(session)->QueryInterface(
         IID_PPV_ARGS(rateControl.GetAddressOf()));
@@ -110,23 +95,13 @@ void LimitCaptureRateToMonitor(const wgc::GraphicsCaptureSession& session, HWND 
         return;
     }
 
-    // Keep a small headroom over the monitor refresh. MinUpdateInterval is a
-    // minimum spacing, not a phase-locked display clock; matching it exactly to
-    // 60 Hz can make WGC underdeliver when capture/compositor scheduling jitters.
-    // The headroom still prevents copying every uncapped game frame only to
-    // discard most of them later in the playout queue.
-    const double refreshRateHz = TargetMonitorRefreshRate(hwnd);
-    constexpr double kCaptureHeadroom = 1.10;
-    const double captureLimitHz = refreshRateHz * kCaptureHeadroom;
-    const double minIntervalMs = 1000.0 / captureLimitHz;
-    const INT64 interval100ns = static_cast<INT64>(10'000'000.0 / captureLimitHz + 0.5);
-    const HRESULT setHr = rateControl->put_MinUpdateInterval(WgcAbiTimeSpan{ interval100ns });
+    // Let WGC deliver every available update. A capture-side interval is not
+    // phase-locked to display refresh and can make even capped input uneven.
+    const HRESULT setHr = rateControl->put_MinUpdateInterval(WgcAbiTimeSpan{ 0 });
     if (FAILED(setHr)) {
-        LOGW("WGC MinUpdateInterval(%.3f ms) failed: 0x%08lX",
-             minIntervalMs, (unsigned long)setHr);
+        LOGW("WGC MinUpdateInterval(0) failed: 0x%08lX", (unsigned long)setHr);
     } else {
-        LOGI("WGC capture limited to %.2f Hz (monitor %.2f Hz, %.3f ms minimum interval)",
-             captureLimitHz, refreshRateHz, minIntervalMs);
+        LOGI("WGC MinUpdateInterval set to 0 for high-refresh capture");
     }
 }
 
@@ -223,7 +198,7 @@ bool WGCCapture::Start(Device& dev, HWND hwnd) {
         // Direct3D11CaptureFramePool itself has neither StartCapture nor StopCapture.
         session_ = pool_.CreateCaptureSession(item_);
         DisableCursorCapture(session_);
-        LimitCaptureRateToMonitor(session_, hwnd);
+        RequestUnthrottledCapture(session_);
 
         // Keep the pool resized to the window while content size changes.
         auto contentSize = item_.Size();
