@@ -7,14 +7,14 @@ namespace fs {
 
 enum class FgMode    { Off, X2, X3, X4 };
 enum class FgQuality { Performance, Balanced, Quality };
-enum class PresentMode { VSync, ImmediateTearing };
+enum class PresentMode { VSync, ImmediateTearing, Default };
 
 struct Settings {
     FgMode     fgMode     = FgMode::X2;   // FG is the primary feature; x2 is the default
     FgQuality  fgQuality  = FgQuality::Balanced;
-    // VSync is the safe default. ImmediateTearing is an explicit opt-in for
-    // VRR-capable setups; DXGI tearing support alone does not prove VRR is active.
-    PresentMode presentMode = PresentMode::VSync;
+    // Default mode uses Present(0, 0), matching Lossless Scaling's sync default.
+    // ImmediateTearing remains a separate explicit opt-in.
+    PresentMode presentMode = PresentMode::Default;
     bool       predictive = false;        // extrapolate motion for a short interval beyond the newest source frame (lower latency)
     float      artifactSuppression = 0.50f; // 0..1: clamps flow + occlusion strength
     bool       showHud    = true;

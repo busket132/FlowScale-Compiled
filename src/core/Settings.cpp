@@ -11,7 +11,7 @@ static const wchar_t* kQualNames[]  = { L"Performance", L"Balanced", L"Quality" 
 
 std::string Settings::ToJson() const {
     json j;
-    j["settingsVersion"] = 7;
+    j["settingsVersion"] = 8;
     j["fgMode"]       = static_cast<int>(fgMode);
     j["fgQuality"]    = static_cast<int>(fgQuality);
     j["presentMode"]  = static_cast<int>(presentMode);
@@ -40,12 +40,11 @@ void Settings::FromJson(const std::string& text) {
         fgMode = FgMode::X2;
     if (auto v = get("fgQuality"); v.is_number_integer()) fgQuality = static_cast<FgQuality>(std::clamp(v.get<int>(), 0, 2));
     if (auto v = get("presentMode"); v.is_number_integer())
-        presentMode = static_cast<PresentMode>(std::clamp(v.get<int>(), 0, 1));
-    // Version 5/6 profiles may have persisted ImmediateTearing during early
-    // experiments. Version 7 makes VSync the safe default again; VRR/tearing
-    // remains an explicit opt-in after the display setup is verified.
-    if (settingsVersion < 7)
-        presentMode = PresentMode::VSync;
+        presentMode = static_cast<PresentMode>(std::clamp(v.get<int>(), 0, 2));
+    // Move existing profiles to the newly added Lossless Scaling-style
+    // Default mode once; users can still select VSync or tearing explicitly.
+    if (settingsVersion < 8)
+        presentMode = PresentMode::Default;
     if (auto v = get("predictive"); v.is_boolean())     predictive = v.get<bool>();
     if (auto v = get("artifactSup"); v.is_number())     artifactSuppression = std::clamp(v.get<float>(), 0.0f, 1.0f);
     if (auto v = get("hud");     v.is_boolean())        showHud    = v.get<bool>();

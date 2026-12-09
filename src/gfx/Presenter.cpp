@@ -247,6 +247,20 @@ ID3D11ShaderResourceView* Presenter::EnsureSourceView(ID3D11Texture2D* frame) {
     return entry.view.Get();
 }
 
+void Presenter::SetFrameLatencyLimit(UINT maxLatency) {
+    maxLatency = std::clamp(maxLatency, 1u, 16u);
+    if (!swap2_ || outputQueueTarget_ == maxLatency) return;
+
+    const HRESULT hr = swap2_->SetMaximumFrameLatency(maxLatency);
+    if (FAILED(hr)) {
+        LOGW("SetMaximumFrameLatency(%u) failed: 0x%08lX",
+             maxLatency, (unsigned long)hr);
+        return;
+    }
+    outputQueueTarget_ = maxLatency;
+    LOGI("DXGI maximum frame latency set to %u", maxLatency);
+}
+
 bool Presenter::TryAcquireFrameSlot() {
     if (frameSlotReserved_) return true;
     if (!waitable_) return true;
@@ -285,7 +299,8 @@ double Presenter::WaitTick(double minInterval) {
     return Timer::Now();
 }
 
-bool Presenter::Present(ID3D11Texture2D* frame, bool vsync, const HudState* hudState) {
+bool Presenter::Present(ID3D11Texture2D* frame, bool vsync, bool allowTearing,
+                         const HudState* hudState) {
     if (!swap_ || !frame || !dev_) return false;
     ID3D11DeviceContext* ctx = dev_->Ctx();
 
@@ -343,7 +358,7 @@ bool Presenter::Present(ID3D11Texture2D* frame, bool vsync, const HudState* hudS
     // ctx->Flush();  ← REMOVED: was causing CPU stalls
 
     const UINT syncInterval = vsync ? 1u : 0u;
-    const UINT presentFlags = (!vsync && tearingSupported_)
+    const UINT presentFlags = (!vsync && allowTearing && tearingSupported_)
         ? DXGI_PRESENT_ALLOW_TEARING : 0u;
 
     // Match the selected presentation mode. Tearing is only valid for an

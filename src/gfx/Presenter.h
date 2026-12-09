@@ -24,6 +24,7 @@ public:
     // Non-blocking test for a free flip-model presentation slot. When DXGI
     // waitable pacing is available, this reserves the signaled slot for Present.
     bool TryAcquireFrameSlot();
+    void SetFrameLatencyLimit(UINT maxLatency);
     // Legacy blocking helpers (kept for diagnostic/test builds).
     double WaitTick();
     // Optional additional frame cap (seconds between frames); returns actual wait time.
@@ -32,7 +33,8 @@ public:
     // Copies `frame` to the backbuffer, draws the HUD if wired, and presents.
     void SetHud(Hud* hud) { hud_ = hud; }
     // Returns true only when DXGI accepted the submission (SUCCEEDED HRESULT).
-    bool Present(ID3D11Texture2D* frame, bool vsync, const HudState* hudState = nullptr);
+    bool Present(ID3D11Texture2D* frame, bool vsync, bool allowTearing,
+                 const HudState* hudState = nullptr);
     UINT OutputQueueTarget() const { return outputQueueTarget_; }
     bool TearingSupported() const { return tearingSupported_; }
     double RefreshRateHz() const { return refreshRateHz_; }

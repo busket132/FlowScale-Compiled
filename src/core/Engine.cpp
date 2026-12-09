@@ -109,6 +109,8 @@ bool Engine::Start(HWND target, const Settings& s) {
             LOGI("Presentation mode: immediate (DXGI tearing enabled; VRR is driver/display dependent)");
         else
             LOGW("Presentation mode requested immediate/tearing, but DXGI does not support it; using VSync");
+    } else if (settings_.presentMode == PresentMode::Default) {
+        LOGI("Presentation mode: Default (Present(0, 0), no VSync or tearing flag)");
     } else {
         LOGI("Presentation mode: VSync");
     }
@@ -362,10 +364,16 @@ void Engine::PresentLoop(std::stop_token st) {
     try {
         LOGI("Playout queue initialized: max=%u, monitor=%.2f Hz, mode=%s",
              static_cast<unsigned>(kMaxOutputQueue), presenter_.RefreshRateHz(),
-             CurrentSettings().presentMode == PresentMode::VSync ? "VSync" : "Immediate/Tearing");
+             CurrentSettings().presentMode == PresentMode::VSync ? "VSync" :
+             CurrentSettings().presentMode == PresentMode::Default ? "Default" : "Immediate/Tearing");
 
         while (!st.stop_requested()) {
             const Settings s = CurrentSettings();
+            const bool effectiveVSync =
+                s.presentMode == PresentMode::VSync ||
+                (s.presentMode == PresentMode::ImmediateTearing &&
+                 !presenter_.TearingSupported());
+            presenter_.SetFrameLatencyLimit(effectiveVSync ? 1u : 3u);
 
             // A mode switch invalidates the temporal pair. Discard its pending
             // output and rebuild history from the next captured source frame.
@@ -530,10 +538,15 @@ void Engine::PresentLoop(std::stop_token st) {
                     hud.captureQueueDepth = static_cast<float>(wgcStats->PendingCount());
 
                 const bool useVSync =
-                    s.presentMode == PresentMode::VSync || !presenter_.TearingSupported();
+                    s.presentMode == PresentMode::VSync ||
+                    (s.presentMode == PresentMode::ImmediateTearing &&
+                     !presenter_.TearingSupported());
+                const bool allowTearing =
+                    s.presentMode == PresentMode::ImmediateTearing &&
+                    presenter_.TearingSupported();
                 const bool accepted = s.showHud
-                    ? presenter_.Present(frame, useVSync, &hud)
-                    : presenter_.Present(frame, useVSync, nullptr);
+                    ? presenter_.Present(frame, useVSync, allowTearing, &hud)
+                    : presenter_.Present(frame, useVSync, allowTearing, nullptr);
 
                 if (accepted) {
                     ++presents;

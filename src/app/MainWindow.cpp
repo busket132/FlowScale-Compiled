@@ -262,13 +262,15 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (id == IDC_PRESENT_MODE) {
                 const int selected = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_PRESENT_MODE));
                 if (selected >= 0)
-                    ui_.presentMode = static_cast<PresentMode>(std::clamp(selected, 0, 1));
+                    ui_.presentMode = static_cast<PresentMode>(std::clamp(selected, 0, 2));
             }
             ApplySettingsLive();
             if (id == IDC_PRESENT_MODE)
                 statusText_ = ui_.presentMode == PresentMode::ImmediateTearing
                     ? L"Immediate presentation selected (tearing may be visible without VRR)"
-                    : L"VSync presentation selected";
+                    : ui_.presentMode == PresentMode::Default
+                        ? L"Default presentation selected (no VSync or tearing flag)"
+                        : L"VSync presentation selected";
         } else if (id == IDC_FPS_CAP && code == EN_CHANGE) {
             ApplySettingsLive();
         }
@@ -584,6 +586,7 @@ void MainWindow::BuildChildren() {
         ComboBox_AddString(GetDlgItem(hwnd_, IDC_QUAL), Settings::FgQualityName(FgQuality(q)));
     ComboBox_AddString(GetDlgItem(hwnd_, IDC_PRESENT_MODE), L"VSync (wait for vertical refresh)");
     ComboBox_AddString(GetDlgItem(hwnd_, IDC_PRESENT_MODE), L"Immediate (tearing / VRR)");
+    ComboBox_AddString(GetDlgItem(hwnd_, IDC_PRESENT_MODE), L"Default (no VSync, no tearing)");
 }
 
 // ---------------------------------------------------------------- painting --
@@ -786,7 +789,7 @@ void MainWindow::CollectSettings(Settings& s) const {
         ? gpuAdapters_[static_cast<size_t>(gpu - 1)].luid : 0;
     if (m >= 0) s.fgMode = FgMode(m);
     if (q >= 0) s.fgQuality = FgQuality(q);
-    if (pm >= 0) s.presentMode = static_cast<PresentMode>(std::clamp(pm, 0, 1));
+    if (pm >= 0) s.presentMode = static_cast<PresentMode>(std::clamp(pm, 0, 2));
     s.fpsCap = int(GetDlgItemInt(hwnd_, IDC_FPS_CAP, nullptr, FALSE));
     s.targetHwnd = nullptr;
 }
