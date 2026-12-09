@@ -61,16 +61,31 @@ bool Presenter::Init(Device& dev, HMONITOR monitor, bool tryHdr) {
 }
 
 bool Presenter::CreateSwapchain(bool tryHdr) {
+    // DXGI only permits ALLOW_TEARING when both the factory reports support
+    // and the swapchain was created with DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.
+    tearingSupported_ = false;
+    CPtr<IDXGIFactory5> factory5;
+    if (dev_->Factory() &&
+        SUCCEEDED(dev_->Factory()->QueryInterface(IID_PPV_ARGS(factory5.GetAddressOf())))) {
+        BOOL allowTearing = FALSE;
+        const HRESULT featureHr = factory5->CheckFeatureSupport(
+            DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allowTearing, sizeof(allowTearing));
+        tearingSupported_ = SUCCEEDED(featureHr) && allowTearing != FALSE;
+    }
+    LOGI("DXGI tearing/VRR present path: %s",
+         tearingSupported_ ? "available" : "unavailable (VSync fallback)");
+
     DXGI_SWAP_CHAIN_DESC1 d{};
     d.Width = width_; d.Height = height_;
     d.Format = tryHdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
     d.SampleDesc.Count = 1;
     d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    // Three flip buffers with max frame latency 2 provide a small bounded
-    // presentation queue. The waitable object back-pressures the CPU when full.
+    // Three flip buffers support flip-model presentation; SetMaximumFrameLatency(1)
+    // below limits how far the application can queue ahead.
     d.BufferCount = 3;
     d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-    d.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    d.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
+              (tearingSupported_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u);
 
     CPtr<IDXGIFactory2> f = dev_->Factory();
     HRESULT hr = f->CreateSwapChainForHwnd(dev_->Dev(), hwnd_, &d, nullptr, nullptr, swap_.GetAddressOf());
@@ -93,15 +108,20 @@ bool Presenter::CreateSwapchain(bool tryHdr) {
         if (!hdr_) LOGW("HDR requested but display/driver declined; running SDR float16 path");
     }
 
+    // Keep at most one frame in flight. A deeper queue hides short stalls but
+    // converts them into extra display latency and stale frames. This is
+    // especially important in immediate/VRR mode, where duplicate submissions
+    // should not build a queue behind the scanout.
     outputQueueTarget_ = 1;
     if (SUCCEEDED(swap_.As(&swap2_))) {
-        ThrowIfFailed(swap2_->SetMaximumFrameLatency(2), "SetMaximumFrameLatency");
+        const HRESULT latencyHr = swap2_->SetMaximumFrameLatency(1);
+        if (FAILED(latencyHr))
+            LOGW("SetMaximumFrameLatency(1) failed: 0x%08lX", (unsigned long)latencyHr);
         waitable_ = swap2_->GetFrameLatencyWaitableObject();
-        outputQueueTarget_ = 2;
         if (!waitable_)
-            LOGW("Frame-latency waitable handle unavailable; VSync pacing remains active");
+            LOGW("Frame-latency waitable handle unavailable; using present-mode pacing");
     } else {
-        LOGW("Waitable swapchain unavailable; pacing falls back to vsync only");
+        LOGW("IDXGISwapChain2 unavailable; frame-latency waitable object disabled");
     }
 
     ThrowIfFailed(swap_->GetBuffer(0, IID_PPV_ARGS(backbuf_.ReleaseAndGetAddressOf())), "GetBuffer");
@@ -258,7 +278,22 @@ bool Presenter::Present(ID3D11Texture2D* frame, bool vsync, const HudState* hudS
     }
 
     if (hud_ && hudState) hud_->Draw(backbuf_.Get(), *hudState);
-    const HRESULT hr = swap_->Present(vsync ? 1 : 0, 0);
+    UINT syncInterval = vsync ? 1u : 0u;
+    UINT presentFlags = 0;
+    if (!vsync) {
+        if (tearingSupported_) {
+            presentFlags |= DXGI_PRESENT_ALLOW_TEARING;
+        } else {
+            // The caller can still request immediate mode on older systems,
+            // but DXGI requires VSync when tearing support is unavailable.
+            syncInterval = 1;
+            if (!tearingFallbackLogged_) {
+                LOGW("Immediate/Tearing requested but unsupported; falling back to VSync");
+                tearingFallbackLogged_ = true;
+            }
+        }
+    }
+    const HRESULT hr = swap_->Present(syncInterval, presentFlags);
     if (FAILED(hr)) {
         LOGE("Swapchain Present failed 0x%08lX", (unsigned long)hr);
         return false;
@@ -278,6 +313,8 @@ void Presenter::Shutdown() {
     swap_.Reset();
     if (waitable_) { CloseHandle(waitable_); waitable_ = nullptr; }
     outputQueueTarget_ = 1;
+    tearingSupported_ = false;
+    tearingFallbackLogged_ = false;
     if (hwnd_) { DestroyWindow(hwnd_); hwnd_ = nullptr; }
     dev_ = nullptr;
 }

@@ -2,8 +2,8 @@
 //
 // Painting model: WM_PAINT -> a D2D hwnd render target redraws the whole
 // window (background, sidebar, panels, sliders, switches, accent button).
-// Native widgets survive only where the OS is genuinely better: the four
-// combo boxes (keyboard nav + long lists) and the FPS-cap edit — both
+// Native widgets survive only where the OS is genuinely better: the target,
+// GPU, frame-gen, quality and presentation combo boxes plus the FPS-cap edit — both
 // restyled dark via owner-draw + the DarkMode_Explorer theme class.
 #include "app/MainWindow.h"
 #include "util/Common.h"
@@ -49,7 +49,7 @@ namespace lay {
     constexpr int PanelPad   = 16;
     constexpr int FirstPanelY = 84;
     constexpr int TargetH  = 84;
-    constexpr int OutputH  = 86;
+    constexpr int OutputH  = 132;
     constexpr int FgH      = 176;
     constexpr int OverlayH = 110;
     constexpr int Gap      = 10;
@@ -173,7 +173,7 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         D2DCreateDpiResources();
 
         // Existing native controls keep the old HFONT until explicitly updated.
-        const int controlIds[] = { IDC_TARGET, IDC_GPU, IDC_FGMODE, IDC_QUAL, IDC_FPS_CAP };
+        const int controlIds[] = { IDC_TARGET, IDC_GPU, IDC_FGMODE, IDC_QUAL, IDC_FPS_CAP, IDC_PRESENT_MODE };
         for (int id : controlIds) {
             if (HWND control = GetDlgItem(h, id))
                 SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(gfont_), TRUE);
@@ -257,8 +257,18 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             // selector is disabled while running and takes effect on next start.
             if (!Engine::I().Running()) statusText_ = L"GPU selection saved for next start";
             InvalidateRect(hwnd_, nullptr, FALSE);
-        } else if (code == CBN_SELCHANGE && (id == IDC_FGMODE || id == IDC_QUAL || id == IDC_TARGET)) {
+        } else if (code == CBN_SELCHANGE &&
+                   (id == IDC_FGMODE || id == IDC_QUAL || id == IDC_TARGET || id == IDC_PRESENT_MODE)) {
+            if (id == IDC_PRESENT_MODE) {
+                const int selected = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_PRESENT_MODE));
+                if (selected >= 0)
+                    ui_.presentMode = static_cast<PresentMode>(std::clamp(selected, 0, 1));
+            }
             ApplySettingsLive();
+            if (id == IDC_PRESENT_MODE)
+                statusText_ = ui_.presentMode == PresentMode::ImmediateTearing
+                    ? L"Immediate presentation selected (tearing may be visible without VRR)"
+                    : L"VSync presentation selected";
         } else if (id == IDC_FPS_CAP && code == EN_CHANGE) {
             ApplySettingsLive();
         }
@@ -513,7 +523,9 @@ void MainWindow::Layout() {
     // presentation; changing it rebuilds the D3D device on the next start.
     {
         const int p = y;
-        MoveChild(IDC_GPU, mx + Dp(lay::PanelPad), p + Dp(48),
+        MoveChild(IDC_GPU, mx + Dp(lay::PanelPad), p + Dp(44),
+                  mw - 2 * Dp(lay::PanelPad), Dp(26));
+        MoveChild(IDC_PRESENT_MODE, mx + Dp(lay::PanelPad), p + Dp(96),
                   mw - 2 * Dp(lay::PanelPad), Dp(26));
     }
     y += Dp(lay::OutputH + lay::Gap);
@@ -560,6 +572,7 @@ void MainWindow::BuildChildren() {
     const DWORD combo = DWORD(CBS_DROPDOWNLIST) | DWORD(CBS_OWNERDRAWFIXED) | DWORD(CBS_HASSTRINGS);
     mk(L"COMBOBOX", combo | DWORD(WS_VSCROLL), IDC_TARGET);
     mk(L"COMBOBOX", combo | DWORD(WS_VSCROLL), IDC_GPU);
+    mk(L"COMBOBOX", combo, IDC_PRESENT_MODE);
     mk(L"COMBOBOX", combo, IDC_FGMODE);
     mk(L"COMBOBOX", combo, IDC_QUAL);
     mk(L"EDIT", DWORD(WS_BORDER) | DWORD(ES_CENTER) | DWORD(ES_NUMBER), IDC_FPS_CAP);
@@ -569,6 +582,8 @@ void MainWindow::BuildChildren() {
         ComboBox_AddString(GetDlgItem(hwnd_, IDC_FGMODE), Settings::FgModeName(FgMode(m)));
     for (int q = 0; q <= 2; ++q)
         ComboBox_AddString(GetDlgItem(hwnd_, IDC_QUAL), Settings::FgQualityName(FgQuality(q)));
+    ComboBox_AddString(GetDlgItem(hwnd_, IDC_PRESENT_MODE), L"VSync (wait for vertical refresh)");
+    ComboBox_AddString(GetDlgItem(hwnd_, IDC_PRESENT_MODE), L"Immediate (tearing / VRR)");
 }
 
 // ---------------------------------------------------------------- painting --
@@ -674,8 +689,10 @@ void MainWindow::PaintMain() {
 
     // ---- OUTPUT / GPU ----
     panel(y, Dp(lay::OutputH), L"OUTPUT / PROCESSING GPU");
-    Txt({ mx + Dp(lay::PanelPad), y + Dp(31), mx + mw - Dp(lay::PanelPad), y + Dp(45) },
-        L"Automatic prefers NVIDIA; explicit selection applies on next start.", fTiny_, pal::Text3);
+    Txt({ mx + Dp(lay::PanelPad), y + Dp(29), mx + mw - Dp(lay::PanelPad), y + Dp(42) },
+        L"Processing GPU (applies on next start)", fTiny_, pal::Text3);
+    Txt({ mx + Dp(lay::PanelPad), y + Dp(78), mx + mw - Dp(lay::PanelPad), y + Dp(91) },
+        L"Presentation synchronization", fTiny_, pal::Text3);
     y += Dp(lay::OutputH + lay::Gap);
 
     // ---- FRAME GENERATION ----
@@ -753,6 +770,7 @@ void MainWindow::SyncComboSelections() {
         }
     }
     ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_GPU), gpuSelection);
+    ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_PRESENT_MODE), int(ui_.presentMode));
     ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_FGMODE), int(ui_.fgMode));
     ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_QUAL), int(ui_.fgQuality));
     SetDlgItemInt(hwnd_, IDC_FPS_CAP, UINT(std::max(0, ui_.fpsCap)), FALSE);
@@ -763,10 +781,12 @@ void MainWindow::CollectSettings(Settings& s) const {
     const int gpu = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_GPU));
     const int m = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_FGMODE));
     const int q = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_QUAL));
+    const int pm = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_PRESENT_MODE));
     s.gpuAdapterLuid = (gpu > 0 && static_cast<size_t>(gpu - 1) < gpuAdapters_.size())
         ? gpuAdapters_[static_cast<size_t>(gpu - 1)].luid : 0;
     if (m >= 0) s.fgMode = FgMode(m);
     if (q >= 0) s.fgQuality = FgQuality(q);
+    if (pm >= 0) s.presentMode = static_cast<PresentMode>(std::clamp(pm, 0, 1));
     s.fpsCap = int(GetDlgItemInt(hwnd_, IDC_FPS_CAP, nullptr, FALSE));
     s.targetHwnd = nullptr;
 }

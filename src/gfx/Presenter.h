@@ -31,6 +31,7 @@ public:
     // Returns true only when DXGI accepted the submission (SUCCEEDED HRESULT).
     bool Present(ID3D11Texture2D* frame, bool vsync, const HudState* hudState = nullptr);
     UINT OutputQueueTarget() const { return outputQueueTarget_; }
+    bool TearingSupported() const { return tearingSupported_; }
 
     HWND      Hwnd()     const { return hwnd_; }
     uint32_t  Width()    const { return width_; }
@@ -45,6 +46,8 @@ private:
     HWND     hwnd_ = nullptr;
     uint32_t width_ = 0, height_ = 0;
     bool     hdr_ = false;
+    bool     tearingSupported_ = false;
+    bool     tearingFallbackLogged_ = false;
     UINT     outputQueueTarget_ = 1;
     Hud*     hud_ = nullptr;
 
@@ -61,7 +64,6 @@ private:
     CPtr<ID3D11VertexShader>     blitVs_;
     CPtr<ID3D11PixelShader>      blitPs_;
     CPtr<ID3D11SamplerState>     blitSampler_;
-    bool                         vsyncOn_ = true;
 };
 
 } // namespace fs

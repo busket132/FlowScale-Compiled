@@ -102,6 +102,14 @@ bool Engine::Start(HWND target, const Settings& s) {
     // 2) Presenter on the target's monitor.
     HMONITOR mon = MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST);
     if (!presenter_.Init(dev_, mon, /*tryHdr*/ false)) { Stop(); return false; }
+    if (settings_.presentMode == PresentMode::ImmediateTearing) {
+        if (presenter_.TearingSupported())
+            LOGI("Presentation mode: immediate (DXGI tearing enabled; VRR is driver/display dependent)");
+        else
+            LOGW("Presentation mode requested immediate/tearing, but DXGI does not support it; using VSync");
+    } else {
+        LOGI("Presentation mode: VSync");
+    }
     presenter_.SetHud(&hud_);
     if (!hud_.Init(dev_, presenter_.Width(), presenter_.Height(), DXGI_FORMAT_B8G8R8A8_UNORM))
         LOGW("HUD init failed; continuing without overlay");
@@ -230,6 +238,8 @@ void Engine::PresentLoop(std::stop_token st) {
         // Read a consistent settings snapshot before waiting. FPS cap changes
         // therefore take effect without restarting the capture session.
         const Settings s = CurrentSettings();
+        const bool immediatePresent =
+            s.presentMode == PresentMode::ImmediateTearing && presenter_.TearingSupported();
         const double minInterval = s.fpsCap > 0 ? 1.0 / s.fpsCap : 0.0;
         double now = presenter_.WaitTick(minInterval);
 
@@ -290,6 +300,16 @@ void Engine::PresentLoop(std::stop_token st) {
 
         // --- decide what this display tick shows ---------------------------
         const TickDecision d = TickPacer(now);
+
+        // In immediate/VRR mode, do not enqueue the same surface again just
+        // because another display tick occurred. The scanout retains the last
+        // image until a genuinely new real/generated sample is ready. This
+        // avoids filling the flip queue with duplicate HOLD presents.
+        if (immediatePresent && d.kind == TickDecision::Kind::Skip) {
+            Sleep(1); // avoid a hot loop when the waitable object is already signaled
+            continue;
+        }
+
         ID3D11Texture2D* frame = nullptr;
         bool repeatFrame = (d.kind == TickDecision::Kind::Skip);
         bool generatedFrame = false;
@@ -320,7 +340,7 @@ void Engine::PresentLoop(std::stop_token st) {
 
         // If FG is warming up or a generated sample failed, retain the last
         // valid output. Never count that as a newly generated frame.
-        if (!frame) {
+        if (!frame && !immediatePresent) {
             frame = lastPresented_.Get();
             repeatFrame = (frame != nullptr);
         }
@@ -339,9 +359,10 @@ void Engine::PresentLoop(std::stop_token st) {
         if (auto* wgc = dynamic_cast<WGCCapture*>(capture_.get()))
             hud.captureQueueDepth = float(wgc->PendingCount());
 
+        const bool useVSync = !immediatePresent;
         const bool presentAccepted = s.showHud
-            ? presenter_.Present(frame, true, &hud)
-            : presenter_.Present(frame, true, nullptr);
+            ? presenter_.Present(frame, useVSync, &hud)
+            : presenter_.Present(frame, useVSync, nullptr);
 
         if (presentAccepted) {
             ++presents;

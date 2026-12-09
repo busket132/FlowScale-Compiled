@@ -11,6 +11,13 @@ typedef enum DXGI_FEATURE {
     DXGI_FEATURE_PRESENT_ALLOW_TEARING = 0,
 } DXGI_FEATURE;
 
+// DXGI 1.5+ flags used by the low-latency borderless-present path.
+enum : UINT {
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT = 0x40,
+    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING = 0x800,
+    DXGI_PRESENT_ALLOW_TEARING = 0x200,
+};
+
 typedef struct DXGI_HDR_METADATA_HDR10 {
     UINT16 RedPrimary[2]; UINT16 GreenPrimary[2]; UINT16 BluePrimary[2];
     UINT16 WhitePoint[2]; UINT MaxMasteringLuminance; UINT MinMasteringLuminance;
