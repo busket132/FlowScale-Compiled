@@ -41,13 +41,14 @@ void FrameGen::BuildYChain(YChain& y) {
     makeSrv(y.rgba.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, y.rgbaSrv);
 
     const UINT lumaBind = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-    makeTex(w_, h_, DXGI_FORMAT_R8_UNORM, lumaBind, y.full);
-    makeTex(w_ / 2, h_ / 2, DXGI_FORMAT_R8_UNORM, lumaBind, y.half);
-    makeTex(w_ / 4, h_ / 4, DXGI_FORMAT_R8_UNORM, lumaBind, y.quart);
-    makeSrv(y.full.Get(), DXGI_FORMAT_R8_UNORM, y.fullSrv);
+    const uint32_t halfW = std::max(1u, w_ / 2);
+    const uint32_t halfH = std::max(1u, h_ / 2);
+    const uint32_t quartW = std::max(1u, halfW / 2);
+    const uint32_t quartH = std::max(1u, halfH / 2);
+    makeTex(halfW, halfH, DXGI_FORMAT_R8_UNORM, lumaBind, y.half);
+    makeTex(quartW, quartH, DXGI_FORMAT_R8_UNORM, lumaBind, y.quart);
     makeSrv(y.half.Get(), DXGI_FORMAT_R8_UNORM, y.halfSrv);
     makeSrv(y.quart.Get(), DXGI_FORMAT_R8_UNORM, y.quartSrv);
-    makeUav(y.full.Get(), DXGI_FORMAT_R8_UNORM, y.fullUav);
     makeUav(y.half.Get(), DXGI_FORMAT_R8_UNORM, y.halfUav);
     makeUav(y.quart.Get(), DXGI_FORMAT_R8_UNORM, y.quartUav);
 }
@@ -58,24 +59,30 @@ void FrameGen::ComputeYChain(YChain& y) {
     ID3D11ShaderResourceView* nullSrv[1] = { nullptr };
 
     auto dispatchLuma = [&](CShader& cs, ID3D11ShaderResourceView* srv,
-                            CPtr<ID3D11UnorderedAccessView>& uav, uint32_t w, uint32_t h) {
+                            CPtr<ID3D11UnorderedAccessView>& uav,
+                            uint32_t srcW, uint32_t srcH, uint32_t dstW, uint32_t dstH) {
         FgCb p{};
-        p.srcSize[0] = w_; p.srcSize[1] = h_;
-        p.dstSize[0] = w;  p.dstSize[1] = h;
+        p.srcSize[0] = srcW; p.srcSize[1] = srcH;
+        p.dstSize[0] = dstW; p.dstSize[1] = dstH;
         UploadCb(ctx, cb_.Get(), p);
         ctx->CSSetConstantBuffers(0, 1, cb_.GetAddressOf());
         ctx->CSSetShaderResources(0, 1, &srv);
         ctx->CSSetUnorderedAccessViews(0, 1, uav.GetAddressOf(), nullptr);
         ctx->CSSetShader(cs.Get(), nullptr, 0);
-        ctx->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+        ctx->Dispatch((dstW + 7) / 8, (dstH + 7) / 8, 1);
         ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
         ctx->CSSetShaderResources(0, 1, nullSrv);
         ctx->CSSetShader(nullptr, nullptr, 0);
     };
 
-    dispatchLuma(toY_,   y.rgbaSrv.Get(), y.fullUav,  w_,     h_);
-    dispatchLuma(down2x_, y.fullSrv.Get(), y.halfUav, w_ / 2, h_ / 2);
-    dispatchLuma(down2x_, y.halfSrv.Get(), y.quartUav, w_ / 4, h_ / 4);
+    // Generate half-resolution luma directly from the captured RGBA image.
+    // This removes the full-resolution luma surface and one full-screen pass.
+    const uint32_t halfW = std::max(1u, w_ / 2);
+    const uint32_t halfH = std::max(1u, h_ / 2);
+    const uint32_t quartW = std::max(1u, halfW / 2);
+    const uint32_t quartH = std::max(1u, halfH / 2);
+    dispatchLuma(toY_, y.rgbaSrv.Get(), y.halfUav, w_, h_, halfW, halfH);
+    dispatchLuma(down2x_, y.halfSrv.Get(), y.quartUav, halfW, halfH, quartW, quartH);
 }
 
 void FrameGen::RecomputeFlow() {
@@ -198,11 +205,14 @@ bool FrameGen::Init(Device& dev, uint32_t srcW, uint32_t srcH, FgQuality q, floa
 void FrameGen::ApplySettings(FgQuality q, float artifactSup) {
     switch (q) {
     case FgQuality::Performance:
-        coarseR_ = 6; refineR_ = 0; useRefine_ = false; gridStep_ = 16; break;
+        // Tuned for real-time 1440p FG: smaller block-search radius, no
+        // half-resolution refinement. This cuts the expensive search work
+        // by more than half versus the old Performance preset.
+        coarseR_ = 4; refineR_ = 0; useRefine_ = false; gridStep_ = 16; break;
     case FgQuality::Balanced:
-        coarseR_ = 8; refineR_ = 3; useRefine_ = true; gridStep_ = 16; break;
+        coarseR_ = 6; refineR_ = 2; useRefine_ = true; gridStep_ = 16; break;
     case FgQuality::Quality:
-        coarseR_ = 10; refineR_ = 4; useRefine_ = true; gridStep_ = 16; break;
+        coarseR_ = 8; refineR_ = 3; useRefine_ = true; gridStep_ = 16; break;
     }
     // Artifact suppression slider: stronger = smaller flow clamp + harder occlusion falloff.
     // Keep motion vectors bounded. The previous range allowed very large
@@ -247,21 +257,21 @@ ID3D11Texture2D* FrameGen::Generate(double t) {
     p.gridStep = gridStep_;
     UploadCb(ctx, cb_.Get(), p);
 
-    ID3D11ShaderResourceView* srvs[5] = {
-        a_.rgbaSrv.Get(), b_.rgbaSrv.Get(), a_.fullSrv.Get(), b_.fullSrv.Get(), flowBSrv_.Get()
+    ID3D11ShaderResourceView* srvs[3] = {
+        a_.rgbaSrv.Get(), b_.rgbaSrv.Get(), flowBSrv_.Get()
     };
     ID3D11UnorderedAccessView* nullUav = nullptr;
     ID3D11SamplerState* sams[2] = { samPoint_.Get(), samLinear_.Get() };
 
     ctx->CSSetConstantBuffers(0, 1, cb_.GetAddressOf());
-    ctx->CSSetShaderResources(0, 5, srvs);
+    ctx->CSSetShaderResources(0, 3, srvs);
     ctx->CSSetSamplers(0, 2, sams);
     ctx->CSSetUnorderedAccessViews(0, 1, outUav_.GetAddressOf(), nullptr);
     ctx->CSSetShader(blend_.Get(), nullptr, 0);
     ctx->Dispatch((w_ + 7) / 8, (h_ + 7) / 8, 1);
     ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
-    ID3D11ShaderResourceView* nullSrv[5] = {};
-    ctx->CSSetShaderResources(0, 5, nullSrv);
+    ID3D11ShaderResourceView* nullSrv[3] = {};
+    ctx->CSSetShaderResources(0, 3, nullSrv);
     ctx->CSSetShader(nullptr, nullptr, 0);
     hasOutput_ = true;
     return out_.Get();

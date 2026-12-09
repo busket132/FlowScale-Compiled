@@ -1,7 +1,7 @@
 // FlowScale — frame generation: flow-based interpolation engine.
 //
 // Pipeline on every new real frame:
-//   rgba_to_y  -> yA (full)  -> downsample2x -> yB (1/2) -> downsample2x -> yC (1/4)
+//   rgba_to_y_half -> yB (1/2) -> downsample2x -> yC (1/4)
 //   flow_coarse(Yc_prev, Yc_cur) -> flowA   (search, 1/4-res SAD, source-px vectors)
 //   flow_refine(Yb_prev, Yb_cur, flowA) -> flowB (+ parabola sub-pixel)
 // On generated ticks:
@@ -72,11 +72,11 @@ public:
     uint32_t Height() const { return h_; }
 
 private:
-    struct YChain {  // rgba + luma pyramid (full / 1/2 / 1/4)
+    struct YChain {  // rgba + reduced luma pyramid (1/2 / 1/4)
         CPtr<ID3D11Texture2D> rgba;
-        CPtr<ID3D11Texture2D> full, half, quart;
-        CPtr<ID3D11ShaderResourceView> rgbaSrv, fullSrv, halfSrv, quartSrv;
-        CPtr<ID3D11UnorderedAccessView> fullUav, halfUav, quartUav;
+        CPtr<ID3D11Texture2D> half, quart;
+        CPtr<ID3D11ShaderResourceView> rgbaSrv, halfSrv, quartSrv;
+        CPtr<ID3D11UnorderedAccessView> halfUav, quartUav;
     };
     void BuildYChain(YChain& y);
     void ComputeYChain(YChain& y);          // rgba -> full -> half -> quart
