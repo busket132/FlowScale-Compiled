@@ -11,7 +11,6 @@
 #include <commctrl.h>
 #include <windowsx.h>
 #include <uxtheme.h>
-#include <shellapi.h>
 #include <algorithm>
 
 #pragma comment(lib, "uxtheme.lib")
@@ -155,7 +154,6 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
 
-<<<<<<< HEAD
     case WM_DPICHANGED: {
         // Keep the window and every child control in the same physical-pixel
         // coordinate space when moving between monitors with different DPI.
@@ -185,37 +183,6 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
 
-=======
-    case WM_DPICHANGED: {
-        // Keep the window and every child control in the same physical-pixel
-        // coordinate space when moving between monitors with different DPI.
-        const UINT newDpi = HIWORD(wp) ? HIWORD(wp) : LOWORD(wp);
-        dpi_ = newDpi ? newDpi : 96;
-
-        const RECT* suggested = reinterpret_cast<const RECT*>(lp);
-        if (suggested) {
-            SetWindowPos(h, nullptr,
-                         suggested->left, suggested->top,
-                         suggested->right - suggested->left,
-                         suggested->bottom - suggested->top,
-                         SWP_NOZORDER | SWP_NOACTIVATE);
-        }
-
-        D2DCreateDpiResources();
-
-        // Existing native controls keep the old HFONT until explicitly updated.
-        const int controlIds[] = { IDC_TARGET, IDC_ALGO, IDC_FGMODE, IDC_QUAL, IDC_FPS_CAP };
-        for (int id : controlIds) {
-            if (HWND control = GetDlgItem(h, id))
-                SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(gfont_), TRUE);
-        }
-
-        Layout();
-        InvalidateRect(h, nullptr, FALSE);
-        return 0;
-    }
-
->>>>>>> a9bb3dba9c602d64263080dda4c8da96a9d3eaf9
     case WM_SIZE: {
         if (wp == SIZE_MINIMIZED) return 0;
 
@@ -907,4 +874,6 @@ void MainWindow::UpdateStatus() {
     }
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
+
+
 } // namespace fs
