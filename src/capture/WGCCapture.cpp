@@ -53,6 +53,35 @@ IGraphicsCaptureSessionRateControl : public IInspectable {
     virtual HRESULT STDMETHODCALLTYPE put_MinUpdateInterval(WgcAbiTimeSpan value) = 0;
 };
 
+// Cursor control is available from Windows 10 version 2004. Query it at
+// runtime so older supported WGC systems continue to work without the option.
+MIDL_INTERFACE("2C39AE40-7D2E-5044-804E-8B6799D4CF9E")
+IGraphicsCaptureSessionCursorControl : public IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_IsCursorCaptureEnabled(BYTE* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE put_IsCursorCaptureEnabled(BYTE value) = 0;
+};
+
+void DisableCursorCapture(const wgc::GraphicsCaptureSession& session) {
+    CPtr<IGraphicsCaptureSessionCursorControl> cursorControl;
+    const HRESULT queryHr = winrt::get_unknown(session)->QueryInterface(
+        IID_PPV_ARGS(cursorControl.GetAddressOf()));
+    if (queryHr == E_NOINTERFACE) {
+        LOGI("WGC cursor capture control unavailable; keeping the OS default");
+        return;
+    }
+    if (FAILED(queryHr)) {
+        LOGW("WGC cursor capture query failed: 0x%08lX", (unsigned long)queryHr);
+        return;
+    }
+
+    const HRESULT setHr = cursorControl->put_IsCursorCaptureEnabled(BYTE{ 0 });
+    if (FAILED(setHr)) {
+        LOGW("WGC cursor capture disable failed: 0x%08lX", (unsigned long)setHr);
+    } else {
+        LOGI("WGC cursor capture disabled");
+    }
+}
+
 void RequestUnthrottledCapture(const wgc::GraphicsCaptureSession& session) {
     CPtr<IGraphicsCaptureSessionRateControl> rateControl;
     const HRESULT queryHr = winrt::get_unknown(session)->QueryInterface(
@@ -167,6 +196,7 @@ bool WGCCapture::Start(Device& dev, HWND hwnd) {
         // The session (pool.CreateCaptureSession(item)) owns capture start/stop:
         // Direct3D11CaptureFramePool itself has neither StartCapture nor StopCapture.
         session_ = pool_.CreateCaptureSession(item_);
+        DisableCursorCapture(session_);
         RequestUnthrottledCapture(session_);
 
         // Keep the pool resized to the window while content size changes.
