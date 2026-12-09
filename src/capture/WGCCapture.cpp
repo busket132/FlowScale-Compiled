@@ -156,16 +156,11 @@ bool WGCCapture::CopyPendingSurface(ID3D11Texture2D* destination, double* arriva
         std::lock_guard<std::mutex> g(pendingMtx_);
         if (pendingFrames_.empty()) return false;
 
-        // The engine is a real-time consumer: processing an old queued frame
-        // after a newer one has arrived only adds latency. Keep the newest
-        // surface and account for every superseded frame.
-        const std::size_t stale = pendingFrames_.size() - 1;
-        if (stale)
-            framesDropped_.fetch_add(static_cast<uint64_t>(stale), std::memory_order_relaxed);
-
-        frame = pendingFrames_.back().frame;
-        captureTime = pendingFrames_.back().time;
-        pendingFrames_.clear();
+        // CHANGED: Process frames in order (FIFO), don't skip to back
+        // This ensures every captured frame is processed, not discarded as "stale"
+        frame = pendingFrames_.front().frame;
+        captureTime = pendingFrames_.front().time;
+        pendingFrames_.pop_front();  // Remove only the one we're processing
     }
     if (!frame) return false;
 
