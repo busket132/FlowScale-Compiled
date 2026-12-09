@@ -218,7 +218,7 @@ void Engine::PresentLoop(std::stop_token st) {
 
     constexpr size_t kMaxOutputQueue = 16;  // Increased from 8 to handle higher refresh rates (120Hz+)
     constexpr size_t kMaxOutputSlots = 10;
-    constexpr double kMinPlayoutDelay = 0.008;
+    constexpr double kMinPlayoutDelay = 0.020;  // Increased from 0.008 to 0.020 (20ms minimum buffer for GPU work)
     constexpr double kMaxPlayoutDelay = 0.120;
 
     std::vector<OutputSlot> slots;
