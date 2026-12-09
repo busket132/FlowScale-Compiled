@@ -242,15 +242,7 @@ ID3D11ShaderResourceView* Presenter::EnsureSourceView(ID3D11Texture2D* frame) {
 }
 
 bool Presenter::TryAcquireFrameSlot() {
-    if (!waitable_ || waitableErrorLogged_) return true;
-    const DWORD result = WaitForSingleObject(waitable_, 0);
-    if (result == WAIT_OBJECT_0) return true;
-    if (result == WAIT_TIMEOUT) return false;
-    if (!waitableErrorLogged_) {
-        LOGW("Frame-latency waitable query failed (error=%lu); disabling waitable pacing",
-             static_cast<unsigned long>(GetLastError()));
-        waitableErrorLogged_ = true;
-    }
+    // NO SYNC - always return true, never block
     return true;
 }
 
@@ -327,23 +319,10 @@ bool Presenter::Present(ID3D11Texture2D* frame, bool vsync, const HudState* hudS
     // Let D3D11 manage the command queue internally.
     // ctx->Flush();  ← REMOVED: was causing CPU stalls
 
-    UINT syncInterval = vsync ? 1u : 0u;
-    UINT presentFlags = 0;
-    if (!vsync) {
-        if (tearingSupported_) {
-            presentFlags |= DXGI_PRESENT_ALLOW_TEARING;
-        } else {
-            // The caller can still request immediate mode on older systems,
-            // but DXGI requires VSync when tearing support is unavailable.
-            syncInterval = 1;
-            if (!tearingFallbackLogged_) {
-                LOGW("Immediate/Tearing requested but unsupported; falling back to VSync");
-                tearingFallbackLogged_ = true;
-            }
-        }
-    }
-
-    // Present with minimal stalling: use non-blocking flags when possible
+    UINT syncInterval = 0;  // NO VSYNC - immediate mode always
+    UINT presentFlags = DXGI_PRESENT_ALLOW_TEARING;  // Tearing allowed, no sync
+    
+    // Present with zero sync - no blocking, no waitable, pure throughput
     const HRESULT hr = swap_->Present(syncInterval, presentFlags);
     if (FAILED(hr)) {
         LOGE("Swapchain Present failed 0x%08lX", (unsigned long)hr);
