@@ -216,7 +216,7 @@ void Engine::PresentLoop(std::stop_token st) {
         bool generated = false;
     };
 
-    constexpr size_t kMaxOutputQueue = 8;
+    constexpr size_t kMaxOutputQueue = 16;  // Increased from 8 to handle higher refresh rates (120Hz+)
     constexpr size_t kMaxOutputSlots = 10;
     constexpr double kMinPlayoutDelay = 0.008;
     constexpr double kMaxPlayoutDelay = 0.120;
