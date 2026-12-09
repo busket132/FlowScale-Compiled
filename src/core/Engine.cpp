@@ -429,6 +429,9 @@ void Engine::PresentLoop(std::stop_token st) {
                     }
                     if (frameGen_.CurrentFrame())
                         currentEndpoint = frameGen_.CurrentFrame();
+                } else {
+                    // FG OFF: skip GPU work, just use captured frame directly
+                    frameGenReady = false;
                 }
 
                 const int factor = FrameFactor(s.fgMode);
