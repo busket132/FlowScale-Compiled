@@ -110,18 +110,23 @@ void LimitCaptureRateToMonitor(const wgc::GraphicsCaptureSession& session, HWND 
         return;
     }
 
-    // The presenter cannot display more than one new image per monitor refresh.
-    // Capping WGC here avoids copying every uncapped game frame only to discard
-    // most of them later in the playout queue.
+    // Keep a small headroom over the monitor refresh. MinUpdateInterval is a
+    // minimum spacing, not a phase-locked display clock; matching it exactly to
+    // 60 Hz can make WGC underdeliver when capture/compositor scheduling jitters.
+    // The headroom still prevents copying every uncapped game frame only to
+    // discard most of them later in the playout queue.
     const double refreshRateHz = TargetMonitorRefreshRate(hwnd);
-    const INT64 interval100ns = static_cast<INT64>(10'000'000.0 / refreshRateHz + 0.5);
+    constexpr double kCaptureHeadroom = 1.10;
+    const double captureLimitHz = refreshRateHz * kCaptureHeadroom;
+    const double minIntervalMs = 1000.0 / captureLimitHz;
+    const INT64 interval100ns = static_cast<INT64>(10'000'000.0 / captureLimitHz + 0.5);
     const HRESULT setHr = rateControl->put_MinUpdateInterval(WgcAbiTimeSpan{ interval100ns });
     if (FAILED(setHr)) {
         LOGW("WGC MinUpdateInterval(%.3f ms) failed: 0x%08lX",
-             1000.0 / refreshRateHz, (unsigned long)setHr);
+             minIntervalMs, (unsigned long)setHr);
     } else {
-        LOGI("WGC capture limited to monitor cadence: %.2f Hz (%.3f ms minimum interval)",
-             refreshRateHz, 1000.0 / refreshRateHz);
+        LOGI("WGC capture limited to %.2f Hz (monitor %.2f Hz, %.3f ms minimum interval)",
+             captureLimitHz, refreshRateHz, minIntervalMs);
     }
 }
 
