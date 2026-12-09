@@ -132,3 +132,7 @@ endif()
 if (TARGET FlowScale)
     install(TARGETS FlowScale RUNTIME DESTINATION .)
 endif()
+
+if(MSVC)
+    target_link_options(FlowScale PRIVATE /MANIFEST:NO)
+endif()
