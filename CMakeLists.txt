@@ -26,11 +26,8 @@ set(FS_APP_SRC
     src/capture/WGCCapture.cpp
     src/capture/DDACapture.cpp
     src/framegen/FrameGen.cpp
+    src/neural/NeuralEngine.cpp
 )
-
-if (FLOWSCALE_WITH_NEURAL)
-    list(APPEND FS_APP_SRC src/neural/NeuralEngine.cpp)
-endif()
 
 # ------------------------------------------------------------- main exe -----
 if (WIN32)
