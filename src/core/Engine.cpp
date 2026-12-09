@@ -233,6 +233,8 @@ void Engine::PresentLoop(std::stop_token st) {
     uint32_t presents = 0;
     uint32_t generatedPresented = 0;
     uint32_t outputDropped = 0;
+    std::deque<double> presentTimes;  // Track actual Present() timings
+    constexpr size_t kPresentTimeWindow = 300;
     auto* wgcStats = dynamic_cast<WGCCapture*>(capture_.get());
     uint64_t lastCaptureCount = wgcStats ? wgcStats->FramesArrived() : 0;
     uint64_t lastCaptureDropCount = wgcStats ? wgcStats->FramesDropped() : 0;
@@ -501,6 +503,10 @@ void Engine::PresentLoop(std::stop_token st) {
                     ++presents;
                     if (item.generated) ++generatedPresented;
                     const double presentedAt = Timer::Now();
+                    presentTimes.push_back(presentedAt);
+                    if (presentTimes.size() > kPresentTimeWindow) {
+                        presentTimes.pop_front();
+                    }
                     stats.OnPresent(presentedAt);
                     stats.OnFrameLatency(std::max(0.0, presentedAt - item.sourceTime));
                     lastPresentTime = presentedAt;
@@ -526,10 +532,21 @@ void Engine::PresentLoop(std::stop_token st) {
                     lastCaptureDropCount = droppedCount;
                 }
 
+                // Calculate true Output FPS based on actual Present() timings
+                double outFps = 0.0;
+                if (presentTimes.size() >= 2) {
+                    const double timeSpan = presentTimes.back() - presentTimes.front();
+                    if (timeSpan > 1e-6) {
+                        outFps = double(presentTimes.size() - 1) / timeSpan;
+                    }
+                } else if (presents > 0) {
+                    outFps = double(presents) / elapsed;  // Fallback to counter-based
+                }
+
                 stats.SetSrcFps(static_cast<float>(captureRate));
                 stats.SetConsumedFps(static_cast<float>(consumedRate));
                 stats.SetDroppedFps(static_cast<float>(captureDroppedRate));
-                stats.SetOutFps(static_cast<float>(double(presents) / elapsed));
+                stats.SetOutFps(static_cast<float>(outFps));
                 stats.SetGenFps(static_cast<float>(double(generatedPresented) / elapsed));
                 stats.SetRepeatFps(0.0f);
                 stats.SetCaptureQueueDepth(wgcStats
