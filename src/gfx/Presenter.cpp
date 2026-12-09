@@ -130,13 +130,18 @@ bool Presenter::CreateSwapchain(bool tryHdr) {
     outputQueueTarget_ = 1;
     if (SUCCEEDED(swap_.As(&swap2_))) {
         // Increased from 1 to 3 frames to allow higher refresh rates
-        // On some systems, SetMaximumFrameLatency(1) causes artificial 60Hz cap
         const HRESULT latencyHr = swap2_->SetMaximumFrameLatency(3);
         if (FAILED(latencyHr))
             LOGW("SetMaximumFrameLatency(3) failed: 0x%08lX", (unsigned long)latencyHr);
-        waitable_ = swap2_->GetFrameLatencyWaitableObject();
-        if (!waitable_)
-            LOGW("Frame-latency waitable handle unavailable; using present-mode pacing");
+        
+        // DISABLED: Frame-latency waitable causes artificial frame rate caps on mobile GPUs
+        // GetFrameLatencyWaitableObject returns handle that can WAIT_TIMEOUT, blocking Present
+        // Even with SetMaximumFrameLatency(3), waitable still limits to ~60Hz on RTX 3070 laptop
+        // Disabling it and relying on VSync syncInterval=1 is more reliable
+        // waitable_ = swap2_->GetFrameLatencyWaitableObject();
+        waitable_ = nullptr;
+        
+        LOGI("Frame-latency waitable disabled for stability; using VSync only");
     } else {
         LOGW("IDXGISwapChain2 unavailable; frame-latency waitable object disabled");
     }
