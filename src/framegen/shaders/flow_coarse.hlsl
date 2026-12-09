@@ -18,19 +18,28 @@ cbuffer FgParams : register(b0)
     float sharpen;
 }
 
+// Five-sample cross SAD. The old 3x3 patch loaded nine pairs for every
+// candidate displacement; this preserves a center + cardinal structure with
+// substantially fewer texture reads. PatchEnergy still rejects flat regions.
 float SadBlock(int2 curC, int2 prevC)
 {
-    float sad = 0.0;
-    [unroll]
-    for (int j = -1; j <= 1; ++j)
-    [unroll]
-    for (int i = -1; i <= 1; ++i)
-    {
-        const int2 d = int2(i, j);
-        const int2 pc = clamp(prevC + d, int2(0, 0), int2(srcSize) / 4 - 1);
-        const int2 cc = clamp(curC + d,  int2(0, 0), int2(srcSize) / 4 - 1);
-        sad += abs(texPrev.Load(int3(pc, 0)) - texCur.Load(int3(cc, 0)));
-    }
+    const int2 hi = int2(srcSize) / 4 - 1;
+    const int2 c0 = clamp(curC, int2(0, 0), hi);
+    const int2 p0 = clamp(prevC, int2(0, 0), hi);
+    const int2 left = int2(-1, 0);
+    const int2 right = int2(1, 0);
+    const int2 up = int2(0, -1);
+    const int2 down = int2(0, 1);
+
+    float sad = abs(texPrev.Load(int3(p0, 0)) - texCur.Load(int3(c0, 0)));
+    sad += abs(texPrev.Load(int3(clamp(p0 + left, int2(0, 0), hi), 0)) -
+               texCur.Load(int3(clamp(c0 + left, int2(0, 0), hi), 0)));
+    sad += abs(texPrev.Load(int3(clamp(p0 + right, int2(0, 0), hi), 0)) -
+               texCur.Load(int3(clamp(c0 + right, int2(0, 0), hi), 0)));
+    sad += abs(texPrev.Load(int3(clamp(p0 + up, int2(0, 0), hi), 0)) -
+               texCur.Load(int3(clamp(c0 + up, int2(0, 0), hi), 0)));
+    sad += abs(texPrev.Load(int3(clamp(p0 + down, int2(0, 0), hi), 0)) -
+               texCur.Load(int3(clamp(c0 + down, int2(0, 0), hi), 0)));
     return sad;
 }
 
@@ -92,7 +101,7 @@ void main(uint3 dt : SV_DispatchThreadID)
 
     const float uniqueness = saturate((second - best) * 12.0);
     const float textureConfidence = saturate(PatchEnergy(center) * 24.0);
-    const float matchConfidence = saturate(1.0 - best / 2.25);
+    const float matchConfidence = saturate(1.0 - best / 1.65);
     const float confidence = uniqueness * textureConfidence * matchConfidence;
 
     dstF[dt.xy] = float4(float2(bestD) * 4.0, confidence, best);

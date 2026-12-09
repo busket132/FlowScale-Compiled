@@ -1,5 +1,4 @@
-// FrameGen pass: 2x2 box downsample for the luma pyramid (dstSize = half of source).
-//   t0 R8 source, u0 R8 destination, b0 FgParams
+// FrameGen pass: 2x2 box downsample for the luma pyramid.
 Texture2D<float> texSrc  : register(t0);
 RWTexture2D<float> dstY  : register(u0);
 
@@ -21,10 +20,12 @@ cbuffer FgParams : register(b0)
 void main(uint3 dt : SV_DispatchThreadID)
 {
     if (dt.x >= dstSize.x || dt.y >= dstSize.y) return;
-    const int2 src = int2(dt.x, dt.y) * 2;
-    const float s = texSrc.Load(int3(src, 0))
-                  + texSrc.Load(int3(src + int2(1, 0), 0))
-                  + texSrc.Load(int3(src + int2(0, 1), 0))
-                  + texSrc.Load(int3(src + int2(1, 1), 0));
+    const uint2 p = dt.xy * 2;
+    const uint2 hi = srcSize - 1;
+    const float s =
+        texSrc.Load(int3(min(p, hi), 0)) +
+        texSrc.Load(int3(min(p + uint2(1, 0), hi), 0)) +
+        texSrc.Load(int3(min(p + uint2(0, 1), hi), 0)) +
+        texSrc.Load(int3(min(p + uint2(1, 1), hi), 0));
     dstY[dt.xy] = s * 0.25;
 }

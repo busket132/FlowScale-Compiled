@@ -18,44 +18,43 @@ cbuffer FgParams : register(b0)
     float sharpen;
 }
 
+// Five-sample cross SAD instead of a 4x4 / 16-sample patch. Refinement is a
+// local adjustment around the coarse vector, so a compact cross is sufficient
+// for the fast path and keeps the optional quality pass affordable.
 float SadBlockHalf(int2 curC, int2 prevC)
 {
-    float sad = 0.0;
-    [unroll]
-    for (int j = -2; j < 2; ++j)
-    [unroll]
-    for (int i = -2; i < 2; ++i)
-    {
-        const int2 d = int2(i, j);
-        const int2 pc = clamp(prevC + d, int2(0, 0), int2(srcSize) / 2 - 1);
-        const int2 cc = clamp(curC + d,  int2(0, 0), int2(srcSize) / 2 - 1);
-        sad += abs(texPrev.Load(int3(pc, 0)) - texCur.Load(int3(cc, 0)));
-    }
+    const int2 hi = int2(srcSize) / 2 - 1;
+    const int2 c0 = clamp(curC, int2(0, 0), hi);
+    const int2 p0 = clamp(prevC, int2(0, 0), hi);
+    float sad = abs(texPrev.Load(int3(p0, 0)) - texCur.Load(int3(c0, 0)));
+    sad += abs(texPrev.Load(int3(clamp(p0 + int2(-1, 0), int2(0, 0), hi), 0)) -
+               texCur.Load(int3(clamp(c0 + int2(-1, 0), int2(0, 0), hi), 0)));
+    sad += abs(texPrev.Load(int3(clamp(p0 + int2(1, 0), int2(0, 0), hi), 0)) -
+               texCur.Load(int3(clamp(c0 + int2(1, 0), int2(0, 0), hi), 0)));
+    sad += abs(texPrev.Load(int3(clamp(p0 + int2(0, -1), int2(0, 0), hi), 0)) -
+               texCur.Load(int3(clamp(c0 + int2(0, -1), int2(0, 0), hi), 0)));
+    sad += abs(texPrev.Load(int3(clamp(p0 + int2(0, 1), int2(0, 0), hi), 0)) -
+               texCur.Load(int3(clamp(c0 + int2(0, 1), int2(0, 0), hi), 0)));
     return sad;
 }
 
 float PatchEnergyHalf(int2 c)
 {
+    const int2 hi = int2(srcSize) / 2 - 1;
     float sum = 0.0;
     [unroll]
-    for (int y = -2; y < 2; ++y)
+    for (int y = -1; y <= 1; ++y)
     [unroll]
-    for (int x = -2; x < 2; ++x)
-    {
-        const int2 p = clamp(c + int2(x, y), int2(0, 0), int2(srcSize) / 2 - 1);
-        sum += texCur.Load(int3(p, 0));
-    }
-    const float mean = sum / 16.0;
+    for (int x = -1; x <= 1; ++x)
+        sum += texCur.Load(int3(clamp(c + int2(x, y), int2(0, 0), hi), 0));
+    const float mean = sum / 9.0;
     float energy = 0.0;
     [unroll]
-    for (int yy = -2; yy < 2; ++yy)
+    for (int yy = -1; yy <= 1; ++yy)
     [unroll]
-    for (int xx = -2; xx < 2; ++xx)
-    {
-        const int2 p = clamp(c + int2(xx, yy), int2(0, 0), int2(srcSize) / 2 - 1);
-        energy += abs(texCur.Load(int3(p, 0)) - mean);
-    }
-    return energy / 16.0;
+    for (int xx = -1; xx <= 1; ++xx)
+        energy += abs(texCur.Load(int3(clamp(c + int2(xx, yy), int2(0, 0), hi), 0)) - mean);
+    return energy / 9.0;
 }
 
 [numthreads(8, 8, 1)]
@@ -117,7 +116,7 @@ void main(uint3 dt : SV_DispatchThreadID)
 
     const float uniqueness = saturate((second - best) * 5.0);
     const float textureConfidence = saturate(PatchEnergyHalf(center) * 18.0);
-    const float matchConfidence = saturate(1.0 - best / 4.0);
+    const float matchConfidence = saturate(1.0 - best / 2.1);
     const float refinedConfidence = uniqueness * textureConfidence * matchConfidence;
     const float confidence = min(prior.z, refinedConfidence);
 

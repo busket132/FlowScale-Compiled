@@ -1,11 +1,10 @@
-// Confidence-aware bidirectional warp. Low-confidence areas fall back to a
-// simple temporal blend at the original pixel position instead of applying an
-// unreliable vector that can tear large parts of the image.
+// Confidence-aware bidirectional warp with a cheap fallback path.
+// Hot/high-confidence pixels use only two warped colour samples. Low-confidence
+// pixels fall back to exact integer loads at the original positions, avoiding
+// the previous 6-7 bilinear texture samples per output pixel.
 Texture2D<float4> texPrev : register(t0);
 Texture2D<float4> texCur  : register(t1);
-Texture2D<float>  prevY   : register(t2);
-Texture2D<float>  curY    : register(t3);
-Texture2D<float4> flowTex : register(t4); // xy=flow, z=confidence, w=matching SAD
+Texture2D<float4> flowTex : register(t2); // xy=flow, z=confidence, w=matching SAD
 SamplerState samPoint     : register(s0);
 SamplerState samLinear    : register(s1);
 RWTexture2D<float4> dst   : register(u0);
@@ -24,57 +23,76 @@ cbuffer FgParams : register(b0)
     float sharpen;
 }
 
+float Luma(float3 c)
+{
+    return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
+float3 TemporalFallback(uint2 pixel, float t)
+{
+    const float3 a = texPrev.Load(int3(pixel, 0)).rgb;
+    const float3 b = texCur.Load(int3(pixel, 0)).rgb;
+    return lerp(a, b, saturate(t));
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 dt : SV_DispatchThreadID)
 {
     if (dt.x >= dstSize.x || dt.y >= dstSize.y) return;
 
-    const float2 uv = (float2(dt.xy) + 0.5) / float2(srcSize);
+    const uint2 pixel = dt.xy;
+    const float2 uv = (float2(pixel) + 0.5) / float2(srcSize);
     const float2 texel = 1.0 / float2(srcSize);
     const float t = clamp(tParam, 0.0, 1.04);
 
-    // Bilinear sampling of the coarse flow grid is less blocky than selecting
-    // one hard cell, while confidence prevents uncertain vectors being trusted.
     const float4 flowData = flowTex.SampleLevel(samLinear, uv, 0);
-    const float2 F = clamp(flowData.xy, -flowClamp, flowClamp);
     const float flowConfidence = saturate(flowData.z);
 
-    const float2 uvPrev = uv + F * t * texel;
+    // Flat/ambiguous blocks do not need warped samples at all.
+    if (flowConfidence < 0.12)
+    {
+        dst[pixel] = float4(max(TemporalFallback(pixel, t), 0.0), 1.0);
+        return;
+    }
+
+    const float2 F = clamp(flowData.xy, -flowClamp, flowClamp);
     const float2 uvCur  = uv - F * (1.0 - t) * texel;
 
+    if (t > 1.0)
+    {
+        // Extrapolation only samples the current frame; avoid an unused read
+        // from the previous frame on every extrapolated output pixel.
+        const float horizon = saturate((t - 1.0) / 0.04);
+        const float predictionWeight = smoothstep(
+            0.35, 0.80, flowConfidence * (1.0 - 0.45 * horizon));
+        const float3 currentHere = texCur.Load(int3(pixel, 0)).rgb;
+        if (predictionWeight <= 0.001)
+        {
+            dst[pixel] = float4(max(currentHere, 0.0), 1.0);
+            return;
+        }
+        const float3 cCur = texCur.SampleLevel(samLinear, uvCur, 0).rgb;
+        dst[pixel] = float4(max(lerp(currentHere, cCur, predictionWeight), 0.0), 1.0);
+        return;
+    }
+
+    const float2 uvPrev = uv + F * t * texel;
     const float3 cPrev = texPrev.SampleLevel(samLinear, uvPrev, 0).rgb;
-    const float3 cCur  = texCur.SampleLevel(samLinear, uvCur, 0).rgb;
-    const float  yPrev = prevY.SampleLevel(samLinear, uvPrev, 0);
-    const float  yCur  = curY.SampleLevel(samLinear, uvCur, 0);
+    const float3 cCur = texCur.SampleLevel(samLinear, uvCur, 0).rgb;
 
-    const float3 prevHere = texPrev.SampleLevel(samLinear, uv, 0).rgb;
-    const float3 curHere  = texCur.SampleLevel(samLinear, uv, 0).rgb;
-
+    // Derive the photometric check from the already-sampled warped colours;
+    // this removes two full-resolution luma texture reads per output pixel.
     const float photoScale = max(tau * 2.0, 0.045);
     const float occScale = lerp(0.85, 1.35, saturate((kOcc - 8.0) / 12.0));
-    const float photoConfidence = exp(-abs(yPrev - yCur) / photoScale * occScale);
-    const float confidence = flowConfidence * photoConfidence;
+    const float photoConfidence = exp(-abs(Luma(cPrev) - Luma(cCur)) /
+                                      photoScale * occScale);
+    const float predictionConfidence = flowConfidence * photoConfidence;
 
-    float3 outC;
-    if (t <= 1.0)
+    if (predictionConfidence < 0.20)
     {
-        // Safe fallback is a temporal cross-fade at the original pixel location.
-        // It may ghost on ambiguous motion, but cannot fling the pixel elsewhere.
-        const float3 safeBlend = lerp(prevHere, curHere, t);
-        const float3 motionBlend = lerp(cPrev, cCur, t);
-        const float confidenceWeight = smoothstep(0.10, 0.78, confidence);
-        outC = lerp(safeBlend, motionBlend, confidenceWeight);
-    }
-    else
-    {
-        // At t>1 the previous-frame sample is outside the A->B interval, so a
-        // cross-frame photometric check is no longer meaningful. Trust only the
-        // correspondence confidence and decay it with extrapolation distance.
-        const float horizon = saturate((t - 1.0) / 0.04);
-        const float predictionConfidence = flowConfidence * (1.0 - 0.45 * horizon);
-        const float predictionWeight = smoothstep(0.35, 0.80, predictionConfidence);
-        outC = lerp(curHere, cCur, predictionWeight);
+        dst[pixel] = float4(max(TemporalFallback(pixel, t), 0.0), 1.0);
+        return;
     }
 
-    dst[dt.xy] = float4(max(outC, 0.0), 1.0);
+    dst[pixel] = float4(max(lerp(cPrev, cCur, t), 0.0), 1.0);
 }
