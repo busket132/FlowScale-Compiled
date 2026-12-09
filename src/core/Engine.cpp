@@ -119,7 +119,7 @@ bool Engine::Start(HWND target, const Settings& s) {
     // 5) Pacer + present thread.
     {
         std::lock_guard<std::mutex> g(settingsMtx_);
-        pacer_ = PacerMath(s.predictive ? 1.08 : 1.0, FrameFactor(s.fgMode));
+        pacer_ = PacerMath(s.predictive ? 1.04 : 1.0, FrameFactor(s.fgMode));
     }
     stats.Reset();
     running_ = true;
@@ -164,7 +164,7 @@ void Engine::ApplySettings(const Settings& s) {
     // Slider/HUD/FPS-cap changes must not discard the current temporal segment.
     // Rebuild pacing only when the FG factor or prediction policy actually changes.
     if (s.fgMode != settings_.fgMode || s.predictive != settings_.predictive)
-        pacer_ = PacerMath(s.predictive ? 1.08 : 1.0, FrameFactor(s.fgMode));
+        pacer_ = PacerMath(s.predictive ? 1.04 : 1.0, FrameFactor(s.fgMode));
     settings_ = s;
 }
 
@@ -210,7 +210,8 @@ bool Engine::EnsureFrameGen(const Settings& s) {
 // ------------------------------------------------------------- present loop ----
 void Engine::PresentLoop(std::stop_token st) {
     double lastRealArrival = 0.0;
-    double lastStatUpdate = 0.0;
+    double lastStatUpdate = Timer::Now();
+    uint32_t sourceFrames = 0;
     uint32_t presents = 0;
     uint32_t generated = 0;
     FgMode activeFgMode = CurrentSettings().fgMode;
@@ -263,6 +264,7 @@ void Engine::PresentLoop(std::stop_token st) {
             }
             { std::lock_guard<std::mutex> g(settingsMtx_); pacer_.OnSourceFrame(lastRealArrival); }
             stats.OnSourceFrame(lastRealArrival);
+            ++sourceFrames;
             if (s.fgMode != FgMode::Off) {
                 if (EnsureFrameGen(s)) {
                     frameGen_.OnNewRealFrame(realTex_.Get());
@@ -331,11 +333,14 @@ void Engine::PresentLoop(std::stop_token st) {
 
         // --- ~1 Hz stats update ---------------------------------------------
         if (now - lastStatUpdate >= 1.0) {
-            double span = 0.0;
-            { std::lock_guard<std::mutex> g(settingsMtx_); span = pacer_.SegmentSpan(); }
-            stats.SetSrcFps(span > 1e-3 ? float(1.0 / span) : 0.f);
-            stats.SetOutFps(float(presents));
-            stats.SetGenFps(float(generated));
+            // Report measured throughput over the whole statistics window.
+            // The old HUD used 1 / last source-frame interval, which is not an
+            // FPS average and can look frozen at (for example) 55.0 indefinitely.
+            const double statsElapsed = std::max(now - lastStatUpdate, 1e-3);
+            stats.SetSrcFps(float(double(sourceFrames) / statsElapsed));
+            stats.SetOutFps(float(double(presents) / statsElapsed));
+            stats.SetGenFps(float(double(generated) / statsElapsed));
+            sourceFrames = 0;
             presents = 0;
             generated = 0;
             lastStatUpdate = now;

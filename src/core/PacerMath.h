@@ -14,7 +14,7 @@ struct TickDecision {
 class PacerMath {
 public:
     explicit PacerMath(double clampMax = 1.0, int outputFactor = 2)
-        : clampMax_(std::clamp(clampMax, 1.0, 1.08)),
+        : clampMax_(std::clamp(clampMax, 1.0, 1.04)),
           factor_(std::clamp(outputFactor, 1, 4)) {}
 
     void OnSourceFrame(double captureTime) {
@@ -55,6 +55,13 @@ public:
         }
         if (realPending_) {
             realPending_ = false;
+            // Anchor the interpolation segment to the instant its left endpoint
+            // is actually submitted. The capture timestamp belongs to the source
+            // timeline and can already be almost one refresh old when the present
+            // thread consumes it. Using it directly made the first generated
+            // sample jump to a late phase (e.g. t=.8) and skipped intermediate
+            // slots on 120/144/165 Hz displays.
+            segmentStart_ = now;
             return { segmentDiscontinuous_ ? TickDecision::Kind::Current
                                            : TickDecision::Kind::Real, 0.0 };
         }
@@ -63,9 +70,9 @@ public:
         if (segmentDiscontinuous_) return { TickDecision::Kind::Current, 1.0 };
 
         // The current real pair is A->B. We display A when B arrives, then
-        // derive t from the actual display timestamp on every refresh. This
-        // avoids the old fixed-step backlog after a missed VBlank and keeps
-        // generated samples synchronized to the captured source timeline.
+        // derive the phase from elapsed display time. If a refresh is late, the
+        // nearest still-pending temporal slot is selected; samples are never
+        // warped at arbitrary t values.
         const double phase = (now - segmentStart_) / segmentSpan_;
         if (phase <= 0.0) return {};
 
@@ -81,7 +88,11 @@ public:
                         static_cast<int>(std::floor(phase * factor_ + 0.5)),
                         nextGenIndex_, factor_ - 1);
                     nextGenIndex_ = nearestSlot + 1;
-                    lastGeneratedT_ = std::clamp(phase, 0.0, 0.999);
+                    // Sample the temporal slot we selected, not the wall-clock
+                    // phase. Feeding the raw phase (e.g. .91) to the shader turns
+                    // a nominal X2 midpoint into an almost-current frame and
+                    // produces uneven motion cadence.
+                    lastGeneratedT_ = double(nearestSlot) / double(factor_);
                     return { TickDecision::Kind::Generated, lastGeneratedT_ };
                 }
             }
@@ -98,7 +109,7 @@ public:
 
         // At/after the right endpoint, show the newest actual source frame.
         // If prediction is enabled, the short extrapolation window above gets
-        // first priority; after the bounded 1.08x window we fall back to this crisp real endpoint.
+        // first priority; after the bounded 1.04x window we fall back to this crisp real endpoint.
         return { TickDecision::Kind::Current, 1.0 };
     }
 

@@ -240,7 +240,7 @@ ID3D11Texture2D* FrameGen::Generate(double t) {
     FgCb p{};
     p.srcSize[0] = w_; p.srcSize[1] = h_;
     p.dstSize[0] = w_; p.dstSize[1] = h_;
-    p.tParam = static_cast<float>(std::clamp(t, 0.0, 1.08));
+    p.tParam = static_cast<float>(std::clamp(t, 0.0, 1.04));
     p.tau = tau_;
     p.kOcc = kOcc_;
     p.flowClamp = FlowClampPx();

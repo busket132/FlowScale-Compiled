@@ -65,7 +65,7 @@ void main(uint3 dt : SV_DispatchThreadID)
     const float2 F = clamp(flowSum / max(flowWeight, 1e-4), -flowClamp, flowClamp);
     const float flowResidual = length(rawFlow - F);
 
-    const float t = clamp(tParam, 0.0, 1.08);
+    const float t = clamp(tParam, 0.0, 1.04);
     const float2 uvPrev = uv + F * t * tex;
     const float2 uvCur  = uv - F * (1.0 - t) * tex;
 
@@ -86,35 +86,36 @@ void main(uint3 dt : SV_DispatchThreadID)
     const float motionConfidence = exp(-flowResidual / motionScale * occScale);
     const float confidence = saturate(photometricConfidence * motionConfidence);
 
+    // A soft cross-fade between an unwarped object and a displaced object
+    // creates two semi-transparent copies whenever confidence is between 0 and
+    // 1. That was especially visible on moving limbs, foliage and thin geometry.
+    // Use confidence as a validity gate instead: either trust the compensated
+    // sample, or show one crisp real sample. The threshold is raised by the
+    // artifact-suppression control.
+    const float confidenceThreshold = lerp(
+        0.22, 0.38, saturate((kOcc - 8.0) / 12.0));
+
     if (t <= 1.0)
     {
-        // Blend only motion-compensated samples. The previous implementation
-        // blended the result back toward the *unwarped* current pixel by
-        // (1-prevSupport), which reintroduced a second copy of moving objects
-        // and was a major source of ghosting/jitter.
-        if (confidence < 0.02)
+        if (confidence >= confidenceThreshold)
         {
-            outC = curHere; // uncertain flow: prefer one crisp real sample
+            outC = lerp(cPrev, cCur, t);
         }
         else
         {
-            const float3 warpedBlend = lerp(cPrev, cCur, t);
-            // Low-confidence pixels favour one crisp real sample; high-confidence
-            // pixels use the motion-compensated interpolation.
-            outC = lerp(curHere, warpedBlend, confidence);
+            // Low-confidence flow: choose one motion-compensated endpoint
+            // rather than cross-fading a warped object with its unwarped copy.
+            outC = (t < 0.5) ? cPrev : cCur;
         }
     }
     else
     {
-        // Predict from the current endpoint only. At t>1, uvCur is the
-        // backward sample position for the future output pixel. Extrapolating
-        // a lerp between both endpoints amplified vector noise and caused
-        // overshoot. Confidence also limits how much uncertain flow is trusted.
-        const float horizon = saturate((t - 1.0) / 0.08);
-        // Fade prediction trust toward the real current frame as the horizon
-        // grows; this retains the low-latency feel without amplifying noisy flow.
-        const float predictionWeight = confidence * exp(-2.2 * horizon);
-        outC = lerp(curHere, cCur, predictionWeight);
+        // Predict from the current endpoint only and keep the extrapolation
+        // horizon short. Do not alpha-blend the original and displaced object:
+        // that is a second source of visible double-images.
+        const float horizon = saturate((t - 1.0) / 0.04);
+        const float predictionConfidence = confidence * exp(-2.2 * horizon);
+        outC = predictionConfidence >= 0.24 ? cCur : curHere;
     }
 
     dst[dt.xy] = float4(max(outC, 0.0), 1.0);

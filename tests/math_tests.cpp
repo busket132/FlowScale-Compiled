@@ -30,13 +30,13 @@ static void TestPacerX2Schedule() {
     CHECK(p.Tick(0.033).kind == TickDecision::Kind::Real);
     auto midAB = p.Tick(0.049);
     CHECK(midAB.kind == TickDecision::Kind::Generated);
-    CHECK(Near(midAB.t, (0.049 - 0.033) / 0.033));
+    CHECK(Near(midAB.t, 0.5));
     CHECK(p.Tick(0.050).kind == TickDecision::Kind::Skip); // one generated slot per interval
     p.OnSourceFrame(0.066);
     CHECK(p.Tick(0.066).kind == TickDecision::Kind::Real);
     auto midBC = p.Tick(0.083);
     CHECK(midBC.kind == TickDecision::Kind::Generated);
-    CHECK(Near(midBC.t, (0.083 - 0.066) / 0.033));
+    CHECK(Near(midBC.t, 0.5));
 }
 
 static void TestPacerX3Schedule() {
@@ -85,16 +85,17 @@ static void TestPacer144HzChoosesNearestX2Sample() {
     CHECK(p.Tick(1.0 / 60.0).kind == TickDecision::Kind::Real);
 
     // 144 Hz output refreshes do not coincide with the ideal 120 Hz X2 cadence.
-    // The first refresh at phase ~0.416 is nearer to t=.5 than to t=0, so
-    // present that phase instead of waiting until a visibly-late t~.83.
+    // Select the nearest temporal slot, but pass the slot's exact t (.5) to
+    // the shader rather than the wall-clock phase (.416), which caused uneven
+    // motion vectors and a non-midpoint sample.
     const auto first = p.Tick(1.0 / 60.0 + 1.0 / 144.0);
     CHECK(first.kind == TickDecision::Kind::Generated);
-    CHECK(Near(first.t, 0.4166666666666667, 1e-5));
+    CHECK(Near(first.t, 0.5, 1e-5));
     CHECK(p.Tick(1.0 / 60.0 + 2.0 / 144.0).kind == TickDecision::Kind::Skip);
 }
 
 static void TestPacerPredictiveExtrapolation() {
-    PacerMath p(1.08, 2);
+    PacerMath p(1.04, 2);
     p.OnSourceFrame(0.0);
     p.OnSourceFrame(0.016);
     CHECK(p.Tick(0.016).kind == TickDecision::Kind::Real);
@@ -102,10 +103,10 @@ static void TestPacerPredictiveExtrapolation() {
     CHECK(interior.kind == TickDecision::Kind::Generated);
     CHECK(Near(interior.t, 0.5));
     CHECK(p.Tick(0.032).kind == TickDecision::Kind::Current); // endpoint, no fake t==1
-    const auto extrapolated = p.Tick(0.0328);
+    const auto extrapolated = p.Tick(0.03248);
     CHECK(extrapolated.kind == TickDecision::Kind::Generated);
-    CHECK(Near(extrapolated.t, 1.05));
-    CHECK(p.Tick(0.034).kind == TickDecision::Kind::Current); // bounded at 1.08
+    CHECK(Near(extrapolated.t, 1.03));
+    CHECK(p.Tick(0.034).kind == TickDecision::Kind::Current); // bounded at 1.04
 }
 
 static void TestPacerSkipsStaleSamplesAfterLateTick() {
@@ -115,7 +116,7 @@ static void TestPacerSkipsStaleSamplesAfterLateTick() {
     CHECK(p.Tick(0.040).kind == TickDecision::Kind::Real);
     const auto late = p.Tick(0.067); // phase .675; do not emit stale t=.25
     CHECK(late.kind == TickDecision::Kind::Generated);
-    CHECK(Near(late.t, 0.675));
+    CHECK(Near(late.t, 0.75));
     CHECK(p.Tick(0.070).kind == TickDecision::Kind::Skip); // nearest .75 slot was emitted at t=.675
 }
 
@@ -130,7 +131,7 @@ static void TestPacerRejectsDuplicateAndOutOfOrderTimestamps() {
 }
 
 static void TestPacerLargeGapResetsToCurrent() {
-    PacerMath p(1.08, 2);
+    PacerMath p(1.04, 2);
     p.OnSourceFrame(0.0);
     p.OnSourceFrame(0.5);
     CHECK(p.Tick(0.5).kind == TickDecision::Kind::Current);
@@ -140,7 +141,7 @@ static void TestPacerLargeGapResetsToCurrent() {
 static void TestPacerMonotonicAndBounded() {
     std::mt19937 rng(7);
     std::uniform_real_distribution<double> jitter(0.0, 0.0015);
-    PacerMath p(1.08, 2);
+    PacerMath p(1.04, 2);
     double now = 0.0;
     double arrival = 0.0;
     p.OnSourceFrame(arrival);
