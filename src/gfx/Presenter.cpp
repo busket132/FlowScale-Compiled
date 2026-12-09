@@ -129,9 +129,11 @@ bool Presenter::CreateSwapchain(bool tryHdr) {
     // should not build a queue behind the scanout.
     outputQueueTarget_ = 1;
     if (SUCCEEDED(swap_.As(&swap2_))) {
-        const HRESULT latencyHr = swap2_->SetMaximumFrameLatency(1);
+        // Increased from 1 to 3 frames to allow higher refresh rates
+        // On some systems, SetMaximumFrameLatency(1) causes artificial 60Hz cap
+        const HRESULT latencyHr = swap2_->SetMaximumFrameLatency(3);
         if (FAILED(latencyHr))
-            LOGW("SetMaximumFrameLatency(1) failed: 0x%08lX", (unsigned long)latencyHr);
+            LOGW("SetMaximumFrameLatency(3) failed: 0x%08lX", (unsigned long)latencyHr);
         waitable_ = swap2_->GetFrameLatencyWaitableObject();
         if (!waitable_)
             LOGW("Frame-latency waitable handle unavailable; using present-mode pacing");
