@@ -1,17 +1,23 @@
-// FlowScale — frame generation: flow-based interpolation engine.
+// FlowScale — frame generation: flow-based interpolation engine + optional neural modes.
 //
-// Pipeline on every new real frame:
+// Pipeline on every new real frame (Flow-based mode):
 //   rgba_to_y_half -> yB (1/2) -> downsample2x -> yC (1/4)
 //   flow_coarse(Yc_prev, Yc_cur) -> flowA   (search, 1/4-res SAD, source-px vectors)
 //   flow_refine(Yb_prev, Yb_cur, flowA) -> flowB (+ parabola sub-pixel)
 // On generated ticks:
 //   warp_blend(prev, cur, Yfull both, flowB, t) -> generated RGBA (source resolution)
+//
+// Neural mode (if NeuralEngine compiled in):
+//   Interpolate(prev, cur, t) -> generated RGBA (source resolution)
+//
 // Presenter performs only a simple bilinear fit when source and monitor sizes differ.
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include "gfx/CShader.h"
 #include "gfx/Device.h"
+#include "neural/NeuralEngine.h"
 #include "core/Settings.h"
 
 namespace fs {
@@ -58,6 +64,10 @@ public:
     // Generate the interpolated frame at sub-frame position t; the returned
     // texture stays valid until the next Generate()/OnNewRealFrame() call.
     ID3D11Texture2D* Generate(double t);
+    // Generate directly into a caller-owned playout slot. This avoids an
+    // additional full-frame CopyResource after every interpolation dispatch.
+    // The caller must provide an RGBA8 UAV with the source frame dimensions.
+    bool GenerateInto(double t, ID3D11UnorderedAccessView* destinationUav);
 
     // The left endpoint remains stable until the next real frame arrives.
     ID3D11Texture2D* PreviousFrame() const { return Ready() ? a_.rgba.Get() : nullptr; }
@@ -67,6 +77,15 @@ public:
 
     // Applies quality/artifact-suppression changes live.
     void ApplySettings(FgQuality q, float artifactSup);
+
+    // Frame generation mode selection.
+    enum class Mode { Flow, Neural };
+    void SetMode(Mode mode) { mode_ = mode; }
+    Mode GetMode() const { return mode_; }
+
+    // Non-blocking D3D11 timestamp measurements (EMA, milliseconds).
+    float FlowGpuMs() const { return flowGpuMs_; }
+    float BlendGpuMs() const { return blendGpuMs_; }
 
     uint32_t Width()  const { return w_; }
     uint32_t Height() const { return h_; }
@@ -81,9 +100,20 @@ private:
     void BuildYChain(YChain& y);
     void ComputeYChain(YChain& y);          // rgba -> full -> half -> quart
     void RecomputeFlow();                   // coarse (+ refine) after each real frame
+    struct GpuTimerSlot {
+        CPtr<ID3D11Query> disjoint, begin, end;
+        bool pending = false;
+    };
+    using GpuTimerRing = std::array<GpuTimerSlot, 4>;
+    bool CreateGpuTimerRing(GpuTimerRing& ring);
+    void PollGpuTimerRing(GpuTimerRing& ring, float& emaMs);
+    int BeginGpuTimer(GpuTimerRing& ring, float& emaMs);
+    void EndGpuTimer(GpuTimerRing& ring, int slot);
     float FlowClampPx() const { return clampFrac_ * float(std::min(w_, h_)); }
 
     Device* dev_ = nullptr;
+    NeuralEngine neural_;
+    Mode mode_ = Mode::Flow;  // Start with flow-based generation (fallback always available)
     uint32_t w_ = 0, h_ = 0, gw_ = 0, gh_ = 0;
 
     YChain a_, b_;                          // a = previous real frame, b = latest
@@ -98,6 +128,11 @@ private:
     CPtr<ID3D11SamplerState> samPoint_, samLinear_;
 
     CShader toY_, down2x_, coarse_, refine_, blend_;
+
+    // Timestamp queries never stall the render thread: results are polled
+    // several frames later and smoothed into per-stage GPU-time estimates.
+    GpuTimerRing flowTimers_{}, blendTimers_{};
+    float flowGpuMs_ = 0.0f, blendGpuMs_ = 0.0f;
 
     // Tunables (quality preset + artifact suppression slider).
     int   coarseR_ = 12, refineR_ = 5;

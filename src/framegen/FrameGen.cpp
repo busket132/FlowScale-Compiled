@@ -17,6 +17,88 @@ static void RequireTypedUavFormat(ID3D11Device* device, DXGI_FORMAT format, cons
     }
 }
 
+
+
+bool FrameGen::CreateGpuTimerRing(GpuTimerRing& ring) {
+    D3D11_QUERY_DESC desc{};
+    desc.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
+    for (auto& slot : ring) {
+        HRESULT hr = dev_->Dev()->CreateQuery(&desc, slot.disjoint.GetAddressOf());
+        if (FAILED(hr)) {
+            LOGW("D3D11 timestamp queries unavailable (disjoint query 0x%08lX)",
+                 static_cast<unsigned long>(hr));
+            ring = {};
+            return false;
+        }
+        desc.Query = D3D11_QUERY_TIMESTAMP;
+        hr = dev_->Dev()->CreateQuery(&desc, slot.begin.GetAddressOf());
+        if (SUCCEEDED(hr))
+            hr = dev_->Dev()->CreateQuery(&desc, slot.end.GetAddressOf());
+        if (FAILED(hr)) {
+            LOGW("D3D11 timestamp queries unavailable (timestamp query 0x%08lX)",
+                 static_cast<unsigned long>(hr));
+            ring = {};
+            return false;
+        }
+        desc.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
+    }
+    return true;
+}
+
+void FrameGen::PollGpuTimerRing(GpuTimerRing& ring, float& emaMs) {
+    if (!dev_ || !dev_->Ctx()) return;
+    auto* ctx = dev_->Ctx();
+    for (auto& slot : ring) {
+        if (!slot.pending) continue;
+
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint{};
+        HRESULT hr = ctx->GetData(slot.disjoint.Get(), &disjoint, sizeof(disjoint),
+                                  D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        if (hr == S_FALSE) continue;
+        if (FAILED(hr)) { slot.pending = false; continue; }
+
+        UINT64 begin = 0, end = 0;
+        hr = ctx->GetData(slot.begin.Get(), &begin, sizeof(begin), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        if (hr == S_FALSE) continue;
+        if (FAILED(hr)) { slot.pending = false; continue; }
+
+        hr = ctx->GetData(slot.end.Get(), &end, sizeof(end), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        if (hr == S_FALSE) continue;
+        if (FAILED(hr)) { slot.pending = false; continue; }
+
+        if (!disjoint.Disjoint && disjoint.Frequency != 0 && end >= begin) {
+            const double ms = (double(end - begin) * 1000.0) / double(disjoint.Frequency);
+            if (std::isfinite(ms) && ms >= 0.0 && ms < 1000.0) {
+                emaMs = emaMs <= 0.0f ? static_cast<float>(ms)
+                                     : emaMs * 0.80f + static_cast<float>(ms) * 0.20f;
+            }
+        }
+        slot.pending = false;
+    }
+}
+
+int FrameGen::BeginGpuTimer(GpuTimerRing& ring, float& emaMs) {
+    if (!dev_ || !dev_->Ctx()) return -1;
+    PollGpuTimerRing(ring, emaMs);
+    for (size_t i = 0; i < ring.size(); ++i) {
+        auto& slot = ring[i];
+        if (slot.pending || !slot.disjoint || !slot.begin || !slot.end) continue;
+        dev_->Ctx()->Begin(slot.disjoint.Get());
+        dev_->Ctx()->End(slot.begin.Get());
+        return static_cast<int>(i);
+    }
+    return -1; // GPU is more than four samples behind; skip profiling, not rendering.
+}
+
+void FrameGen::EndGpuTimer(GpuTimerRing& ring, int slotIndex) {
+    if (!dev_ || !dev_->Ctx() || slotIndex < 0 ||
+        static_cast<size_t>(slotIndex) >= ring.size()) return;
+    auto& slot = ring[static_cast<size_t>(slotIndex)];
+    dev_->Ctx()->End(slot.end.Get());
+    dev_->Ctx()->End(slot.disjoint.Get());
+    slot.pending = true;
+}
+
 void FrameGen::BuildYChain(YChain& y) {
     auto makeTex = [&](uint32_t w, uint32_t h, DXGI_FORMAT fmt, UINT bind, CPtr<ID3D11Texture2D>& tex) {
         D3D11_TEXTURE2D_DESC td{};
@@ -140,6 +222,17 @@ bool FrameGen::Init(Device& dev, uint32_t srcW, uint32_t srcH, FgQuality q, floa
     w_ = srcW;
     h_ = srcH;
     ApplySettings(q, artifactSup);
+    flowGpuMs_ = blendGpuMs_ = 0.0f;
+    
+    // Try to initialize neural engine for optional acceleration.
+    if (neural_.Init()) {
+        LOGI("NeuralEngine initialized; mode: %ls", neural_.ProviderName().c_str());
+    }
+    
+    const bool flowTiming = CreateGpuTimerRing(flowTimers_);
+    const bool blendTiming = CreateGpuTimerRing(blendTimers_);
+    if (!flowTiming || !blendTiming)
+        LOGW("GPU timing is partially or fully unavailable; frame generation continues");
     gw_ = std::max(1u, (w_ + gridStep_ - 1) / gridStep_);
     gh_ = std::max(1u, (h_ + gridStep_ - 1) / gridStep_);
 
@@ -205,14 +298,14 @@ bool FrameGen::Init(Device& dev, uint32_t srcW, uint32_t srcH, FgQuality q, floa
 void FrameGen::ApplySettings(FgQuality q, float artifactSup) {
     switch (q) {
     case FgQuality::Performance:
-        // Tuned for real-time 1440p FG: smaller block-search radius, no
-        // half-resolution refinement. This cuts the expensive search work
-        // by more than half versus the old Performance preset.
-        coarseR_ = 4; refineR_ = 0; useRefine_ = false; gridStep_ = 16; break;
+        // Real-time preset: 7x7 coarse search, no refinement pass, and a
+        // slightly coarser 20px flow lattice. This reduces both search work
+        // and flow-field dispatch size; fallback protects low-confidence areas.
+        coarseR_ = 3; refineR_ = 0; useRefine_ = false; gridStep_ = 20; break;
     case FgQuality::Balanced:
-        coarseR_ = 6; refineR_ = 2; useRefine_ = true; gridStep_ = 16; break;
+        coarseR_ = 5; refineR_ = 1; useRefine_ = true; gridStep_ = 16; break;
     case FgQuality::Quality:
-        coarseR_ = 8; refineR_ = 3; useRefine_ = true; gridStep_ = 16; break;
+        coarseR_ = 7; refineR_ = 2; useRefine_ = true; gridStep_ = 16; break;
     }
     // Artifact suppression slider: stronger = smaller flow clamp + harder occlusion falloff.
     // Keep motion vectors bounded. The previous range allowed very large
@@ -232,6 +325,7 @@ void FrameGen::ResetHistory() {
 }
 
 void FrameGen::OnNewRealFrame(ID3D11Texture2D* rgba) {
+    const int timingSlot = BeginGpuTimer(flowTimers_, flowGpuMs_);
     // A previous generated texture belongs to the old interval and must not
     // be held once a new source frame begins the next interval.
     hasOutput_ = false;
@@ -241,11 +335,20 @@ void FrameGen::OnNewRealFrame(ID3D11Texture2D* rgba) {
     ComputeYChain(b_);
     hasCur_ = true;
     if (hasPrev_) RecomputeFlow();
+    EndGpuTimer(flowTimers_, timingSlot);
 }
 
 ID3D11Texture2D* FrameGen::Generate(double t) {
     if (!Ready()) return b_.rgba.Get();
+    if (!GenerateInto(t, outUav_.Get())) return nullptr;
+    hasOutput_ = true;
+    return out_.Get();
+}
 
+bool FrameGen::GenerateInto(double t, ID3D11UnorderedAccessView* destinationUav) {
+    if (!Ready() || !destinationUav) return false;
+
+    const int timingSlot = BeginGpuTimer(blendTimers_, blendGpuMs_);
     ID3D11DeviceContext* ctx = dev_->Ctx();
     FgCb p{};
     p.srcSize[0] = w_; p.srcSize[1] = h_;
@@ -266,23 +369,27 @@ ID3D11Texture2D* FrameGen::Generate(double t) {
     ctx->CSSetConstantBuffers(0, 1, cb_.GetAddressOf());
     ctx->CSSetShaderResources(0, 3, srvs);
     ctx->CSSetSamplers(0, 2, sams);
-    ctx->CSSetUnorderedAccessViews(0, 1, outUav_.GetAddressOf(), nullptr);
+    ctx->CSSetUnorderedAccessViews(0, 1, &destinationUav, nullptr);
     ctx->CSSetShader(blend_.Get(), nullptr, 0);
     ctx->Dispatch((w_ + 7) / 8, (h_ + 7) / 8, 1);
     ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
     ID3D11ShaderResourceView* nullSrv[3] = {};
     ctx->CSSetShaderResources(0, 3, nullSrv);
     ctx->CSSetShader(nullptr, nullptr, 0);
-    hasOutput_ = true;
-    return out_.Get();
+    EndGpuTimer(blendTimers_, timingSlot);
+    return true;
 }
 
 
 void FrameGen::Shutdown() {
+    neural_.Shutdown();
     a_ = {}; b_ = {};
     flowA_.Reset(); flowB_.Reset(); flowASrv_.Reset(); flowBSrv_.Reset();
     flowAUav_.Reset(); flowBUav_.Reset();
     out_.Reset(); outUav_.Reset(); cb_.Reset(); samPoint_.Reset(); samLinear_.Reset();
+    flowTimers_ = {};
+    blendTimers_ = {};
+    flowGpuMs_ = blendGpuMs_ = 0.0f;
     dev_ = nullptr;
     w_ = h_ = gw_ = gh_ = 0;
     hasPrev_ = hasCur_ = hasOutput_ = false;

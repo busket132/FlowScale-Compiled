@@ -39,11 +39,23 @@ bool Presenter::Init(Device& dev, HMONITOR monitor, bool tryHdr) {
         classRegistered = true;
     }
 
-    MONITORINFO mi{ sizeof(mi) };
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
     if (!GetMonitorInfoW(monitor, &mi)) { LOGE("GetMonitorInfo failed"); return false; }
-    const LONG mx = mi.rcMonitor.left,  my = mi.rcMonitor.top;
+    const LONG mx = mi.rcMonitor.left, my = mi.rcMonitor.top;
     width_  = static_cast<uint32_t>(mi.rcMonitor.right - mx);
     height_ = static_cast<uint32_t>(mi.rcMonitor.bottom - my);
+
+    // Query the mode of the actual target monitor, not the primary display.
+    DEVMODEW displayMode{};
+    displayMode.dmSize = sizeof(displayMode);
+    if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &displayMode) &&
+        displayMode.dmDisplayFrequency >= 24 && displayMode.dmDisplayFrequency <= 1000) {
+        refreshRateHz_ = static_cast<double>(displayMode.dmDisplayFrequency);
+    } else {
+        refreshRateHz_ = 60.0;
+        LOGW("Could not query target monitor refresh rate; assuming 60 Hz");
+    }
 
     hwnd_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                             kPresenterClass, L"FlowScale", WS_POPUP,
@@ -55,8 +67,8 @@ bool Presenter::Init(Device& dev, HMONITOR monitor, bool tryHdr) {
 
     ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
     SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    LOGI("Presenter %ux%u on monitor %p (HDR=%d, output queue target=%u)",
-         width_, height_, (void*)monitor, hdr_, outputQueueTarget_);
+    LOGI("Presenter %ux%u on monitor %p (%.2f Hz, HDR=%d, DXGI queue target=%u)",
+         width_, height_, (void*)monitor, refreshRateHz_, hdr_, outputQueueTarget_);
     return true;
 }
 
@@ -72,12 +84,15 @@ bool Presenter::CreateSwapchain(bool tryHdr) {
             DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allowTearing, sizeof(allowTearing));
         tearingSupported_ = SUCCEEDED(featureHr) && allowTearing != FALSE;
     }
-    LOGI("DXGI tearing/VRR present path: %s",
+    LOGI("DXGI_PRESENT_ALLOW_TEARING capability: %s",
          tearingSupported_ ? "available" : "unavailable (VSync fallback)");
 
     DXGI_SWAP_CHAIN_DESC1 d{};
     d.Width = width_; d.Height = height_;
-    d.Format = tryHdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
+    // FrameGen writes RGBA8 output. Matching the SDR swapchain format lets
+    // generated frames take the direct CopyResource path instead of a
+    // full-screen format-conversion blit on every generated frame.
+    d.Format = tryHdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
     d.SampleDesc.Count = 1;
     d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     // Three flip buffers support flip-model presentation; SetMaximumFrameLatency(1)
@@ -190,12 +205,12 @@ bool Presenter::CreateBlitResources() {
     return true;
 }
 
-bool Presenter::EnsureSourceView(ID3D11Texture2D* frame) {
-    if (!frame) return false;
-    if (cachedSource_.Get() == frame && sourceSrv_) return true;
+ID3D11ShaderResourceView* Presenter::EnsureSourceView(ID3D11Texture2D* frame) {
+    if (!frame) return nullptr;
 
-    cachedSource_ = frame;
-    sourceSrv_.Reset();
+    for (auto& entry : sourceViewCache_) {
+        if (entry.texture.Get() == frame && entry.view) return entry.view.Get();
+    }
 
     D3D11_TEXTURE2D_DESC td{};
     frame->GetDesc(&td);
@@ -204,11 +219,30 @@ bool Presenter::EnsureSourceView(ID3D11Texture2D* frame) {
     sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
     sd.Texture2D.MostDetailedMip = 0;
     sd.Texture2D.MipLevels = td.MipLevels;
-    const HRESULT hr = dev_->Dev()->CreateShaderResourceView(frame, &sd, sourceSrv_.GetAddressOf());
+
+    auto& entry = sourceViewCache_[sourceViewNext_++ % sourceViewCache_.size()];
+    entry.view.Reset();
+    entry.texture.Reset();
+
+    const HRESULT hr = dev_->Dev()->CreateShaderResourceView(frame, &sd,
+                                                              entry.view.GetAddressOf());
     if (FAILED(hr)) {
-        cachedSource_.Reset();
         LOGE("Create presenter source SRV failed 0x%08lX", (unsigned long)hr);
-        return false;
+        return nullptr;
+    }
+    entry.texture = frame;
+    return entry.view.Get();
+}
+
+bool Presenter::TryAcquireFrameSlot() {
+    if (!waitable_ || waitableErrorLogged_) return true;
+    const DWORD result = WaitForSingleObject(waitable_, 0);
+    if (result == WAIT_OBJECT_0) return true;
+    if (result == WAIT_TIMEOUT) return false;
+    if (!waitableErrorLogged_) {
+        LOGW("Frame-latency waitable query failed (error=%lu); disabling waitable pacing",
+             static_cast<unsigned long>(GetLastError()));
+        waitableErrorLogged_ = true;
     }
     return true;
 }
@@ -245,7 +279,8 @@ bool Presenter::Present(ID3D11Texture2D* frame, bool vsync, const HudState* hudS
     } else {
         // Fit the captured window proportionally into the output monitor.
         // Bilinear sampling is intentionally the only spatial resampling mode.
-        if (!EnsureSourceView(frame)) return false;
+        ID3D11ShaderResourceView* sourceView = EnsureSourceView(frame);
+        if (!sourceView) return false;
 
         const float sx = float(width_) / float(std::max(1u, srcDesc.Width));
         const float sy = float(height_) / float(std::max(1u, srcDesc.Height));
@@ -268,7 +303,7 @@ bool Presenter::Present(ID3D11Texture2D* frame, bool vsync, const HudState* hudS
         ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ctx->VSSetShader(blitVs_.Get(), nullptr, 0);
         ctx->PSSetShader(blitPs_.Get(), nullptr, 0);
-        ctx->PSSetShaderResources(0, 1, sourceSrv_.GetAddressOf());
+        ctx->PSSetShaderResources(0, 1, &sourceView);
         ctx->PSSetSamplers(0, 1, blitSampler_.GetAddressOf());
         ctx->Draw(3, 0);
 
@@ -302,8 +337,11 @@ bool Presenter::Present(ID3D11Texture2D* frame, bool vsync, const HudState* hudS
 }
 
 void Presenter::Shutdown() {
-    cachedSource_.Reset();
-    sourceSrv_.Reset();
+    for (auto& entry : sourceViewCache_) {
+        entry.view.Reset();
+        entry.texture.Reset();
+    }
+    sourceViewNext_ = 0;
     backbufRtv_.Reset();
     blitVs_.Reset();
     blitPs_.Reset();
@@ -313,8 +351,10 @@ void Presenter::Shutdown() {
     swap_.Reset();
     if (waitable_) { CloseHandle(waitable_); waitable_ = nullptr; }
     outputQueueTarget_ = 1;
+    refreshRateHz_ = 60.0;
     tearingSupported_ = false;
     tearingFallbackLogged_ = false;
+    waitableErrorLogged_ = false;
     if (hwnd_) { DestroyWindow(hwnd_); hwnd_ = nullptr; }
     dev_ = nullptr;
 }

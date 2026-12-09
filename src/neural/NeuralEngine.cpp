@@ -12,6 +12,26 @@ namespace fs {
 
 namespace {
 
+// Apply DirectML execution provider if available.
+void ApplyDirectMLProvider(Ort::SessionOptions& opts, bool available) {
+    if (!available) return;
+    try {
+        HMODULE dml = GetModuleHandleW(L"onnxruntime_providers_directml.dll");
+        if (!dml) dml = LoadLibraryW(L"onnxruntime_providers_directml.dll");
+        if (dml) {
+            using AppendFn = int(__cdecl*)(OrtSessionOptions*, int);
+            const auto append = reinterpret_cast<AppendFn>(
+                reinterpret_cast<void*>(GetProcAddress(dml, "OrtSessionOptionsAppendExecutionProvider_DML")));
+            if (append) {
+                int result = append(opts, 0);
+                if (result != 0) LOGW("Failed to append DirectML provider (error %d)", result);
+            }
+        }
+    } catch (...) {
+        LOGW("Exception while applying DirectML provider");
+    }
+}
+
 // NCHW float32 tensor bytes <-> RGBA8 staging texture.
 void RgbaToNchw(const NeuralTensor& in, std::vector<float>& out) {
     out.resize(size_t(in.w) * in.h * 3);
@@ -73,23 +93,16 @@ namespace fs {
 
 bool NeuralEngine::Init() {
     try {
-        Ort::SessionOptions opts;
-        opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-        opts.SetIntraOpNumThreads(2);
-
-        // DirectML EP when the provider DLL ships next to the exe (any DX12 GPU).
+        // Note: DirectML is loaded here, but applied to each session separately below.
         HMODULE dml = GetModuleHandleW(L"onnxruntime_providers_directml.dll");
         if (!dml) dml = LoadLibraryW(L"onnxruntime_providers_directml.dll");
         if (dml) {
-            using AppendFn = int(__cdecl*)(OrtSessionOptions*, int);
-            const auto append = reinterpret_cast<AppendFn>(
-                reinterpret_cast<void*>(GetProcAddress(dml, "OrtSessionOptionsAppendExecutionProvider_DML")));
-            // Ort::SessionOptions converts implicitly to OrtSessionOptions* (its
-            // contained pointer) — do NOT take the wrapper's address.
-            if (append && append(opts, 0) == 0)
-                provider_ = L"directml";
+            dmlAvailable_ = true;
+            provider_ = L"directml";
+        } else {
+            dmlAvailable_ = false;
+            provider_ = L"cpu";
         }
-        dmlAvailable_ = provider_ == L"directml";
         upscale_ = std::make_unique<OrtSession>();
         interp_ = std::make_unique<OrtSession>();
         LOGI("NeuralEngine initialized (provider: %ls)", provider_.c_str());
@@ -122,6 +135,8 @@ bool NeuralEngine::Upscale(const NeuralTensor& src, NeuralTensor& dst, float sca
             const std::wstring p = ModelsDir() + L"\\neural_upscale.onnx";
             Ort::SessionOptions opts;
             opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+            opts.SetIntraOpNumThreads(2);
+            ApplyDirectMLProvider(opts, dmlAvailable_);  // Apply provider before creating session
             upscale_->session = std::make_unique<Ort::Session>(upscale_->env, p.c_str(), opts);
         }
         auto& s = *upscale_->session;
@@ -156,6 +171,8 @@ bool NeuralEngine::Interpolate(const NeuralTensor& prev, const NeuralTensor& cur
             const std::wstring p = ModelsDir() + L"\\neural_fg.onnx";
             Ort::SessionOptions opts;
             opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+            opts.SetIntraOpNumThreads(2);
+            ApplyDirectMLProvider(opts, dmlAvailable_);  // Apply provider before creating session
             interp_->session = std::make_unique<Ort::Session>(interp_->env, p.c_str(), opts);
         }
         auto& s = *interp_->session;

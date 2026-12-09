@@ -200,6 +200,19 @@ struct MSG {
 struct MONITORINFO {
     DWORD cbSize; RECT rcMonitor; RECT rcWork; DWORD dwFlags;
 };
+struct MONITORINFOEXW {
+    DWORD cbSize; RECT rcMonitor; RECT rcWork; DWORD dwFlags; WCHAR szDevice[32];
+};
+struct DEVMODEW {
+    WCHAR dmDeviceName[32]; WORD dmSpecVersion; WORD dmDriverVersion;
+    WORD dmSize; WORD dmDriverExtra; DWORD dmFields;
+    short dmOrientation; short dmPaperSize; short dmPaperLength; short dmPaperWidth;
+    short dmScale; short dmCopies; short dmDefaultSource; short dmPrintQuality;
+    short dmColor; short dmDuplex; short dmYResolution; short dmTTOption; short dmCollate;
+    WCHAR dmFormName[32]; WORD dmLogPixels; DWORD dmBitsPerPel; DWORD dmPelsWidth;
+    DWORD dmPelsHeight; DWORD dmDisplayFlags; DWORD dmDisplayFrequency;
+};
+struct PAINTSTRUCT { HDC hdc; BOOL fErase; RECT rcPaint; BOOL fRestore; BOOL fIncUpdate; BYTE rgbReserved[32]; };
 struct INITCOMMONCONTROLSEX { DWORD dwSize; DWORD dwICC; };
 
 // window messages / styles / constants (values irrelevant)
@@ -221,7 +234,8 @@ enum : long {
     WS_OVERLAPPED = 0x00000000, WS_POPUP = (long)0x80000000L, WS_CHILD = (long)0x40000000L,
     WS_VISIBLE = (long)0x10000000L, WS_CAPTION = 0x00C00000L, WS_SYSMENU = 0x00080000L,
     WS_THICKFRAME = 0x00040000L, WS_MINIMIZEBOX = 0x00020000L, WS_MAXIMIZEBOX = 0x00010000L,
-    WS_OVERLAPPEDWINDOW = 0x00CF0000L,
+    WS_OVERLAPPEDWINDOW = 0x00CF0000L, WS_CLIPCHILDREN = 0x02000000L,
+    WS_CLIPSIBLINGS = 0x04000000L,
     WS_EX_TOPMOST = 0x00000008L, WS_EX_TOOLWINDOW = 0x00000080L, WS_EX_NOACTIVATE = (long)0x08000000L,
     WS_EX_APPWINDOW = 0x00040000L,
 };
@@ -229,7 +243,8 @@ enum : int { SW_HIDE = 0, SW_SHOWNORMAL = 1, SW_SHOW = 5, SW_MINIMIZE = 6, SW_SH
 enum : long { WS_VSCROLL = 0x00200000L, WS_BORDER = 0x00800000L, WS_TABSTOP = 0x00010000L };
 enum : UINT { CBS_SIMPLE = 0x1, CBS_DROPDOWN = 0x2, CBS_DROPDOWNLIST = 0x3,
               CBS_OWNERDRAWFIXED = 0x10, CBS_HASSTRINGS = 0x200 };
-enum : UINT { CB_GETLBTEXT = 0x0148, CB_GETLBTEXTLEN = 0x0149 };
+enum : UINT { CB_GETLBTEXT = 0x0148, CB_GETLBTEXTLEN = 0x0149,
+               CB_GETCURSEL = 0x0147, CB_ERR = (UINT)-1 };
 enum : UINT { ODT_COMBOBOX = 3, ODA_DRAWENTIRE = 0x1, ODA_SELECT = 0x20,
               ODS_SELECTED = 0x1, ODS_COMBOBOXEDIT = 0x1000 };
 struct DRAWITEMSTRUCT {
@@ -258,6 +273,8 @@ enum : UINT { BN_CLICKED = 0, EN_CHANGE = 0x300, CBN_SELCHANGE = 1 };
 #define HWND_TOPMOST  ((HWND)(ULONG_PTR)-1)
 #define HWND_NOTOPMOST ((HWND)(ULONG_PTR)-2)
 #define WAIT_OBJECT_0 0u
+#define WAIT_TIMEOUT 258u
+#define ENUM_CURRENT_SETTINGS ((DWORD)-1)
 #define INFINITE      0xFFFFFFFFu
 #define INVALID_HANDLE_VALUE ((HANDLE)(ULONG_PTR)-1)
 #define INVALID_FILE_ATTRIBUTES ((DWORD)0xFFFFFFFFu)
@@ -382,3 +399,8 @@ inline BOOL ClientToScreen(HWND, POINT*) { return TRUE; }
 enum : UINT { DT_SINGLELINE = 0x20, DT_CENTER = 0x1, DT_VCENTER = 0x4, DT_LEFT = 0x0,
               DT_NOPREFIX = 0x800, DT_END_ELLIPSIS = 0x8000 };
 inline int DrawTextW(HDC, LPCWSTR, int, RECT*, UINT) { return 0; }
+
+inline BOOL GetMonitorInfoW(HMONITOR, MONITORINFOEXW*) { return TRUE; }
+inline BOOL EnumDisplaySettingsW(LPCWSTR, DWORD, DEVMODEW*) { return FALSE; }
+inline HDC BeginPaint(HWND, PAINTSTRUCT* ps) { (void)ps; return nullptr; }
+inline BOOL EndPaint(HWND, const PAINTSTRUCT* ps) { (void)ps; return TRUE; }

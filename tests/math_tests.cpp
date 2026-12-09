@@ -22,6 +22,27 @@ static int g_failed = 0;
 static bool Near(double a, double b, double eps = 1e-6) { return std::fabs(a - b) <= eps; }
 
 // ------------------------------------------------------------------ pacing --
+static void TestFrameSlotTimestamps() {
+    const double a = 10.0;
+    const double b = 10.020;
+    const double delay = 0.050;
+    CHECK(Near(fs::FrameSlotTimestamp(a, b, 0, 2, delay), 10.050));
+    CHECK(Near(fs::FrameSlotTimestamp(a, b, 1, 2, delay), 10.060));
+    CHECK(Near(fs::FrameSlotTimestamp(a, b, 2, 2, delay), 10.070));
+    CHECK(Near(fs::FrameSlotTimestamp(a, b, 1, 3, delay), 10.0566666667, 1e-8));
+    CHECK(Near(fs::FrameSlotTimestamp(a, b, 2, 3, delay), 10.0633333333, 1e-8));
+}
+
+static void TestRecommendedPlayoutDelay() {
+    const double x2 = RecommendedPlayoutDelay(0.020, 2, 5.0, 3.0, 144.0);
+    const double x4 = RecommendedPlayoutDelay(0.020, 4, 5.0, 3.0, 144.0);
+    const double off = RecommendedPlayoutDelay(0.020, 1, 0.0, 0.0, 144.0);
+    CHECK(x2 > 0.024 && x2 < 0.026);
+    CHECK(x4 > x2 && x4 < 0.037);
+    CHECK(Near(off, 0.008)); // clamp minimum dominates a 144 Hz refresh interval
+    CHECK(Near(RecommendedPlayoutDelay(0.020, 2, 1000.0, 1000.0, 60.0), 0.120));
+}
+
 static void TestPacerX2Schedule() {
     PacerMath p(1.0, 2);
     p.OnSourceFrame(0.0);
@@ -267,6 +288,8 @@ static void TestOcclusionWeight() {
 }
 
 int main() {
+    TestFrameSlotTimestamps();
+    TestRecommendedPlayoutDelay();
     TestPacerX2Schedule();
     TestPacerX3Schedule();
     TestPacerX4Schedule();

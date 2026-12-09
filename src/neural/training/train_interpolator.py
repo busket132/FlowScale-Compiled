@@ -45,7 +45,10 @@ class FlowNet(nn.Module):
                 nn.Conv2d(cin, 64, 3, padding=1), nn.LeakyReLU(0.1, True),
                 nn.Conv2d(64, 96, 3, padding=1), nn.LeakyReLU(0.1, True),
                 nn.Conv2d(96, 2, 3, padding=1))
-        self.blocks = nn.ModuleList(block(4 + 2 * i) for i in range(4))  # [imgA,imgB,corr,prior]
+        # Level 0: [imgA(3), imgB(3), diff(3)] = 9 channels
+        # Level 1-3: [corr(9), prior(2)] = 11 channels
+        self.blocks = nn.ModuleList([block(9)] + [block(11) for _ in range(3)])
+        # Note: First block is initialized with 9 channels; block() signature checks match above
 
     def forward(self, a, b):
         flows, outs = [], []
@@ -101,13 +104,18 @@ class SeptupletDataset(Dataset):
                for n in range(1, 8)] if "im" in first.stem else \
               [str(first.parent / f"frame_{n}.png") for n in range(7)]
         frames = [self.tf(Image.open(p).convert("RGB")) for p in idx]
-        t = random.choice([1 / 6, 2 / 6, 3 / 6, 4 / 6, 5 / 6])
-        lo = int(t * 6)
-        prev, cur = frames[lo], frames[lo + 1]
-        target_t = t * 6 - lo
-        gt = frames[lo].lerp(frames[lo + 1], target_t)  # linear GT proxy; full GT is frames[int(t*6)]
-        if (t * 6) == int(t * 6):
-            gt = frames[int(t * 6)]
+        # Choose a random position t in [0, 1] for frame interpolation
+        # We want to pick two adjacent frames and a target position between them
+        segment = random.randint(0, 5)  # Pick one of 6 possible segments (0-1, 1-2, ..., 5-6)
+        # Normalize t to [0, 1] within the selected segment
+        segment_t = random.uniform(0, 1)
+        
+        prev, cur = frames[segment], frames[segment + 1]
+        target_t = segment_t  # Now target_t is properly in [0, 1]
+        
+        # Interpolate ground truth using the target position
+        gt = prev.lerp(cur, target_t)
+        
         return prev, cur, torch.tensor(target_t, dtype=torch.float32), gt
 
 

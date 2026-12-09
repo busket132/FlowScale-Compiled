@@ -2,7 +2,14 @@
 #pragma once
 #include "base.h"
 
+#include <cstdint>
+
 namespace winrt { namespace Windows { namespace Foundation {
+
+struct TimeSpan {
+    int64_t ticks = 0;
+    int64_t count() const noexcept { return ticks; }
+};
 
 struct IInspectable {
     IInspectable() noexcept = default;

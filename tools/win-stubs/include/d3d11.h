@@ -96,6 +96,13 @@ typedef struct D3D11_UNORDERED_ACCESS_VIEW_DESC {
 } D3D11_UNORDERED_ACCESS_VIEW_DESC;
 
 typedef struct D3D11_VIEWPORT { FLOAT TopLeftX, TopLeftY, Width, Height, MinDepth, MaxDepth; } D3D11_VIEWPORT;
+typedef enum D3D11_QUERY {
+    D3D11_QUERY_EVENT = 0, D3D11_QUERY_OCCLUSION = 1,
+    D3D11_QUERY_TIMESTAMP = 2, D3D11_QUERY_TIMESTAMP_DISJOINT = 3,
+} D3D11_QUERY;
+typedef struct D3D11_QUERY_DESC { D3D11_QUERY Query; UINT MiscFlags; } D3D11_QUERY_DESC;
+typedef struct D3D11_QUERY_DATA_TIMESTAMP_DISJOINT { UINT64 Frequency; BOOL Disjoint; } D3D11_QUERY_DATA_TIMESTAMP_DISJOINT;
+enum : UINT { D3D11_ASYNC_GETDATA_DONOTFLUSH = 0x1 };
 typedef enum D3D11_PRIMITIVE_TOPOLOGY { D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED = 0, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST = 4 } D3D11_PRIMITIVE_TOPOLOGY;
 
 // ------------------------------------------------------------ interfaces --
@@ -121,10 +128,15 @@ struct ID3D11PixelShader : ID3D11DeviceChild {};
 struct ID3D11InputLayout : ID3D11DeviceChild {};
 struct ID3D11ClassLinkage : ID3D11DeviceChild {};
 struct ID3D11BlendState : ID3D11DeviceChild {};
-struct ID3D11Query : ID3D11DeviceChild {};
+struct ID3D11Asynchronous : ID3D11DeviceChild {};
+struct ID3D11Query : ID3D11Asynchronous {};
 
 struct ID3D11DeviceContext : ID3D11DeviceChild {
     virtual void CopyResource(ID3D11Resource* pDst, ID3D11Resource* pSrc) { (void)pDst; (void)pSrc; }
+    virtual void Begin(ID3D11Asynchronous* pAsync) { (void)pAsync; }
+    virtual void End(ID3D11Asynchronous* pAsync) { (void)pAsync; }
+    virtual HRESULT GetData(ID3D11Asynchronous*, void*, UINT, UINT) { return S_FALSE; }
+    virtual void ClearState() {}
     virtual HRESULT Map(ID3D11Resource* pResource, UINT Subresource, D3D11_MAP MapType, UINT MapFlags,
                         D3D11_MAPPED_SUBRESOURCE* pMappedResource) {
         (void)pResource; (void)Subresource; (void)MapType; (void)MapFlags; (void)pMappedResource; return E_NOTIMPL;
@@ -162,6 +174,9 @@ struct ID3D11DeviceContext : ID3D11DeviceChild {
 };
 
 struct ID3D11Device : IUnknown {
+    virtual HRESULT CreateQuery(const D3D11_QUERY_DESC* pQueryDesc, ID3D11Query** ppQuery) {
+        (void)pQueryDesc; (void)ppQuery; return E_NOTIMPL;
+    }
     virtual HRESULT CreateBuffer(const D3D11_BUFFER_DESC* pDesc, const D3D11_SUBRESOURCE_DATA* pInitialData,
                                  ID3D11Buffer** ppBuffer) {
         (void)pDesc; (void)pInitialData; (void)ppBuffer; return E_NOTIMPL;

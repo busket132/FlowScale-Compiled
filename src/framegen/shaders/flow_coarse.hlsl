@@ -45,26 +45,17 @@ float SadBlock(int2 curC, int2 prevC)
 
 float PatchEnergy(int2 c)
 {
-    float sum = 0.0;
-    [unroll]
-    for (int j = -1; j <= 1; ++j)
-    [unroll]
-    for (int i = -1; i <= 1; ++i)
-    {
-        const int2 p = clamp(c + int2(i, j), int2(0, 0), int2(srcSize) / 4 - 1);
-        sum += texCur.Load(int3(p, 0));
-    }
-    const float mean = sum / 9.0;
-    float energy = 0.0;
-    [unroll]
-    for (int y = -1; y <= 1; ++y)
-    [unroll]
-    for (int x = -1; x <= 1; ++x)
-    {
-        const int2 p = clamp(c + int2(x, y), int2(0, 0), int2(srcSize) / 4 - 1);
-        energy += abs(texCur.Load(int3(p, 0)) - mean);
-    }
-    return energy / 9.0;
+    // Five-sample local gradient is a cheaper texture-confidence measure than
+    // the previous 3x3 mean + 3x3 deviation (18 additional texture loads).
+    const int2 hi = int2(srcSize) / 4 - 1;
+    const int2 p = clamp(c, int2(0, 0), hi);
+    const float center = texCur.Load(int3(p, 0));
+    const float l = texCur.Load(int3(clamp(p + int2(-1, 0), int2(0, 0), hi), 0));
+    const float r = texCur.Load(int3(clamp(p + int2( 1, 0), int2(0, 0), hi), 0));
+    const float u = texCur.Load(int3(clamp(p + int2(0, -1), int2(0, 0), hi), 0));
+    const float d = texCur.Load(int3(clamp(p + int2(0,  1), int2(0, 0), hi), 0));
+    return (abs(l - center) + abs(r - center) +
+            abs(u - center) + abs(d - center)) * 0.25;
 }
 
 [numthreads(8, 8, 1)]
@@ -100,7 +91,7 @@ void main(uint3 dt : SV_DispatchThreadID)
     }
 
     const float uniqueness = saturate((second - best) * 12.0);
-    const float textureConfidence = saturate(PatchEnergy(center) * 24.0);
+    const float textureConfidence = saturate(PatchEnergy(center) * 18.0);
     const float matchConfidence = saturate(1.0 - best / 1.65);
     const float confidence = uniqueness * textureConfidence * matchConfidence;
 

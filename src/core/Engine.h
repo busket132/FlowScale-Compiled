@@ -1,4 +1,4 @@
-// FlowScale — engine orchestration: capture -> pace -> framegen -> minimal output fit -> present.
+// FlowScale — engine orchestration: capture -> framegen -> timestamped playout queue -> present.
 //
 // Thread rules (docs/ARCHITECTURE.md):
 //   * the present thread owns the D3D11 immediate context and every pass;
@@ -12,7 +12,6 @@
 #include <thread>
 #include <vector>
 #include "capture/ICapture.h"
-#include "core/PacerMath.h"
 #include "core/Settings.h"
 #include "core/Stats.h"
 #include "framegen/FrameGen.h"
@@ -36,7 +35,7 @@ public:
     void Stop();
     bool Running() const { return running_.load(std::memory_order_relaxed); }
 
-    // UI thread: swap the settings snapshot; picked up on the next present tick.
+    // UI thread: swap the settings snapshot; picked up by the render thread.
     void ApplySettings(const Settings& s);
     Settings CurrentSettings() const;
 
@@ -50,8 +49,6 @@ public:
 private:
     Engine() = default;
     void PresentLoop(std::stop_token st);
-    TickDecision TickPacer(double now);         // mutex-guarded pacer read
-    double pacerLatestArrival();                // mutex-guarded pacer read
     bool EnsureFrameGen(const Settings& s);     // lazy (re)init at capture size
 
     Device            dev_;
@@ -62,14 +59,12 @@ private:
     bool              frameGenInitFailed_ = false; // retry only after mode change or next session
 
     CPtr<ID3D11Texture2D> realTex_;   // latest captured frame at source size (BGRA)
-    CPtr<ID3D11Texture2D> lastPresented_; // retained source/generated image used for HOLD slots
     uint32_t capW_ = 0, capH_ = 0;
 
     std::jthread      presentThread_;
     std::atomic<bool> running_{ false };
     mutable std::mutex settingsMtx_;
     Settings          settings_;
-    PacerMath         pacer_{ 1.0, 2 };
 };
 
 } // namespace fs

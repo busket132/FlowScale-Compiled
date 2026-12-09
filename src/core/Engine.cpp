@@ -4,6 +4,10 @@
 #include "util/Common.h"
 #include "util/Log.h"
 #include "util/Timer.h"
+#include "core/PacerMath.h"
+#include <algorithm>
+#include <cmath>
+#include <deque>
 #include <dwmapi.h>
 #include <psapi.h>
 
@@ -83,8 +87,6 @@ bool Engine::Start(HWND target, const Settings& s) {
     frameGen_.Shutdown();
     frameGenInitFailed_ = false;
 
-    lastPresented_.Reset();
-
     // 1) Capture backend.
     capture_ = CreateCapture(dev_, target);
     if (!capture_) {
@@ -111,7 +113,7 @@ bool Engine::Start(HWND target, const Settings& s) {
         LOGI("Presentation mode: VSync");
     }
     presenter_.SetHud(&hud_);
-    if (!hud_.Init(dev_, presenter_.Width(), presenter_.Height(), DXGI_FORMAT_B8G8R8A8_UNORM))
+    if (!hud_.Init(dev_, presenter_.Width(), presenter_.Height(), DXGI_FORMAT_R8G8B8A8_UNORM))
         LOGW("HUD init failed; continuing without overlay");
 
     // 3) Source texture. Spatial fitting is done by the presenter's simple
@@ -126,11 +128,7 @@ bool Engine::Start(HWND target, const Settings& s) {
         return false;
     }
 
-    // 5) Pacer + present thread.
-    {
-        std::lock_guard<std::mutex> g(settingsMtx_);
-        pacer_ = PacerMath(s.predictive ? 1.04 : 1.0, FrameFactor(s.fgMode));
-    }
+    // 5) Timestamp-driven bounded playout queue + present thread.
     stats.Reset();
     running_ = true;
     presentThread_ = std::jthread([this](std::stop_token st) { PresentLoop(st); });
@@ -160,7 +158,6 @@ void Engine::Stop() {
     presenter_.Shutdown();
     if (capture_) { capture_->Stop(); capture_.reset(); }
     realTex_.Reset();
-    lastPresented_.Reset();
     dev_.Shutdown();
     LOGI("Engine stopped");
 }
@@ -172,26 +169,12 @@ bool Engine::TargetClosed() const {
 
 void Engine::ApplySettings(const Settings& s) {
     std::lock_guard<std::mutex> g(settingsMtx_);
-    // Slider/HUD/FPS-cap changes must not discard the current temporal segment.
-    // Rebuild pacing only when the FG factor or prediction policy actually changes.
-    if (s.fgMode != settings_.fgMode || s.predictive != settings_.predictive)
-        pacer_ = PacerMath(s.predictive ? 1.04 : 1.0, FrameFactor(s.fgMode));
     settings_ = s;
 }
 
 Settings Engine::CurrentSettings() const {
     std::lock_guard<std::mutex> g(settingsMtx_);
     return settings_;
-}
-
-TickDecision Engine::TickPacer(double now) {
-    std::lock_guard<std::mutex> g(settingsMtx_);
-    return pacer_.Tick(now);
-}
-
-double Engine::pacerLatestArrival() {
-    std::lock_guard<std::mutex> g(settingsMtx_);
-    return pacer_.LatestArrival();
 }
 
 // ------------------------------------------------------------ framegen mgmt ----
@@ -220,202 +203,357 @@ bool Engine::EnsureFrameGen(const Settings& s) {
 
 // ------------------------------------------------------------- present loop ----
 void Engine::PresentLoop(std::stop_token st) {
-    double lastRealArrival = 0.0;
+    struct OutputSlot {
+        CPtr<ID3D11Texture2D> texture;
+        CPtr<ID3D11UnorderedAccessView> uav;
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+        bool busy = false;
+    };
+    struct QueuedOutput {
+        size_t slot = 0;
+        double pts = 0.0;
+        double sourceTime = 0.0;
+        bool generated = false;
+    };
+
+    constexpr size_t kMaxOutputQueue = 8;
+    constexpr size_t kMaxOutputSlots = 10;
+    constexpr double kMinPlayoutDelay = 0.008;
+    constexpr double kMaxPlayoutDelay = 0.120;
+
+    std::vector<OutputSlot> slots;
+    std::deque<QueuedOutput> output;
+    double lastSourceTime = 0.0;
+    double sourceIntervalEma = 1.0 / 60.0;
+    double playoutDelay = kMinPlayoutDelay;
+    double lastPresentTime = 0.0;
     double lastStatUpdate = Timer::Now();
-    uint32_t sourceFrames = 0; // source frames consumed by the engine
-    uint32_t presents = 0;      // successful DXGI Present submissions
-    uint32_t generated = 0;     // generated frames successfully submitted
-    uint32_t repeated = 0;      // successful HOLD/repeat submissions
+
+    uint32_t sourceFrames = 0;
+    uint32_t presents = 0;
+    uint32_t generatedPresented = 0;
+    uint32_t outputDropped = 0;
     auto* wgcStats = dynamic_cast<WGCCapture*>(capture_.get());
     uint64_t lastCaptureCount = wgcStats ? wgcStats->FramesArrived() : 0;
-    uint64_t lastDroppedCount = wgcStats ? wgcStats->FramesDropped() : 0;
+    uint64_t lastCaptureDropCount = wgcStats ? wgcStats->FramesDropped() : 0;
     FgMode activeFgMode = CurrentSettings().fgMode;
     bool fgReadyLogged = false;
     bool firstGeneratedLogged = false;
+    bool startupQueued = false;
+
+    auto releaseOutput = [&](const QueuedOutput& item) {
+        if (item.slot < slots.size()) slots[item.slot].busy = false;
+    };
+
+    auto dropOldestOutput = [&]() {
+        if (output.empty()) return;
+        releaseOutput(output.front());
+        output.pop_front();
+        ++outputDropped;
+    };
+
+    auto flushOutput = [&]() {
+        for (const auto& item : output) releaseOutput(item);
+        output.clear();
+    };
+
+    auto acquireOutputSlot = [&](const D3D11_TEXTURE2D_DESC& sourceDesc,
+                                 bool requireUav) -> size_t {
+        for (size_t i = 0; i < slots.size(); ++i) {
+            if (slots[i].busy || slots[i].format != sourceDesc.Format ||
+                (requireUav && !slots[i].uav)) continue;
+            D3D11_TEXTURE2D_DESC existing{};
+            slots[i].texture->GetDesc(&existing);
+            if (existing.Width == sourceDesc.Width && existing.Height == sourceDesc.Height)
+                return i;
+        }
+
+        if (slots.size() >= kMaxOutputSlots) {
+            if (output.empty()) return slots.size();
+            dropOldestOutput();
+            for (size_t i = 0; i < slots.size(); ++i) {
+                if (slots[i].busy || slots[i].format != sourceDesc.Format ||
+                    (requireUav && !slots[i].uav)) continue;
+                D3D11_TEXTURE2D_DESC existing{};
+                slots[i].texture->GetDesc(&existing);
+                if (existing.Width == sourceDesc.Width && existing.Height == sourceDesc.Height)
+                    return i;
+            }
+            return slots.size();
+        }
+
+        D3D11_TEXTURE2D_DESC desc = sourceDesc;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.SampleDesc.Count = 1;
+        desc.SampleDesc.Quality = 0;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE |
+            (requireUav ? D3D11_BIND_UNORDERED_ACCESS : 0u);
+        desc.CPUAccessFlags = 0;
+        desc.MiscFlags = 0;
+
+        OutputSlot slot;
+        slot.format = desc.Format;
+        ThrowIfFailed(dev_.Dev()->CreateTexture2D(&desc, nullptr,
+                                                  slot.texture.GetAddressOf()),
+                      "Create playout output texture");
+        if (requireUav) {
+            D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+            uavDesc.Format = desc.Format;
+            uavDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+            ThrowIfFailed(dev_.Dev()->CreateUnorderedAccessView(
+                              slot.texture.Get(), &uavDesc, slot.uav.GetAddressOf()),
+                          "Create playout output UAV");
+        }
+        slots.push_back(std::move(slot));
+        return slots.size() - 1;
+    };
+
+    auto enqueueSlot = [&](size_t slotIndex, double pts, double sourceTime,
+                           bool generated) -> bool {
+        if (slotIndex >= slots.size()) { ++outputDropped; return false; }
+        while (output.size() >= kMaxOutputQueue) dropOldestOutput();
+        slots[slotIndex].busy = true;
+        QueuedOutput item{ slotIndex, pts, sourceTime, generated };
+        auto position = std::upper_bound(
+            output.begin(), output.end(), pts,
+            [](double value, const QueuedOutput& queued) { return value < queued.pts; });
+        output.insert(position, item);
+        return true;
+    };
+
+    auto queueOutput = [&](ID3D11Texture2D* source, double pts,
+                           double sourceTime, bool generated) -> bool {
+        if (!source) { ++outputDropped; return false; }
+        while (output.size() >= kMaxOutputQueue) dropOldestOutput();
+        D3D11_TEXTURE2D_DESC sourceDesc{};
+        source->GetDesc(&sourceDesc);
+        const size_t slotIndex = acquireOutputSlot(sourceDesc, false);
+        if (slotIndex >= slots.size()) { ++outputDropped; return false; }
+        dev_.Ctx()->CopyResource(slots[slotIndex].texture.Get(), source);
+        return enqueueSlot(slotIndex, pts, sourceTime, generated);
+    };
+
+    auto queueGenerated = [&](double t, double pts, double sourceTime) -> bool {
+        // FrameGen writes directly into a free queue-owned UAV. This removes
+        // the extra full-resolution CopyResource from the old out_ texture
+        // into the playout slot for every generated frame.
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = capW_; desc.Height = capH_;
+        desc.MipLevels = 1; desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+        const size_t slotIndex = acquireOutputSlot(desc, true);
+        if (slotIndex >= slots.size()) { ++outputDropped; return false; }
+        if (!frameGen_.GenerateInto(t, slots[slotIndex].uav.Get())) {
+            ++outputDropped;
+            return false;
+        }
+        return enqueueSlot(slotIndex, pts, sourceTime, true);
+    };
 
     try {
-    while (!st.stop_requested()) {
-        // Read a consistent settings snapshot before waiting. FPS cap changes
-        // therefore take effect without restarting the capture session.
-        const Settings s = CurrentSettings();
-        const bool immediatePresent =
-            s.presentMode == PresentMode::ImmediateTearing && presenter_.TearingSupported();
-        const double minInterval = s.fpsCap > 0 ? 1.0 / s.fpsCap : 0.0;
-        double now = presenter_.WaitTick(minInterval);
+        LOGI("Playout queue initialized: max=%u, monitor=%.2f Hz, mode=%s",
+             static_cast<unsigned>(kMaxOutputQueue), presenter_.RefreshRateHz(),
+             CurrentSettings().presentMode == PresentMode::VSync ? "VSync" : "Immediate/Tearing");
 
-        // --- drain the newest capture frame -------------------------------
-        const double previousSourceTime = lastRealArrival;
-        bool newReal = false;
-        if (auto* wgc = dynamic_cast<WGCCapture*>(capture_.get())) {
-            double tArr = 0.0;
-            if (wgc->CopyPendingSurface(realTex_.Get(), &tArr)) {
-                lastRealArrival = tArr > 0.0 ? tArr : Timer::Now();
-                newReal = true;
+        while (!st.stop_requested()) {
+            const Settings s = CurrentSettings();
+
+            // A mode switch invalidates the temporal pair. Discard its pending
+            // output and rebuild history from the next captured source frame.
+            if (s.fgMode != activeFgMode) {
+                flushOutput();
+                frameGen_.Shutdown();
+                frameGenInitFailed_ = false;
+                fgReadyLogged = false;
+                firstGeneratedLogged = false;
+                lastSourceTime = 0.0;
+                startupQueued = false;
+                activeFgMode = s.fgMode;
+                LOGI("FG mode changed; playout/history flushed");
             }
-        } else if (capture_ && capture_->IsMonitor()) {
+
+            // Drain capture before waiting for a DXGI presentation slot.
             double captureTime = 0.0;
-            if (capture_->PollFrame(realTex_.Get(), &captureTime)) {
-                lastRealArrival = captureTime > 0.0 ? captureTime : Timer::Now();
-                newReal = true;
+            bool newReal = false;
+            if (auto* wgc = dynamic_cast<WGCCapture*>(capture_.get())) {
+                newReal = wgc->CopyPendingSurface(realTex_.Get(), &captureTime);
+            } else if (capture_ && capture_->IsMonitor()) {
+                newReal = capture_->PollFrame(realTex_.Get(), &captureTime);
             }
-        }
 
-        if (s.fgMode != activeFgMode) {
-            // A mode transition invalidates the old temporal pair. Rebuild
-            // history using only frames captured under the new mode.
-            frameGen_.Shutdown();
-            frameGenInitFailed_ = false;
-            fgReadyLogged = false;
-            firstGeneratedLogged = false;
-            activeFgMode = s.fgMode;
-        }
+            if (newReal) {
+                if (!(captureTime > 0.0) || !std::isfinite(captureTime))
+                    captureTime = Timer::Now();
 
-        if (newReal) {
-            const double sourceGap = previousSourceTime > 0.0
-                ? lastRealArrival - previousSourceTime : 0.0;
-            if (sourceGap > 0.250) {
-                // Do not estimate optical flow across a pause, alt-tab or a
-                // capture stall. Keep allocations, but require a fresh pair.
-                frameGen_.ResetHistory();
-                LOGW("Capture discontinuity %.1f ms; resetting FrameGen history", sourceGap * 1000.0);
-            }
-            { std::lock_guard<std::mutex> g(settingsMtx_); pacer_.OnSourceFrame(lastRealArrival); }
-            stats.OnSourceFrame(lastRealArrival);
-            ++sourceFrames;
-            if (s.fgMode != FgMode::Off) {
-                if (EnsureFrameGen(s)) {
+                ++sourceFrames;
+                stats.OnSourceFrame(captureTime);
+
+                const double previousSourceTime = lastSourceTime;
+                const double delta = previousSourceTime > 0.0
+                    ? captureTime - previousSourceTime : 0.0;
+                const bool discontinuity = previousSourceTime > 0.0 &&
+                    (delta <= 0.0 || delta > 0.250);
+
+                if (delta > 0.004 && delta < 0.250) {
+                    sourceIntervalEma = sourceIntervalEma * 0.85 + delta * 0.15;
+                    playoutDelay = RecommendedPlayoutDelay(
+                        sourceIntervalEma, FrameFactor(s.fgMode),
+                        frameGen_.FlowGpuMs(), frameGen_.BlendGpuMs(),
+                        presenter_.RefreshRateHz(),
+                        kMinPlayoutDelay, kMaxPlayoutDelay);
+                }
+
+                if (discontinuity) {
+                    frameGen_.ResetHistory();
+                    flushOutput();
+                    startupQueued = false;
+                    LOGW("Capture discontinuity %.1f ms; reset temporal and output queues",
+                         delta * 1000.0);
+                }
+
+                ID3D11Texture2D* currentEndpoint = realTex_.Get();
+                bool frameGenReady = false;
+                if (s.fgMode != FgMode::Off && EnsureFrameGen(s)) {
                     frameGen_.OnNewRealFrame(realTex_.Get());
-                    if (frameGen_.Ready() && !fgReadyLogged) {
+                    frameGenReady = frameGen_.Ready();
+                    if (frameGenReady && !fgReadyLogged) {
                         LOGI("FrameGen temporal history ready (%ux%u)", capW_, capH_);
                         fgReadyLogged = true;
                     }
+                    if (frameGen_.CurrentFrame())
+                        currentEndpoint = frameGen_.CurrentFrame();
+                }
+
+                const int factor = FrameFactor(s.fgMode);
+                if (!frameGenReady || s.fgMode == FgMode::Off || delta <= 0.004 ||
+                    discontinuity || !startupQueued) {
+                    // This is a standalone source frame (startup, FG-off, or
+                    // discontinuity), not an interpolation segment.
+                    queueOutput(currentEndpoint, captureTime + playoutDelay,
+                                captureTime, false);
+                    startupQueued = true;
+                } else {
+                    for (int slot = 1; slot < factor; ++slot) {
+                        const double t = double(slot) / double(factor);
+                        const double pts = FrameSlotTimestamp(
+                            previousSourceTime, captureTime, slot, factor, playoutDelay);
+                        if (queueGenerated(t, pts, captureTime) && !firstGeneratedLogged) {
+                            LOGI("FrameGen generated first midpoint (factor=%d, t=%.3f)",
+                                 factor, t);
+                            firstGeneratedLogged = true;
+                        }
+                    }
+
+                    queueOutput(currentEndpoint,
+                                FrameSlotTimestamp(previousSourceTime, captureTime, factor, factor, playoutDelay),
+                                captureTime, false);
+
+                    if (s.predictive) {
+                        queueGenerated(1.04,
+                            captureTime + delta * 0.04 + playoutDelay,
+                            captureTime);
+                    }
+                }
+
+                lastSourceTime = captureTime;
+            }
+
+            const double now = Timer::Now();
+            const double minPresentInterval = s.fpsCap > 0
+                ? 1.0 / static_cast<double>(s.fpsCap) : 0.0;
+
+            size_t dueCount = 0;
+            while (dueCount < output.size() && output[dueCount].pts <= now)
+                ++dueCount;
+
+            bool didPresent = false;
+            if (dueCount > 0 &&
+                (minPresentInterval <= 0.0 || now - lastPresentTime >= minPresentInterval) &&
+                presenter_.TryAcquireFrameSlot()) {
+
+                while (dueCount > 1) {
+                    dropOldestOutput();
+                    --dueCount;
+                }
+
+                const QueuedOutput item = output.front();
+                ID3D11Texture2D* frame = slots[item.slot].texture.Get();
+
+                HudState hud = stats.Snapshot();
+                hud.fgLabel = Settings::FgModeName(s.fgMode);
+                hud.outputQueueDepth = static_cast<float>(output.size());
+                hud.outputQueueTarget = static_cast<float>(kMaxOutputQueue);
+                if (wgcStats)
+                    hud.captureQueueDepth = static_cast<float>(wgcStats->PendingCount());
+
+                const bool useVSync =
+                    s.presentMode == PresentMode::VSync || !presenter_.TearingSupported();
+                const bool accepted = s.showHud
+                    ? presenter_.Present(frame, useVSync, &hud)
+                    : presenter_.Present(frame, useVSync, nullptr);
+
+                if (accepted) {
+                    ++presents;
+                    if (item.generated) ++generatedPresented;
+                    const double presentedAt = Timer::Now();
+                    stats.OnPresent(presentedAt);
+                    stats.OnFrameLatency(std::max(0.0, presentedAt - item.sourceTime));
+                    lastPresentTime = presentedAt;
+
+                    releaseOutput(item);
+                    output.pop_front();
+                    didPresent = true;
                 }
             }
-        }
 
-        // Capture draining and flow recomputation above can take measurable
-        // CPU/GPU submission time. Sample QPC again immediately before pacing
-        // so generated t follows the frame that will actually be submitted.
-        now = Timer::Now();
+            const double statsNow = Timer::Now();
+            if (statsNow - lastStatUpdate >= 1.0) {
+                const double elapsed = std::max(statsNow - lastStatUpdate, 1e-3);
+                const double consumedRate = double(sourceFrames) / elapsed;
+                double captureRate = consumedRate;
+                double captureDroppedRate = 0.0;
+                if (wgcStats) {
+                    const uint64_t captureCount = wgcStats->FramesArrived();
+                    const uint64_t droppedCount = wgcStats->FramesDropped();
+                    captureRate = double(captureCount - lastCaptureCount) / elapsed;
+                    captureDroppedRate = double(droppedCount - lastCaptureDropCount) / elapsed;
+                    lastCaptureCount = captureCount;
+                    lastCaptureDropCount = droppedCount;
+                }
 
-        // --- decide what this display tick shows ---------------------------
-        const TickDecision d = TickPacer(now);
+                stats.SetSrcFps(static_cast<float>(captureRate));
+                stats.SetConsumedFps(static_cast<float>(consumedRate));
+                stats.SetDroppedFps(static_cast<float>(captureDroppedRate));
+                stats.SetOutFps(static_cast<float>(double(presents) / elapsed));
+                stats.SetGenFps(static_cast<float>(double(generatedPresented) / elapsed));
+                stats.SetRepeatFps(0.0f);
+                stats.SetCaptureQueueDepth(wgcStats
+                    ? static_cast<float>(wgcStats->PendingCount()) : 0.0f);
+                stats.SetOutputQueueDepth(static_cast<float>(output.size()));
+                stats.SetOutputQueueDroppedFps(static_cast<float>(double(outputDropped) / elapsed));
+                stats.SetFlowGpuMs(frameGen_.FlowGpuMs());
+                stats.SetBlendGpuMs(frameGen_.BlendGpuMs());
 
-        // In immediate/VRR mode, do not enqueue the same surface again just
-        // because another display tick occurred. The scanout retains the last
-        // image until a genuinely new real/generated sample is ready. This
-        // avoids filling the flip queue with duplicate HOLD presents.
-        if (immediatePresent && d.kind == TickDecision::Kind::Skip) {
-            Sleep(1); // avoid a hot loop when the waitable object is already signaled
-            continue;
-        }
+                sourceFrames = 0;
+                presents = 0;
+                generatedPresented = 0;
+                outputDropped = 0;
+                lastStatUpdate = statsNow;
 
-        ID3D11Texture2D* frame = nullptr;
-        bool repeatFrame = (d.kind == TickDecision::Kind::Skip);
-        bool generatedFrame = false;
-
-        if (d.kind == TickDecision::Kind::Real) {
-            // First endpoint of a new temporal pair. If it was already shown
-            // as the previous pair's right endpoint, PacerMath returns Skip.
-            frame = (s.fgMode != FgMode::Off && frameGen_.Ready())
-                ? frameGen_.PreviousFrame() : realTex_.Get();
-        } else if (d.kind == TickDecision::Kind::Current) {
-            frame = (s.fgMode != FgMode::Off && frameGen_.Ready())
-                ? frameGen_.CurrentFrame() : realTex_.Get();
-        } else if (d.kind == TickDecision::Kind::Generated) {
-            if (s.fgMode != FgMode::Off && frameGen_.Ready()) {
-                frame = frameGen_.Generate(d.t);
-                generatedFrame = (frame != nullptr);
-                if (frame && !firstGeneratedLogged) {
-                    LOGI("FrameGen produced first generated frame (t=%.3f)", d.t);
-                    firstGeneratedLogged = true;
+                if (TargetClosed()) {
+                    LOGI("target closed; present loop exits (UI thread will finalize)");
+                    break;
                 }
             }
-        } else {
-            // Skip is a display refresh slot with no new temporal sample.
-            // Re-submit the retained image to keep the flip-model waitable
-            // swapchain paced; this is counted as HOLD, not as new output.
-            frame = lastPresented_.Get();
-        }
 
-        // If FG is warming up or a generated sample failed, retain the last
-        // valid output. Never count that as a newly generated frame.
-        if (!frame && !immediatePresent) {
-            frame = lastPresented_.Get();
-            repeatFrame = (frame != nullptr);
+            if (!newReal && !didPresent)
+                Sleep(1);
         }
-        if (!frame) {
-            // Startup warm-up: wait for the next capture without spinning on
-            // an already-signaled waitable swapchain object.
-            Sleep(1);
-            continue;
-        }
-
-        const double submit = Timer::Now();
-        const HudState priorHud = stats.Snapshot();
-        HudState hud = priorHud;
-        hud.fgLabel = Settings::FgModeName(s.fgMode);
-        hud.outputQueueTarget = float(presenter_.OutputQueueTarget());
-        if (auto* wgc = dynamic_cast<WGCCapture*>(capture_.get()))
-            hud.captureQueueDepth = float(wgc->PendingCount());
-
-        const bool useVSync = !immediatePresent;
-        const bool presentAccepted = s.showHud
-            ? presenter_.Present(frame, useVSync, &hud)
-            : presenter_.Present(frame, useVSync, nullptr);
-
-        if (presentAccepted) {
-            ++presents;
-            if (repeatFrame) {
-                ++repeated;
-            } else {
-                if (lastRealArrival > 0.0)
-                    stats.OnFrameLatency(submit - lastRealArrival);
-                if (generatedFrame) ++generated;
-            }
-            stats.OnPresent(submit);
-            lastPresented_ = frame;
-        }
-
-        // --- ~1 Hz stats update ---------------------------------------------
-        const double statsNow = Timer::Now();
-        if (statsNow - lastStatUpdate >= 1.0) {
-            // Report measured throughput over the whole statistics window.
-            // The old HUD used 1 / last source-frame interval, which is not an
-            // FPS average and can look frozen at (for example) 55.0 indefinitely.
-            const double statsElapsed = std::max(statsNow - lastStatUpdate, 1e-3);
-            const double consumedRate = double(sourceFrames) / statsElapsed;
-            double captureRate = consumedRate;
-            double droppedRate = 0.0;
-            if (wgcStats) {
-                const uint64_t captureCount = wgcStats->FramesArrived();
-                const uint64_t droppedCount = wgcStats->FramesDropped();
-                captureRate = double(captureCount - lastCaptureCount) / statsElapsed;
-                droppedRate = double(droppedCount - lastDroppedCount) / statsElapsed;
-                lastCaptureCount = captureCount;
-                lastDroppedCount = droppedCount;
-            }
-            stats.SetSrcFps(float(captureRate));
-            stats.SetConsumedFps(float(consumedRate));
-            stats.SetDroppedFps(float(droppedRate));
-            stats.SetOutFps(float(double(presents) / statsElapsed));
-            stats.SetGenFps(float(double(generated) / statsElapsed));
-            stats.SetRepeatFps(float(double(repeated) / statsElapsed));
-            if (wgcStats)
-                stats.SetCaptureQueueDepth(float(wgcStats->PendingCount()));
-            else
-                stats.SetCaptureQueueDepth(0.0f);
-            sourceFrames = 0;
-            presents = 0;
-            generated = 0;
-            repeated = 0;
-            lastStatUpdate = statsNow;
-            if (TargetClosed()) {
-                LOGI("target closed; present loop exits (UI thread will finalize)");
-                break;   // never Stop() from this thread: it would join itself
-            }
-        }
-    }
     } catch (const std::exception& e) {
         LOGE("Present loop aborted: %s", e.what());
         running_ = false;
@@ -429,6 +567,8 @@ void Engine::PresentLoop(std::stop_token st) {
         hud_.Shutdown();
         presenter_.Shutdown();
     }
+    output.clear();
+    slots.clear();
 }
 
 } // namespace fs

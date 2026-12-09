@@ -33,6 +33,10 @@ HudState Stats::Snapshot() const {
     h.droppedFps = droppedFps_.load(std::memory_order_relaxed);
     h.repeatFps = repeatFps_.load(std::memory_order_relaxed);
     h.captureQueueDepth = captureQueueDepth_.load(std::memory_order_relaxed);
+    h.outputQueueDepth = outputQueueDepth_.load(std::memory_order_relaxed);
+    h.outputQueueDroppedFps = outputQueueDroppedFps_.load(std::memory_order_relaxed);
+    h.flowGpuMs = flowGpuMs_.load(std::memory_order_relaxed);
+    h.blendGpuMs = blendGpuMs_.load(std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> g(ringMtx_);
         h.latencyP50 = static_cast<float>(latency_.Percentile(0.50) * 1000.0);

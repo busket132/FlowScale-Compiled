@@ -40,9 +40,13 @@ struct HudState {
     float genFps = 0;       // generated frames successfully submitted per second
     float repeatFps = 0;    // successful submissions that repeat the prior image
     float captureQueueDepth = 0; // current WGC queue occupancy (0..2)
-    float outputQueueTarget = 1;  // DXGI frame-latency target
+    float outputQueueDepth = 0;   // ready playout frames waiting for presentation
+    float outputQueueDroppedFps = 0; // stale output frames dropped per second
+    float outputQueueTarget = 1;  // internal bounded playout queue capacity
     float latencyP50 = 0;   // capture->present ms
     float latencyP95 = 0;
+    float flowGpuMs = 0;    // coarse flow + luma pyramid GPU time (EMA)
+    float blendGpuMs = 0;   // one generated output pass GPU time (EMA)
     bool  neuralActive = false;
     std::wstring fgLabel = L"Off";
     std::wstring status = L"Stopped";
@@ -71,6 +75,10 @@ public:
         droppedFps_.store(0.f, std::memory_order_relaxed);
         repeatFps_.store(0.f, std::memory_order_relaxed);
         captureQueueDepth_.store(0.f, std::memory_order_relaxed);
+        outputQueueDepth_.store(0.f, std::memory_order_relaxed);
+        outputQueueDroppedFps_.store(0.f, std::memory_order_relaxed);
+        flowGpuMs_.store(0.f, std::memory_order_relaxed);
+        blendGpuMs_.store(0.f, std::memory_order_relaxed);
     }
 
     // One-second rolling-window rates supplied by the present thread.
@@ -81,6 +89,10 @@ public:
     void SetDroppedFps(float fps)  { droppedFps_.store(fps, std::memory_order_relaxed); }
     void SetRepeatFps(float fps)   { repeatFps_.store(fps, std::memory_order_relaxed); }
     void SetCaptureQueueDepth(float depth) { captureQueueDepth_.store(depth, std::memory_order_relaxed); }
+    void SetOutputQueueDepth(float depth) { outputQueueDepth_.store(depth, std::memory_order_relaxed); }
+    void SetOutputQueueDroppedFps(float fps) { outputQueueDroppedFps_.store(fps, std::memory_order_relaxed); }
+    void SetFlowGpuMs(float ms) { flowGpuMs_.store(ms, std::memory_order_relaxed); }
+    void SetBlendGpuMs(float ms) { blendGpuMs_.store(ms, std::memory_order_relaxed); }
 
     // Reader side (UI/HUD) --------------------------------------------------
     HudState Snapshot() const;
@@ -91,6 +103,8 @@ private:
     std::atomic<float> srcFps_{ 0 }, outFps_{ 0 }, genFps_{ 0 };
     std::atomic<float> consumedFps_{ 0 }, droppedFps_{ 0 };
     std::atomic<float> repeatFps_{ 0 }, captureQueueDepth_{ 0 };
+    std::atomic<float> outputQueueDepth_{ 0 }, outputQueueDroppedFps_{ 0 };
+    std::atomic<float> flowGpuMs_{ 0 }, blendGpuMs_{ 0 };
 };
 
 } // namespace fs

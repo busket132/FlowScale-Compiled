@@ -40,21 +40,17 @@ float SadBlockHalf(int2 curC, int2 prevC)
 
 float PatchEnergyHalf(int2 c)
 {
+    // Compact local-gradient confidence: five reads instead of the old
+    // 3x3 average plus 3x3 deviation. Flat patches remain low-confidence.
     const int2 hi = int2(srcSize) / 2 - 1;
-    float sum = 0.0;
-    [unroll]
-    for (int y = -1; y <= 1; ++y)
-    [unroll]
-    for (int x = -1; x <= 1; ++x)
-        sum += texCur.Load(int3(clamp(c + int2(x, y), int2(0, 0), hi), 0));
-    const float mean = sum / 9.0;
-    float energy = 0.0;
-    [unroll]
-    for (int yy = -1; yy <= 1; ++yy)
-    [unroll]
-    for (int xx = -1; xx <= 1; ++xx)
-        energy += abs(texCur.Load(int3(clamp(c + int2(xx, yy), int2(0, 0), hi), 0)) - mean);
-    return energy / 9.0;
+    const int2 p = clamp(c, int2(0, 0), hi);
+    const float center = texCur.Load(int3(p, 0));
+    const float l = texCur.Load(int3(clamp(p + int2(-1, 0), int2(0, 0), hi), 0));
+    const float r = texCur.Load(int3(clamp(p + int2( 1, 0), int2(0, 0), hi), 0));
+    const float u = texCur.Load(int3(clamp(p + int2(0, -1), int2(0, 0), hi), 0));
+    const float d = texCur.Load(int3(clamp(p + int2(0,  1), int2(0, 0), hi), 0));
+    return (abs(l - center) + abs(r - center) +
+            abs(u - center) + abs(d - center)) * 0.25;
 }
 
 [numthreads(8, 8, 1)]
@@ -115,7 +111,7 @@ void main(uint3 dt : SV_DispatchThreadID)
         subY = clamp(0.5 * (t1 - t2) / denY, -0.5, 0.5);
 
     const float uniqueness = saturate((second - best) * 5.0);
-    const float textureConfidence = saturate(PatchEnergyHalf(center) * 18.0);
+    const float textureConfidence = saturate(PatchEnergyHalf(center) * 14.0);
     const float matchConfidence = saturate(1.0 - best / 2.1);
     const float refinedConfidence = uniqueness * textureConfidence * matchConfidence;
     const float confidence = min(prior.z, refinedConfidence);

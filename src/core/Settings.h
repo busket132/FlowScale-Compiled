@@ -12,10 +12,9 @@ enum class PresentMode { VSync, ImmediateTearing };
 struct Settings {
     FgMode     fgMode     = FgMode::X2;   // FG is the primary feature; x2 is the default
     FgQuality  fgQuality  = FgQuality::Balanced;
-    // ImmediateTearing presents without waiting for VBlank. On a VRR display
-    // this enables variable-refresh presentation; on fixed-refresh displays
-    // visible tearing is possible. DXGI capability is checked at runtime.
-    PresentMode presentMode = PresentMode::ImmediateTearing;
+    // VSync is the safe default. ImmediateTearing is an explicit opt-in for
+    // VRR-capable setups; DXGI tearing support alone does not prove VRR is active.
+    PresentMode presentMode = PresentMode::VSync;
     bool       predictive = false;        // extrapolate motion for a short interval beyond the newest source frame (lower latency)
     float      artifactSuppression = 0.50f; // 0..1: clamps flow + occlusion strength
     bool       showHud    = true;

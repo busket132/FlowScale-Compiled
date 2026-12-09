@@ -1,14 +1,48 @@
 // FlowScale — source/display pacing state machine (pure math, no OS dependencies).
 //
-// The scheduler emits each source endpoint at most once and only asks the
-// presenter to submit a new image when a temporal slot is due. Skip means
-// "hold the current scanout image"; the engine may re-submit the retained
-// texture to keep the waitable flip-model chain paced, but counts that as HOLD.
+// Timestamp helpers for the bounded playout queue. The engine submits only
+// new source/generated images; it does not explicitly re-submit a stale image
+// for a missed slot. The physical display may still scan out the last image
+// until the next refresh when the output rate is below the monitor refresh.
 #pragma once
 #include <algorithm>
 #include <cmath>
 
 namespace fs {
+
+
+// Return the presentation timestamp for a fixed interpolation slot. `slot`
+// ranges from 0 (left endpoint) through `factor` (right endpoint).
+inline double FrameSlotTimestamp(double leftSourceTime, double rightSourceTime,
+                                 int slot, int factor, double playoutDelay) {
+    const int safeFactor = std::clamp(factor, 1, 4);
+    const int safeSlot = std::clamp(slot, 0, safeFactor);
+    const double span = std::max(0.0, rightSourceTime - leftSourceTime);
+    return leftSourceTime + span * (double(safeSlot) / double(safeFactor))
+           + std::max(0.0, playoutDelay);
+}
+
+
+inline double RecommendedPlayoutDelay(double sourceInterval, int factor,
+                                      double flowGpuMs, double blendGpuMs,
+                                      double refreshHz,
+                                      double minDelay = 0.008,
+                                      double maxDelay = 0.120) {
+    const int safeFactor = std::clamp(factor, 1, 4);
+    const double interval = std::isfinite(sourceInterval)
+        ? std::clamp(sourceInterval, 0.0, 0.250) : 0.0;
+    const double flow = std::isfinite(flowGpuMs)
+        ? std::clamp(flowGpuMs, 0.0, 250.0) / 1000.0 : 0.0;
+    const double blend = std::isfinite(blendGpuMs)
+        ? std::clamp(blendGpuMs, 0.0, 250.0) / 1000.0 : 0.0;
+    const double refresh = std::isfinite(refreshHz)
+        ? 1.0 / std::clamp(refreshHz, 1.0, 1000.0) : 1.0 / 60.0;
+    const double lookahead = interval * (1.0 - 1.0 / double(safeFactor));
+    const double compute = flow + blend * double(safeFactor - 1);
+    const double lo = std::max(0.0, minDelay);
+    const double hi = std::max(lo, maxDelay);
+    return std::clamp(std::max(lo, lookahead + compute + refresh), lo, hi);
+}
 
 struct TickDecision {
     enum class Kind { Skip, Real, Current, Generated };
