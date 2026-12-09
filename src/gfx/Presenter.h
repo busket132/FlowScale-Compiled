@@ -21,8 +21,8 @@ public:
     bool Init(Device& dev, HMONITOR monitor, bool tryHdr);
     void Shutdown();
 
-    // Non-blocking test for a free flip-model presentation slot. The engine
-    // uses this after it has already drained capture and prepared output frames.
+    // Non-blocking test for a free flip-model presentation slot. When DXGI
+    // waitable pacing is available, this reserves the signaled slot for Present.
     bool TryAcquireFrameSlot();
     // Legacy blocking helpers (kept for diagnostic/test builds).
     double WaitTick();
@@ -54,6 +54,7 @@ private:
     bool     tearingSupported_ = false;
     bool     tearingFallbackLogged_ = false;
     bool     waitableErrorLogged_ = false;
+    bool     frameSlotReserved_ = false;
     UINT     outputQueueTarget_ = 1;
     Hud*     hud_ = nullptr;
 

@@ -106,8 +106,8 @@ bool Presenter::CreateSwapchain(bool tryHdr) {
     d.Format = tryHdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
     d.SampleDesc.Count = 1;
     d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    // Three flip buffers support flip-model presentation; SetMaximumFrameLatency(1)
-    // below limits how far the application can queue ahead.
+    // Three flip buffers support flip-model presentation. The waitable object
+    // and maximum latency below keep only one frame queued for display.
     d.BufferCount = 3;
     d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     d.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
@@ -135,22 +135,19 @@ bool Presenter::CreateSwapchain(bool tryHdr) {
     }
 
     // Keep at most one frame in flight. A deeper queue hides short stalls but
-    // converts them into extra display latency and stale frames. This is
-    // especially important in immediate/VRR mode, where duplicate submissions
-    // should not build a queue behind the scanout.
+    // converts them into extra display latency and stale frames.
     outputQueueTarget_ = 1;
     if (SUCCEEDED(swap_.As(&swap2_))) {
-        // Increased from 1 to 3 frames to allow higher refresh rates
-        const HRESULT latencyHr = swap2_->SetMaximumFrameLatency(3);
+        const HRESULT latencyHr = swap2_->SetMaximumFrameLatency(1);
         if (FAILED(latencyHr))
-            LOGW("SetMaximumFrameLatency(3) failed: 0x%08lX", (unsigned long)latencyHr);
-        
-        // Keep the frame-latency waitable disabled; the configured Present mode
-        // controls synchronization in Present() below.
-        // waitable_ = swap2_->GetFrameLatencyWaitableObject();
-        waitable_ = nullptr;
-        
-        LOGI("Frame-latency waitable disabled; using configured Present mode");
+            LOGW("SetMaximumFrameLatency(1) failed: 0x%08lX", (unsigned long)latencyHr);
+
+        waitable_ = swap2_->GetFrameLatencyWaitableObject();
+        if (!waitable_) {
+            LOGW("DXGI frame-latency waitable object unavailable; presentation slot will not be gated");
+        } else {
+            LOGI("DXGI frame-latency waitable enabled (maximum in-flight frames: 1)");
+        }
     } else {
         LOGW("IDXGISwapChain2 unavailable; frame-latency waitable object disabled");
     }
@@ -251,8 +248,25 @@ ID3D11ShaderResourceView* Presenter::EnsureSourceView(ID3D11Texture2D* frame) {
 }
 
 bool Presenter::TryAcquireFrameSlot() {
-    // NO SYNC - always return true, never block
-    return true;
+    if (frameSlotReserved_) return true;
+    if (!waitable_) return true;
+
+    const DWORD result = WaitForSingleObject(waitable_, 0);
+    if (result == WAIT_OBJECT_0) {
+        frameSlotReserved_ = true;
+        return true;
+    }
+    if (result == WAIT_FAILED) {
+        if (!waitableErrorLogged_) {
+            LOGW("Waiting for DXGI frame slot failed: %lu; disabling waitable pacing",
+                 GetLastError());
+            waitableErrorLogged_ = true;
+        }
+        CloseHandle(waitable_);
+        waitable_ = nullptr;
+        return true;
+    }
+    return false;
 }
 
 double Presenter::WaitTick() { return WaitTick(0.0); }
@@ -339,6 +353,7 @@ bool Presenter::Present(ID3D11Texture2D* frame, bool vsync, const HudState* hudS
         LOGE("Swapchain Present failed 0x%08lX", (unsigned long)hr);
         return false;
     }
+    frameSlotReserved_ = false;
     return true;
 }
 
@@ -353,9 +368,10 @@ void Presenter::Shutdown() {
     blitPs_.Reset();
     blitSampler_.Reset();
     backbuf_.Reset();
+    if (waitable_) { CloseHandle(waitable_); waitable_ = nullptr; }
+    frameSlotReserved_ = false;
     swap2_.Reset();
     swap_.Reset();
-    if (waitable_) { CloseHandle(waitable_); waitable_ = nullptr; }
     outputQueueTarget_ = 1;
     refreshRateHz_ = 60.0;
     tearingSupported_ = false;
