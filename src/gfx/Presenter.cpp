@@ -17,6 +17,11 @@ Presenter::~Presenter() { Shutdown(); }
 LRESULT CALLBACK Presenter::WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_NCHITTEST:          return HTCLIENT;      // never draggable mid-run
+    case WM_SETCURSOR:
+        // The presenter covers the game window. Keep the desktop cursor from
+        // being drawn over its frame even when the game hides its own cursor.
+        SetCursor(nullptr);
+        return TRUE;
     case WM_KEYDOWN:
         if (wp == VK_ESCAPE) ShowWindow(h, SW_MINIMIZE);
         return 0;
@@ -33,7 +38,7 @@ bool Presenter::Init(Device& dev, HMONITOR monitor, bool tryHdr) {
         WNDCLASSEXW wc{ sizeof(wc) };
         wc.lpfnWndProc = WndProc;
         wc.hInstance = GetModuleHandleW(nullptr);
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hCursor = nullptr;
         wc.lpszClassName = kPresenterClass;
         if (!RegisterClassExW(&wc)) { LOGE("RegisterClassEx failed"); return false; }
         classRegistered = true;
