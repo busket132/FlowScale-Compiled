@@ -242,6 +242,8 @@ void Engine::PresentLoop(std::stop_token st) {
     bool fgReadyLogged = false;
     bool firstGeneratedLogged = false;
     bool startupQueued = false;
+    int lastLoggedConfiguredFactor = -1;
+    int lastLoggedEffectiveFactor = -1;
 
     auto releaseOutput = [&](const QueuedOutput& item) {
         if (item.slot < slots.size()) slots[item.slot].busy = false;
@@ -375,6 +377,8 @@ void Engine::PresentLoop(std::stop_token st) {
                 firstGeneratedLogged = false;
                 lastSourceTime = 0.0;
                 startupQueued = false;
+                lastLoggedConfiguredFactor = -1;
+                lastLoggedEffectiveFactor = -1;
                 activeFgMode = s.fgMode;
                 LOGI("FG mode changed; playout/history flushed");
             }
@@ -403,8 +407,39 @@ void Engine::PresentLoop(std::stop_token st) {
 
                 if (delta > 0.004 && delta < 0.250) {
                     sourceIntervalEma = sourceIntervalEma * 0.85 + delta * 0.15;
+                }
+
+                const int configuredFactor = FrameFactor(s.fgMode);
+                const double outputRateLimit = s.fpsCap > 0
+                    ? std::min(presenter_.RefreshRateHz(), static_cast<double>(s.fpsCap))
+                    : presenter_.RefreshRateHz();
+                const double availableOutputSlots = outputRateLimit * sourceIntervalEma;
+                const int maxFactorByRate = std::clamp(
+                    static_cast<int>(std::floor(availableOutputSlots + 0.02)), 1, 4);
+                const int factor = std::min(configuredFactor, maxFactorByRate);
+
+                const bool effectiveFactorChanged = lastLoggedConfiguredFactor >= 0 &&
+                    configuredFactor == lastLoggedConfiguredFactor &&
+                    factor != lastLoggedEffectiveFactor;
+                if (effectiveFactorChanged) {
+                    flushOutput();
+                    startupQueued = false;
+                }
+
+                if (configuredFactor != lastLoggedConfiguredFactor ||
+                    factor != lastLoggedEffectiveFactor) {
+                    if (factor < configuredFactor) {
+                        LOGI("FrameGen output factor limited x%d -> x%d (source %.1f FPS, output limit %.1f Hz)",
+                             configuredFactor, factor, 1.0 / sourceIntervalEma,
+                             outputRateLimit);
+                    }
+                    lastLoggedConfiguredFactor = configuredFactor;
+                    lastLoggedEffectiveFactor = factor;
+                }
+
+                if (delta > 0.004 && delta < 0.250) {
                     playoutDelay = RecommendedPlayoutDelay(
-                        sourceIntervalEma, FrameFactor(s.fgMode),
+                        sourceIntervalEma, factor,
                         frameGen_.FlowGpuMs(), frameGen_.BlendGpuMs(),
                         presenter_.RefreshRateHz(),
                         kMinPlayoutDelay, kMaxPlayoutDelay);
@@ -434,9 +469,8 @@ void Engine::PresentLoop(std::stop_token st) {
                     frameGenReady = false;
                 }
 
-                const int factor = FrameFactor(s.fgMode);
                 if (!frameGenReady || s.fgMode == FgMode::Off || delta <= 0.004 ||
-                    discontinuity || !startupQueued) {
+                    discontinuity || !startupQueued || factor <= 1) {
                     // This is a standalone source frame (startup, FG-off, or
                     // discontinuity), not an interpolation segment.
                     queueOutput(currentEndpoint, captureTime + playoutDelay,
