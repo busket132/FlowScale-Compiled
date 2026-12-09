@@ -3,14 +3,13 @@
 ## v0.1 — this release (flow core)
 
 - [x] WGC per-window capture + DDA monitor fallback, zero-copy GPU path
-- [x] Scaler chain: Nearest / Bilinear / Sharp Bilinear / Lanczos-3 / FS1 + CAS + RCAS
+- [x] Minimal output fit: direct GPU copy or aspect-preserving bilinear sampling
 - [x] Flow-based frame generation x2/x3/x4 (block matching, occlusion-aware warp-blend)
-- [x] Borderless flip-model presenter, max frame latency 1, waitable pacing, HDR path
+- [x] Borderless SDR flip-model presenter, max frame latency 1, waitable pacing
 - [x] LS-style UI, per-exe profiles, global hotkeys, latency/FPS HUD
-- [x] User-shader hot-reload (F5)
 - [x] Pure-math test suite (pacing, flow reference, samplers) — runs on any OS
 
-## v0.2 — neural GA
+## v0.2 — neural research (not runtime-integrated)
 
 - [ ] Neural engine default-on once reference models are trained and shipped
 - [ ] Temporal (multi-frame) neural upscaler experiment

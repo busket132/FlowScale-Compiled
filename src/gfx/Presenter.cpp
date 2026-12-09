@@ -3,6 +3,8 @@
 #include "util/Timer.h"
 #include <dxgi1_5.h>
 #include <dwmapi.h>
+#include <d3dcompiler.h>
+#include <algorithm>
 
 #pragma comment(lib, "dwmapi.lib")
 
@@ -96,6 +98,91 @@ bool Presenter::CreateSwapchain(bool tryHdr) {
     }
 
     ThrowIfFailed(swap_->GetBuffer(0, IID_PPV_ARGS(backbuf_.ReleaseAndGetAddressOf())), "GetBuffer");
+    ThrowIfFailed(dev_->Dev()->CreateRenderTargetView(backbuf_.Get(), nullptr,
+                                                       backbufRtv_.GetAddressOf()),
+                   "Create presenter RTV");
+    if (!CreateBlitResources()) return false;
+    return true;
+}
+
+bool Presenter::CreateBlitResources() {
+    // Minimal output fit: one fullscreen triangle and a linear-clamp sample.
+    // This replaces the old CAS/RCAS/Lanczos scaler chain; frame generation
+    // remains independent of any spatial upscaler.
+    static constexpr char kVs[] = R"(
+        struct VOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+        VOut VSMain(uint id : SV_VertexID) {
+            float2 p = float2((id << 1) & 2, id & 2);
+            VOut o;
+            o.pos = float4(p * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+            o.uv = p;
+            return o;
+        }
+    )";
+    static constexpr char kPs[] = R"(
+        Texture2D<float4> image : register(t0);
+        SamplerState linearClamp : register(s0);
+        float4 PSMain(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
+            return image.Sample(linearClamp, uv);
+        }
+    )";
+
+    CPtr<ID3DBlob> vsCode, psCode, errors;
+    HRESULT hr = D3DCompile(kVs, sizeof(kVs) - 1, "FlowScaleBlitVS", nullptr, nullptr,
+                            "VSMain", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
+                            vsCode.GetAddressOf(), errors.ReleaseAndGetAddressOf());
+    if (FAILED(hr)) {
+        LOGE("Presenter vertex shader compile failed: %s", errors ?
+             static_cast<const char*>(errors->GetBufferPointer()) : "unknown error");
+        return false;
+    }
+
+    hr = D3DCompile(kPs, sizeof(kPs) - 1, "FlowScaleBlitPS", nullptr, nullptr,
+                    "PSMain", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
+                    psCode.GetAddressOf(), errors.ReleaseAndGetAddressOf());
+    if (FAILED(hr)) {
+        LOGE("Presenter pixel shader compile failed: %s", errors ?
+             static_cast<const char*>(errors->GetBufferPointer()) : "unknown error");
+        return false;
+    }
+
+    hr = dev_->Dev()->CreateVertexShader(vsCode->GetBufferPointer(), vsCode->GetBufferSize(),
+                                         nullptr, blitVs_.GetAddressOf());
+    if (FAILED(hr)) { LOGE("Create presenter VS failed 0x%08lX", (unsigned long)hr); return false; }
+    hr = dev_->Dev()->CreatePixelShader(psCode->GetBufferPointer(), psCode->GetBufferSize(),
+                                        nullptr, blitPs_.GetAddressOf());
+    if (FAILED(hr)) { LOGE("Create presenter PS failed 0x%08lX", (unsigned long)hr); return false; }
+
+    D3D11_SAMPLER_DESC sd{};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
+    sd.MaxLOD = D3D11_FLOAT32_MAX;
+    hr = dev_->Dev()->CreateSamplerState(&sd, blitSampler_.GetAddressOf());
+    if (FAILED(hr)) { LOGE("Create presenter sampler failed 0x%08lX", (unsigned long)hr); return false; }
+    return true;
+}
+
+bool Presenter::EnsureSourceView(ID3D11Texture2D* frame) {
+    if (!frame) return false;
+    if (cachedSource_.Get() == frame && sourceSrv_) return true;
+
+    cachedSource_ = frame;
+    sourceSrv_.Reset();
+
+    D3D11_TEXTURE2D_DESC td{};
+    frame->GetDesc(&td);
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+    sd.Format = td.Format;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sd.Texture2D.MostDetailedMip = 0;
+    sd.Texture2D.MipLevels = td.MipLevels;
+    const HRESULT hr = dev_->Dev()->CreateShaderResourceView(frame, &sd, sourceSrv_.GetAddressOf());
+    if (FAILED(hr)) {
+        cachedSource_.Reset();
+        LOGE("Create presenter source SRV failed 0x%08lX", (unsigned long)hr);
+        return false;
+    }
     return true;
 }
 
@@ -116,14 +203,65 @@ double Presenter::WaitTick(double minInterval) {
 }
 
 void Presenter::Present(ID3D11Texture2D* frame, bool vsync, const HudState* hudState) {
-    if (!swap_ || !frame) return;
+    if (!swap_ || !frame || !dev_) return;
     ID3D11DeviceContext* ctx = dev_->Ctx();
-    ctx->CopyResource(backbuf_.Get(), frame);
+
+    D3D11_TEXTURE2D_DESC srcDesc{};
+    frame->GetDesc(&srcDesc);
+    D3D11_TEXTURE2D_DESC dstDesc{};
+    backbuf_->GetDesc(&dstDesc);
+
+    // Fast path: exact-size, same-format output needs no sampling or scaling.
+    if (srcDesc.Width == dstDesc.Width && srcDesc.Height == dstDesc.Height &&
+        srcDesc.Format == dstDesc.Format) {
+        ctx->CopyResource(backbuf_.Get(), frame);
+    } else {
+        // Fit the captured window proportionally into the output monitor.
+        // Bilinear sampling is intentionally the only spatial resampling mode.
+        if (!EnsureSourceView(frame)) return;
+
+        const float sx = float(width_) / float(std::max(1u, srcDesc.Width));
+        const float sy = float(height_) / float(std::max(1u, srcDesc.Height));
+        const float scale = std::min(sx, sy);
+        const float fitW = float(srcDesc.Width) * scale;
+        const float fitH = float(srcDesc.Height) * scale;
+        D3D11_VIEWPORT vp{};
+        vp.TopLeftX = (float(width_) - fitW) * 0.5f;
+        vp.TopLeftY = (float(height_) - fitH) * 0.5f;
+        vp.Width = fitW;
+        vp.Height = fitH;
+        vp.MinDepth = 0.0f;
+        vp.MaxDepth = 1.0f;
+
+        const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+        ctx->OMSetRenderTargets(1, backbufRtv_.GetAddressOf(), nullptr);
+        ctx->ClearRenderTargetView(backbufRtv_.Get(), black);
+        ctx->RSSetViewports(1, &vp);
+        ctx->IASetInputLayout(nullptr);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->VSSetShader(blitVs_.Get(), nullptr, 0);
+        ctx->PSSetShader(blitPs_.Get(), nullptr, 0);
+        ctx->PSSetShaderResources(0, 1, sourceSrv_.GetAddressOf());
+        ctx->PSSetSamplers(0, 1, blitSampler_.GetAddressOf());
+        ctx->Draw(3, 0);
+
+        ID3D11ShaderResourceView* nullSrv = nullptr;
+        ctx->PSSetShaderResources(0, 1, &nullSrv);
+        ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    }
+
     if (hud_ && hudState) hud_->Draw(backbuf_.Get(), *hudState);
-    ThrowIfFailed(swap_->Present(vsync ? 1 : 0, 0), "Present");
+    const HRESULT hr = swap_->Present(vsync ? 1 : 0, 0);
+    if (FAILED(hr)) LOGE("Swapchain Present failed 0x%08lX", (unsigned long)hr);
 }
 
 void Presenter::Shutdown() {
+    cachedSource_.Reset();
+    sourceSrv_.Reset();
+    backbufRtv_.Reset();
+    blitVs_.Reset();
+    blitPs_.Reset();
+    blitSampler_.Reset();
     backbuf_.Reset();
     swap2_.Reset();
     swap_.Reset();

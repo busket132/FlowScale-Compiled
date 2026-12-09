@@ -7,6 +7,10 @@
 #endif
 #pragma once
 
+#ifndef _MSC_VER
+#define __declspec(x)
+#endif
+
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -105,6 +109,7 @@ union ULARGE_INTEGER {
 struct RECT { long left, top, right, bottom; };
 struct POINT { long x, y; };
 struct SIZE { long cx, cy; };
+struct MINMAXINFO { POINT ptReserved; POINT ptMaxSize; POINT ptMaxPosition; POINT ptMinTrackSize; POINT ptMaxTrackSize; };
 
 #define FAILED(hr)       (((HRESULT)(hr)) < 0)
 #define SUCCEEDED(hr)    (((HRESULT)(hr)) >= 0)
@@ -210,7 +215,7 @@ enum : UINT {
     WM_SETCURSOR = 0x0020, WM_DRAWITEM = 0x002B, WM_MEASUREITEM = 0x002C,
     WM_CTLCOLOREDIT = 0x0133, WM_CTLCOLORLISTBOX = 0x0134,
     WM_MOUSEMOVE = 0x0200, WM_LBUTTONDOWN = 0x0201, WM_LBUTTONUP = 0x0202,
-    WM_CAPTURECHANGED = 0x0215,
+    WM_CAPTURECHANGED = 0x0215, WM_GETMINMAXINFO = 0x0024, WM_DPICHANGED = 0x02E0,
 };
 enum : long {
     WS_OVERLAPPED = 0x00000000, WS_POPUP = (long)0x80000000L, WS_CHILD = (long)0x40000000L,
@@ -220,7 +225,7 @@ enum : long {
     WS_EX_TOPMOST = 0x00000008L, WS_EX_TOOLWINDOW = 0x00000080L, WS_EX_NOACTIVATE = (long)0x08000000L,
     WS_EX_APPWINDOW = 0x00040000L,
 };
-enum : int { SW_HIDE = 0, SW_SHOWNORMAL = 1, SW_SHOW = 5, SW_MINIMIZE = 6, SW_SHOWNOACTIVATE = 4 };
+enum : int { SW_HIDE = 0, SW_SHOWNORMAL = 1, SW_SHOW = 5, SW_MINIMIZE = 6, SW_SHOWNOACTIVATE = 4, SIZE_MINIMIZED = 1 };
 enum : long { WS_VSCROLL = 0x00200000L, WS_BORDER = 0x00800000L, WS_TABSTOP = 0x00010000L };
 enum : UINT { CBS_SIMPLE = 0x1, CBS_DROPDOWN = 0x2, CBS_DROPDOWNLIST = 0x3,
               CBS_OWNERDRAWFIXED = 0x10, CBS_HASSTRINGS = 0x200 };
@@ -369,6 +374,7 @@ inline HWND SetCapture(HWND) { return nullptr; }
 inline BOOL ReleaseCapture() { return TRUE; }
 inline UINT GetDpiForWindow(HWND) { return 96; }
 inline BOOL AdjustWindowRectEx(RECT*, DWORD, BOOL, DWORD) { return TRUE; }
+inline BOOL AdjustWindowRectExForDpi(RECT*, DWORD, BOOL, DWORD, UINT) { return TRUE; }
 inline BOOL FillRect(HDC, const RECT*, HBRUSH) { return TRUE; }
 inline int SetBkMode(HDC, int) { return 0; }
 inline BOOL ClientToScreen(HWND, POINT*) { return TRUE; }

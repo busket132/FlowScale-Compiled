@@ -59,19 +59,29 @@ void main(uint3 dt : SV_DispatchThreadID)
     const float  yPrev = prevY.SampleLevel(samLinear, uvPrev, 0);
     const float  yCur  = curY.SampleLevel(samLinear, uvCur, 0);
 
-    // Weights: time position, then occlusion confidence.
-    float wPrev = (1.0 - t) * exp(-abs(yPrev - yCur) / max(tau, 1e-4) * (kOcc * 0.5))
-                          * exp(-div / max(flowClamp, 1.0) * kOcc);
-    float wCur  = t;
+    float3 outC;
+    if (t <= 1.0)
+    {
+        // Interpolation: time position, then occlusion confidence.
+        float wPrev = (1.0 - t) * exp(-abs(yPrev - yCur) / max(tau, 1e-4) * (kOcc * 0.5))
+                              * exp(-div / max(flowClamp, 1.0) * kOcc);
+        float wCur  = t;
+        const float sum = wPrev + wCur;
+        outC = (cPrev * wPrev + cCur * wCur) / max(sum, 1e-5);
 
-    const float sum = wPrev + wCur;
-    float3 outC = (cPrev * wPrev + cCur * wCur) / max(sum, 1e-5);
-
-    // Fallback: when the previous side is fully discredited, show the current
-    // frame content at this pixel (crisp, never a stale smear).
-    const float prevSupport = saturate(wPrev / max(sum, 1e-5));
-    const float3 curHere = texCur.SampleLevel(samLinear, uv, 0).rgb;
-    outC = lerp(outC, curHere, 1.0 - prevSupport);
+        // Fallback: when the previous side is fully discredited, show the
+        // current frame content at this pixel (crisp, never a stale smear).
+        const float prevSupport = saturate(wPrev / max(sum, 1e-5));
+        const float3 curHere = texCur.SampleLevel(samLinear, uv, 0).rgb;
+        outC = lerp(outC, curHere, 1.0 - prevSupport);
+    }
+    else
+    {
+        // Extrapolation: the confidence blend above is only defined on [0,1].
+        // Use the two motion-compensated endpoint samples directly; the temporal
+        // lerp intentionally extrapolates beyond the current frame at t > 1.
+        outC = saturate(lerp(cPrev, cCur, t));
+    }
 
     dst[dt.xy] = float4(max(outC, 0.0), 1.0);
 }

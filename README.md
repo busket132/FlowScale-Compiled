@@ -2,13 +2,13 @@
 
 [![CI](../../actions/workflows/ci.yml/badge.svg)](../../actions/workflows/ci.yml)
 
-**Open frame generation & scaling for Windows** — a free, open-source alternative to Lossless
-Scaling, built on Direct3D 11 compute shaders, with an optional **neural engine** (ONNX Runtime)
-for ML upscaling and ML frame interpolation that you can train yourself.
+**Open frame generation for Windows** — a free, open-source experiment built on Direct3D 11
+compute shaders.
 
-FlowScale captures any window (or an entire monitor), upscales it to fill your screen, and can
-generate intermediate frames to multiply motion smoothness — the same core idea as Lossless
-Scaling, plus things LS does not give you.
+FlowScale captures a window (or an entire monitor), generates intermediate frames, and presents
+them in a borderless window on the target monitor. Spatial processing is deliberately minimal:
+matching-size frames are copied directly; mismatched sizes use one aspect-preserving bilinear fit.
+There is no CAS/RCAS/Lanczos or general-purpose upscaler in the runtime path.
 
 ---
 
@@ -17,14 +17,12 @@ Scaling, plus things LS does not give you.
 | Feature | FlowScale | Notes |
 |---|---|---|
 | Frame generation (flow-based, no ML) | ✅ x2 / x3 / x4 | Coarse-to-fine block-matching optical flow, occlusion-aware bidirectional warping |
-| Neural frame interpolation (trainable) | ✅ optional | Drop an ONNX model in `bin/models/`, or train one with the included PyTorch pipeline |
-| Upscalers | Nearest, Bilinear, Sharp Bilinear, Lanczos-3, FS1 (edge-adaptive), RCAS/CAS sharpening | All original implementations in HLSL compute |
-| **User shader hot-reload** | ✅ | Drop any `.hlsl` compute shader into the shader folder, press F5 — no restart |
+| Neural frame interpolation | 🧪 experimental | Training and ONNX inference code exists, but it is not connected to the live capture/present path |
+| Output fitting | ✅ minimal | Direct GPU copy at matching sizes; aspect-preserving bilinear fit otherwise |
 | Per-game profiles | ✅ | Auto-matched by executable name or window title, stored as JSON |
 | Latency HUD | ✅ | Live capture→present latency p50/p95, input/source FPS, generated FPS |
 | Frame limiter + predictive motion | ✅ | Cap present rate, or extrapolate motion past the latest real frame for lower latency |
-| HDR passthrough | ✅ (basic) | Float16 path when the capture and monitor support it |
-| Any GPU vendor | ✅ | NVIDIA / AMD / Intel — nothing is vendor-locked, nothing is activated |
+| D3D11 adapters | ✅ | NVIDIA / AMD / Intel where the required D3D11 typed-UAV formats are supported; discrete GPUs are preferred |
 
 ## About DLSS (please read)
 
@@ -34,15 +32,11 @@ that "includes DLSS" outside the official path does not exist.
 
 FlowScale gives you the **legal routes to the same class of results**:
 
-1. **NIS-class spatial upscaling** — spatial ML-derived upscaling whose public reference (NVIDIA
-   Image Scaling) is MIT-licensed; FlowScale ships its own edge-adaptive scaler (FS1) plus RCAS
-   sharpening in the same spirit.
-2. **A trainable neural upscaler** — `neural/training/train_upscaler.py` trains a residual
-   upscaling network on *your* footage and exports ONNX; `bin/models/neural_upscale.onnx` is
-   picked up automatically. This is "learning"-based upscaling you own end-to-end.
-3. **A trainable neural frame interpolator** — `neural/training/train_interpolator.py` trains a
-   RIFE-style interpolation network. Trained models get near-zero ghosting on their training
-   distribution and slot into the same engine behind the flow-based generator.
+1. **Flow-based frame interpolation** — the current runtime uses optical-flow estimation and
+   occlusion-aware warping to synthesize intermediate frames.
+2. **Experimental neural research** — the repository contains a separate ONNX runtime module and
+   training scripts, but they are not currently connected to the main capture/presentation path.
+   Do not assume a trained ONNX file is used by the app yet.
 
 Low latency is treated as a first-class feature: max frame latency 1, waitable swapchain pacing,
 zero-copy GPU capture, and a HUD that *measures* capture→present latency so you can verify it.
@@ -71,8 +65,8 @@ GitHub's own Windows runners (free for public repositories):
    ```
 2. **Open the Actions tab** on your repo. A *CI* run starts automatically and builds three jobs:
    * `Windows x64 (standard)` — the app, shaders and math tests
-   * `Windows x64 (ONNX neural)` — same + the neural engine linked against official prebuilt
-     ONNX Runtime
+   * `Windows x64 (ONNX neural)` — compiles the separate experimental neural module against
+     official prebuilt ONNX Runtime; model inference is not yet wired into the live app
    * `Linux (portable math tests)` — the dependency-free pacing/optical-flow unit tests
 3. **Download your exe:** open the finished run and scroll to *Artifacts* —
    `FlowScale-win64` / `FlowScale-win64-neural` each contain a runnable zip
@@ -93,10 +87,10 @@ Studio version the image ships.
 ## Quick start (after building)
 
 1. Run `FlowScale.exe`. Pick a window from the drop-down.
-2. Choose a scale factor and algorithm, a frame-generation mode, and press **Start**.
+2. Choose a frame-generation mode (x2/x3/x4; x2 is the default), set flow quality, and press **SCALE**.
 3. A borderless topmost window takes over the target monitor; **Ctrl+Alt+S** stops,
    **Ctrl+Alt+G** cycles frame generation, **Ctrl+Alt+H** toggles the HUD.
-4. Profiles save per-game; user shaders live in `bin/shaders/user/` (F5 reloads them).
+4. Profiles save per-game. Output fitting is automatic and intentionally limited to bilinear.
 
 > ⚠️ Anti-cheat: FlowScale never injects into games — it only captures like OBS does. Still, some
 > online anti-cheats flag screen-capture or fullscreen-topmost overlays. Use offline/single-player
@@ -106,13 +100,13 @@ Studio version the image ships.
 
 * [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — pipeline, threading model, latency budget
 * [docs/BUILDING.md](docs/BUILDING.md) — build from source, step by step
-* [docs/NEURAL_ENGINE.md](docs/NEURAL_ENGINE.md) — neural upscaler / interpolator, training, ONNX
-* [docs/SHADERS.md](docs/SHADERS.md) — the user-shader contract (write your own scaler in 30 lines)
+* [docs/NEURAL_ENGINE.md](docs/NEURAL_ENGINE.md) — experimental neural training and ONNX code (not runtime-integrated)
+* [docs/SHADERS.md](docs/SHADERS.md) — frame-generation shader passes
 * [docs/ROADMAP.md](docs/ROADMAP.md) — v0.1 → v1.0 plan
 
 ## License
 
-FlowScale code is MIT-licensed. Third-party algorithm attributions (AMD RCAS/CAS references,
-ONNX Runtime, nlohmann/json) are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+FlowScale code is MIT-licensed. Third-party notices (ONNX Runtime, nlohmann/json and other
+remaining dependencies) are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 FlowScale is an original implementation; it contains no code from Lossless Scaling, NVIDIA DLSS,
 or AMD FidelityFX binaries.

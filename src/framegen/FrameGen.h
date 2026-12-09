@@ -6,7 +6,7 @@
 //   flow_refine(Yb_prev, Yb_cur, flowA) -> flowB (+ parabola sub-pixel)
 // On generated ticks:
 //   warp_blend(prev, cur, Yfull both, flowB, t) -> generated RGBA (source resolution)
-// The scaler chain treats generated frames exactly like real ones afterwards.
+// Presenter performs only a simple bilinear fit when source and monitor sizes differ.
 #pragma once
 #include <cmath>
 #include "gfx/CShader.h"
@@ -55,6 +55,11 @@ public:
     // texture stays valid until the next Generate()/OnNewRealFrame() call.
     ID3D11Texture2D* Generate(double t);
 
+    // The left endpoint remains stable until the next real frame arrives.
+    ID3D11Texture2D* PreviousFrame() const { return Ready() ? a_.rgba.Get() : nullptr; }
+    // Last generated frame can be held between scheduled display samples.
+    ID3D11Texture2D* LastOutput() const { return hasOutput_ ? out_.Get() : nullptr; }
+
     // Applies quality/artifact-suppression changes live.
     void ApplySettings(FgQuality q, float artifactSup);
 
@@ -77,7 +82,7 @@ private:
     uint32_t w_ = 0, h_ = 0, gw_ = 0, gh_ = 0;
 
     YChain a_, b_;                          // a = previous real frame, b = latest
-    bool hasPrev_ = false, hasCur_ = false;
+    bool hasPrev_ = false, hasCur_ = false, hasOutput_ = false;
 
     CPtr<ID3D11Texture2D> flowA_, flowB_;
     CPtr<ID3D11ShaderResourceView> flowASrv_, flowBSrv_;

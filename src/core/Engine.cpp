@@ -17,6 +17,15 @@ Engine& Engine::I() {
     return e;
 }
 
+static int FrameFactor(FgMode mode) {
+    switch (mode) {
+    case FgMode::X2: return 2;
+    case FgMode::X3: return 3;
+    case FgMode::X4: return 4;
+    case FgMode::Off: default: return 1;
+    }
+}
+
 // ---------------------------------------------------------------- targets ----
 static std::wstring ExeOfWindow(HWND hwnd) {
     DWORD pid = 0;
@@ -63,8 +72,13 @@ std::vector<TargetWindow> Engine::EnumerateTargets() {
 // --------------------------------------------------------------- lifecycle ----
 bool Engine::Start(HWND target, const Settings& s) {
     if (running_) return true;
+    // Recover cleanly if a previous present thread exited after a runtime error.
+    if (presentThread_.joinable() || capture_ || presenter_.Hwnd()) Stop();
+    try {
     if (!dev_.IsValid() && !dev_.Init(false)) return false;
     settings_ = s;
+    frameGen_.Shutdown();
+    frameGenInitFailed_ = false;
 
     // 1) Capture backend.
     capture_ = CreateCapture(dev_, target);
@@ -87,24 +101,23 @@ bool Engine::Start(HWND target, const Settings& s) {
     if (!hud_.Init(dev_, presenter_.Width(), presenter_.Height(), DXGI_FORMAT_B8G8R8A8_UNORM))
         LOGW("HUD init failed; continuing without overlay");
 
-    // 3) Real-frame + final textures.
-    realTex_ = dev_.CreateTexture(capW_, capH_, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE);
-    finalTex_ = dev_.CreateTexture(presenter_.Width(), presenter_.Height(),
-                                   DXGI_FORMAT_B8G8R8A8_UNORM,
-                                   D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+    // 3) Source texture. Spatial fitting is done by the presenter's simple
+    // bilinear blit, so no CAS/RCAS/Lanczos scaler is part of the FG path.
+    realTex_ = dev_.CreateTexture(capW_, capH_, DXGI_FORMAT_B8G8R8A8_UNORM,
+                                  D3D11_BIND_SHADER_RESOURCE);
 
-    // 4) Scaler + (optional) frame gen.
-    if (!scaler_.Init(dev_, settings_, capW_, capH_, presenter_.Width(), presenter_.Height(),
-                      DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM)) {
-        LOGE("scaler init failed: %ls", scaler_.StatusText().c_str());
-        Stop(); return false;
-    }
+    // 4) Optional flow-based frame generation.
     if (settings_.fgMode != FgMode::Off && !EnsureFrameGen(settings_)) {
-        LOGE("framegen init failed; running without FG");
+        LOGE("Frame Generation is enabled but could not initialize; aborting start");
+        Stop();
+        return false;
     }
 
     // 5) Pacer + present thread.
-    { std::lock_guard<std::mutex> g(settingsMtx_); pacer_ = PacerMath(s.predictive ? 1.5 : 1.0); }
+    {
+        std::lock_guard<std::mutex> g(settingsMtx_);
+        pacer_ = PacerMath(s.predictive ? 1.5 : 1.0, FrameFactor(s.fgMode));
+    }
     stats.Reset();
     running_ = true;
     presentThread_ = std::jthread([this](std::stop_token st) { PresentLoop(st); });
@@ -112,6 +125,15 @@ bool Engine::Start(HWND target, const Settings& s) {
     LOGI("Engine started: %ux%u -> %ux%u, FG=%d", capW_, capH_,
          presenter_.Width(), presenter_.Height(), int(settings_.fgMode != FgMode::Off));
     return true;
+    } catch (const std::exception& e) {
+        LOGE("Engine startup failed: %s", e.what());
+        Stop();
+        return false;
+    } catch (...) {
+        LOGE("Engine startup failed: unknown exception");
+        Stop();
+        return false;
+    }
 }
 
 void Engine::Stop() {
@@ -121,11 +143,10 @@ void Engine::Stop() {
     }
     running_ = false;
     frameGen_.Shutdown();
-    scaler_.Shutdown();
     hud_.Shutdown();
     presenter_.Shutdown();
     if (capture_) { capture_->Stop(); capture_.reset(); }
-    realTex_.Reset(); finalTex_.Reset();
+    realTex_.Reset();
     LOGI("Engine stopped");
 }
 
@@ -136,8 +157,11 @@ bool Engine::TargetClosed() const {
 
 void Engine::ApplySettings(const Settings& s) {
     std::lock_guard<std::mutex> g(settingsMtx_);
+    // Slider/HUD/FPS-cap changes must not discard the current temporal segment.
+    // Rebuild pacing only when the FG factor or prediction policy actually changes.
+    if (s.fgMode != settings_.fgMode || s.predictive != settings_.predictive)
+        pacer_ = PacerMath(s.predictive ? 1.5 : 1.0, FrameFactor(s.fgMode));
     settings_ = s;
-    pacer_ = PacerMath(s.predictive ? 1.5 : 1.0);
 }
 
 Settings Engine::CurrentSettings() const {
@@ -157,26 +181,44 @@ double Engine::pacerLatestArrival() {
 
 // ------------------------------------------------------------ framegen mgmt ----
 bool Engine::EnsureFrameGen(const Settings& s) {
-    if (s.fgMode == FgMode::Off) return false;
-    if (frameGen_.Width() == capW_ && frameGen_.Height() == capH_ && frameGen_.Ready())
+    if (s.fgMode == FgMode::Off || frameGenInitFailed_) return false;
+    try {
+        if (frameGen_.Width() != 0 && (frameGen_.Width() != capW_ || frameGen_.Height() != capH_))
+            frameGen_.Shutdown();
+        if (frameGen_.Width() == 0) {
+            if (!frameGen_.Init(dev_, capW_, capH_, s.fgQuality, s.artifactSuppression)) {
+                LOGE("FrameGen initialization failed at %ux%u", capW_, capH_);
+                frameGen_.Shutdown();
+                frameGenInitFailed_ = true;
+                return false;
+            }
+        }
+        frameGen_.ApplySettings(s.fgQuality, s.artifactSuppression);
         return true;
-    if (frameGen_.Width() != 0 && (frameGen_.Width() != capW_ || frameGen_.Height() != capH_))
+    } catch (const std::exception& e) {
+        LOGE("FrameGen initialization exception: %s", e.what());
         frameGen_.Shutdown();
-    if (frameGen_.Width() == 0) {
-        if (!frameGen_.Init(dev_, capW_, capH_, s.fgQuality, s.artifactSuppression)) return false;
+        frameGenInitFailed_ = true;
+        return false;
     }
-    frameGen_.ApplySettings(s.fgQuality, s.artifactSuppression);
-    return true;
 }
 
 // ------------------------------------------------------------- present loop ----
 void Engine::PresentLoop(std::stop_token st) {
-    const double minInterval = settings_.fpsCap > 0 ? 1.0 / settings_.fpsCap : 0.0;
     double lastRealArrival = 0.0;
     double lastStatUpdate = 0.0;
-    uint32_t presents = 0, gens = 0;
+    uint32_t presents = 0;
+    uint32_t generated = 0;
+    FgMode activeFgMode = CurrentSettings().fgMode;
+    bool fgReadyLogged = false;
+    bool firstGeneratedLogged = false;
 
+    try {
     while (!st.stop_requested()) {
+        // Read a consistent settings snapshot before waiting. FPS cap changes
+        // therefore take effect without restarting the capture session.
+        const Settings s = CurrentSettings();
+        const double minInterval = s.fpsCap > 0 ? 1.0 / s.fpsCap : 0.0;
         const double now = presenter_.WaitTick(minInterval);
 
         // --- drain the newest capture frame -------------------------------
@@ -196,14 +238,27 @@ void Engine::PresentLoop(std::stop_token st) {
             }
         }
 
-        const Settings s = [this] { std::lock_guard<std::mutex> g(settingsMtx_); return settings_; }();
+        if (s.fgMode != activeFgMode) {
+            // A mode transition invalidates the old temporal pair. Rebuild
+            // history using only frames captured under the new mode.
+            frameGen_.Shutdown();
+            frameGenInitFailed_ = false;
+            fgReadyLogged = false;
+            firstGeneratedLogged = false;
+            activeFgMode = s.fgMode;
+        }
 
         if (newReal) {
             { std::lock_guard<std::mutex> g(settingsMtx_); pacer_.OnSourceFrame(lastRealArrival); }
             stats.OnSourceFrame(lastRealArrival);
             if (s.fgMode != FgMode::Off) {
-                ApplyLive(s);
-                if (EnsureFrameGen(s)) frameGen_.OnNewRealFrame(realTex_.Get());
+                if (EnsureFrameGen(s)) {
+                    frameGen_.OnNewRealFrame(realTex_.Get());
+                    if (frameGen_.Ready() && !fgReadyLogged) {
+                        LOGI("FrameGen temporal history ready (%ux%u)", capW_, capH_);
+                        fgReadyLogged = true;
+                    }
+                }
             }
         }
 
@@ -211,21 +266,36 @@ void Engine::PresentLoop(std::stop_token st) {
         const TickDecision d = TickPacer(now);
         ID3D11Texture2D* frame = nullptr;
         if (d.kind == TickDecision::Kind::Real) {
-            frame = realTex_.Get();
+            // With FG enabled, show the left endpoint of the buffered pair.
+            frame = (s.fgMode != FgMode::Off && frameGen_.Ready())
+                ? frameGen_.PreviousFrame() : realTex_.Get();
         } else if (d.kind == TickDecision::Kind::Generated) {
             if (s.fgMode != FgMode::Off && frameGen_.Ready()) {
                 frame = frameGen_.Generate(d.t);
-                ++gens;
+                if (frame) {
+                    ++generated;
+                    if (!firstGeneratedLogged) {
+                        LOGI("FrameGen produced first interpolated frame (t=%.3f)", d.t);
+                        firstGeneratedLogged = true;
+                    }
+                }
             } else {
-                frame = realTex_.Get();     // hold last real while FG warms up
+                frame = realTex_.Get();
             }
-        } else if (pacerLatestArrival() > 0.0) {
-            frame = realTex_.Get();         // single-frame hold (first ticks)
+        } else if (s.fgMode != FgMode::Off && frameGen_.Ready()) {
+            // Hold the most recent generated frame, or the real left endpoint
+            // until the first generated sample of this interval is ready.
+            frame = frameGen_.LastOutput();
+            if (!frame) frame = frameGen_.PreviousFrame();
+        } else if (s.fgMode == FgMode::Off || frameGen_.Width() == 0) {
+            // If FG is disabled or could not initialize, preserve ordinary
+            // window-to-monitor presentation. During FG warm-up, wait for a pair.
+            if (pacerLatestArrival() > 0.0) frame = realTex_.Get();
         }
         if (!frame) continue;
 
-        // --- scale + present -----------------------------------------------
-        scaler_.Process(frame, finalTex_.Get());
+        // Presenter handles exact-size copies and a single bilinear fit when
+        // the captured window does not match the output monitor.
         const double submit = Timer::Now();
         if (lastRealArrival > 0.0) stats.OnFrameLatency(submit - lastRealArrival);
         stats.OnPresent(submit);
@@ -233,7 +303,6 @@ void Engine::PresentLoop(std::stop_token st) {
 
         if (s.showHud) {
             HudState hud = stats.Snapshot();
-            hud.algoLabel  = Settings::AlgoName(s.algo);
             hud.fgLabel    = Settings::FgModeName(s.fgMode);
             presenter_.Present(frame, true, &hud);
         } else {
@@ -246,7 +315,9 @@ void Engine::PresentLoop(std::stop_token st) {
             { std::lock_guard<std::mutex> g(settingsMtx_); span = pacer_.SegmentSpan(); }
             stats.SetSrcFps(span > 1e-3 ? float(1.0 / span) : 0.f);
             stats.SetOutFps(float(presents));
-            presents = 0; gens = 0;
+            stats.SetGenFps(float(generated));
+            presents = 0;
+            generated = 0;
             lastStatUpdate = now;
             if (TargetClosed()) {
                 LOGI("target closed; present loop exits (UI thread will finalize)");
@@ -254,12 +325,19 @@ void Engine::PresentLoop(std::stop_token st) {
             }
         }
     }
-}
-
-// Keeps the scaler chain in sync with settings changes (algorithm, sharpening...).
-void Engine::ApplyLive(const Settings& s) {
-    scaler_.ApplySettings(dev_, s, capW_, capH_, presenter_.Width(), presenter_.Height());
-    if (s.algo == ScaleAlgo::UserShader) scaler_.HotReloadUserShader(dev_.Dev());
+    } catch (const std::exception& e) {
+        LOGE("Present loop aborted: %s", e.what());
+        running_ = false;
+        frameGen_.Shutdown();
+        hud_.Shutdown();
+        presenter_.Shutdown();
+    } catch (...) {
+        LOGE("Present loop aborted: unknown exception");
+        running_ = false;
+        frameGen_.Shutdown();
+        hud_.Shutdown();
+        presenter_.Shutdown();
+    }
 }
 
 } // namespace fs

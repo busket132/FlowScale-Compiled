@@ -40,21 +40,30 @@ bool Hud::Init(Device& dev, uint32_t width, uint32_t height, DXGI_FORMAT fmt) {
     ThrowIfFailed(ctx_->CreateSolidColorBrush(D2D1::ColorF(0xF2F2F2, 1.0f), brushWhite_.GetAddressOf()), "Brush");
     ThrowIfFailed(ctx_->CreateSolidColorBrush(D2D1::ColorF(0x4FC3F7, 1.0f), brushAccent_.GetAddressOf()), "Brush accent");
     ThrowIfFailed(ctx_->CreateSolidColorBrush(D2D1::ColorF(0xAEB2BC, 1.0f), brushLabel_.GetAddressOf()), "Brush label");
+    ThrowIfFailed(ctx_->CreateSolidColorBrush(D2D1::ColorF(0x0E1014, 0.66f), brushBg_.GetAddressOf()), "Brush background");
 
     UNREFERENCED_PARAMETER(fmt);
     return true;
 }
 
 void Hud::EnsureBitmap(ID3D11Texture2D* backbuffer) {
+    if (bitmap_ && cachedBackbuffer_.Get() == backbuffer) return;
     bitmap_.Reset();
+    cachedBackbuffer_ = backbuffer;
     D3D11_TEXTURE2D_DESC d{};
     backbuffer->GetDesc(&d);
     D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(
         D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
         D2D1::PixelFormat(d.Format, D2D1_ALPHA_MODE_IGNORE));
     CPtr<IDXGISurface> surf;
-    if (FAILED(backbuffer->QueryInterface(IID_PPV_ARGS(surf.GetAddressOf())))) return;
-    if (FAILED(ctx_->CreateBitmapFromDxgiSurface(surf.Get(), &bp, bitmap_.GetAddressOf()))) return;
+    if (FAILED(backbuffer->QueryInterface(IID_PPV_ARGS(surf.GetAddressOf())))) {
+        cachedBackbuffer_.Reset();
+        return;
+    }
+    if (FAILED(ctx_->CreateBitmapFromDxgiSurface(surf.Get(), &bp, bitmap_.GetAddressOf()))) {
+        cachedBackbuffer_.Reset();
+        return;
+    }
     w_ = d.Width; h_ = d.Height;
 }
 
@@ -68,9 +77,7 @@ void Hud::Draw(ID3D11Texture2D* target, const HudState& s) {
     // Translucent rounded pill, LS-style: two stat blocks (BASE / GENERATED)
     // plus a small summary line. Drawn every frame onto the presented frame.
     const D2D1_ROUNDED_RECT pill = { { 8.f, 8.f, 336.f, 106.f }, 12.f, 12.f };
-    CPtr<ID2D1SolidColorBrush> bg;
-    ctx_->CreateSolidColorBrush(D2D1::ColorF(0x0E1014, 0.66f), bg.GetAddressOf());
-    ctx_->FillRoundedRectangle(pill, bg.Get());
+    ctx_->FillRoundedRectangle(pill, brushBg_.Get());
 
     const D2D1_RECT_F rBaseLbl = { 26.f, 20.f, 140.f, 36.f };
     const D2D1_RECT_F rBaseVal = { 26.f, 36.f, 150.f, 76.f };
@@ -106,9 +113,10 @@ void Hud::Resize(uint32_t width, uint32_t height, ID3D11Texture2D* backbuffer) {
 }
 
 void Hud::Shutdown() {
-    bitmap_.Reset(); ctx_.Reset(); d2dDev_.Reset(); factory_.Reset();
+    bitmap_.Reset(); cachedBackbuffer_.Reset();
+    ctx_.Reset(); d2dDev_.Reset(); factory_.Reset();
     fmtBig_.Reset(); fmtSmall_.Reset(); fmtTiny_.Reset(); dwrite_.Reset();
-    brushWhite_.Reset(); brushAccent_.Reset(); brushLabel_.Reset();
+    brushWhite_.Reset(); brushAccent_.Reset(); brushLabel_.Reset(); brushBg_.Reset();
 }
 
 } // namespace fs

@@ -1,4 +1,4 @@
-// FlowScale — engine orchestration: capture -> pace -> framegen -> scale -> present.
+// FlowScale — engine orchestration: capture -> pace -> framegen -> minimal output fit -> present.
 //
 // Thread rules (docs/ARCHITECTURE.md):
 //   * the present thread owns the D3D11 immediate context and every pass;
@@ -19,7 +19,6 @@
 #include "gfx/Device.h"
 #include "gfx/Hud.h"
 #include "gfx/Presenter.h"
-#include "scaling/ScalerChain.h"
 
 namespace fs {
 
@@ -51,7 +50,6 @@ public:
 private:
     Engine() = default;
     void PresentLoop(std::stop_token st);
-    void ApplyLive(const Settings& s);          // present-thread side
     TickDecision TickPacer(double now);         // mutex-guarded pacer read
     double pacerLatestArrival();                // mutex-guarded pacer read
     bool EnsureFrameGen(const Settings& s);     // lazy (re)init at capture size
@@ -60,18 +58,17 @@ private:
     std::unique_ptr<ICapture> capture_;
     Presenter         presenter_;
     Hud               hud_;
-    ScalerChain       scaler_;
     FrameGen          frameGen_;
+    bool              frameGenInitFailed_ = false; // retry only after mode change or next session
 
-    CPtr<ID3D11Texture2D> realTex_;   // latest real frame at capture size (BGRA)
-    CPtr<ID3D11Texture2D> finalTex_;  // scaler output at monitor size
+    CPtr<ID3D11Texture2D> realTex_;   // latest captured frame at source size (BGRA)
     uint32_t capW_ = 0, capH_ = 0;
 
     std::jthread      presentThread_;
     std::atomic<bool> running_{ false };
     mutable std::mutex settingsMtx_;
     Settings          settings_;
-    PacerMath         pacer_{ 1.0 };
+    PacerMath         pacer_{ 1.0, 2 };
 };
 
 } // namespace fs

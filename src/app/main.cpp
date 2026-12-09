@@ -9,6 +9,13 @@
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "user32.lib")
 
+// Ask hybrid-graphics drivers to prefer the discrete GPU for FlowScale.
+// This is a driver hint; the actual adapter is always recorded in flowscale.log.
+extern "C" {
+__declspec(dllexport) DWORD NvOptimusEnablement = 0x00000001;
+__declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
+}
+
 namespace {
 // Fills fs::AppDataDir()/ShaderDir()/ModelsDir() results once.
 struct Paths {

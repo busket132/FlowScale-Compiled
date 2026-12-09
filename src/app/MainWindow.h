@@ -3,7 +3,7 @@
 // The UI is NOT native widgets: the window background, sidebar, section
 // panels, sliders, switches and the accent Scale button are all painted
 // every frame with D2D (anti-aliased rounded rects) and DWrite text.
-// Only the combos (target / algorithm / FG mode / quality) and the FPS-cap
+// Only the combos (target / FG mode / quality) and the FPS-cap
 // edit remain native, restyled dark via owner-draw + DarkMode_Explorer.
 #pragma once
 #include "core/Engine.h"
@@ -26,17 +26,17 @@ private:
 
     // ---- geometry (physical pixels, computed by Layout) ----
     struct Geo {
-        RECT scaleBtn{}, refresh{}, plus{}, minus{}, shaders{};
-        RECT slScale{}, slCas{}, slRcas{}, slArt{};      // slider track rects
-        RECT swHud{}, swPred{}, swHdr{};                 // switch rects
+        RECT scaleBtn{}, refresh{}, plus{}, minus{};
+        RECT slArt{};                                   // artifact-suppression slider
+        RECT swHud{}, swPred{};                           // switch rects
         std::vector<RECT> profileRows;                   // [0] = "Default"
     } geo_;
 
     // Virtual (painted) hit ids.
     enum {
-        HIT_NONE = 0, HIT_SCALE, HIT_REFRESH, HIT_PLUS, HIT_MINUS, HIT_SHADERS,
-        HIT_SL_SCALE, HIT_SL_CAS, HIT_SL_RCAS, HIT_SL_ART,
-        HIT_SW_HUD, HIT_SW_PRED, HIT_SW_HDR,
+        HIT_NONE = 0, HIT_SCALE, HIT_REFRESH, HIT_PLUS, HIT_MINUS,
+        HIT_SL_ART,
+        HIT_SW_HUD, HIT_SW_PRED,
         HIT_PROFILE = 100,                               // + row index
     };
 
@@ -78,7 +78,6 @@ private:
     int     HitTest(int x, int y) const;
     float   SliderT(const RECT& track, int x) const;     // 0..1 from x
     void    SetSliderFromX(int hit, int x);
-    void    OpenShaderFolder();
 
     static constexpr wchar_t kClass[] = L"FlowScaleMainWnd";
     // Logical (96 dpi) design size of the client area.
@@ -92,7 +91,7 @@ private:
     float Dpf(float v) const { return v * float(dpi_) / 96.f; }
 
     // ---- native controls ----
-    enum { IDC_TARGET = 101, IDC_ALGO, IDC_FGMODE, IDC_QUAL, IDC_FPS_CAP };
+    enum { IDC_TARGET = 101, IDC_FGMODE, IDC_QUAL, IDC_FPS_CAP };
     std::vector<TargetWindow> targets_;
     ProfileStore profiles_;
     std::vector<std::wstring> profileNames_;             // [0] = L"Default"
@@ -115,6 +114,7 @@ private:
     int      countdown_ = 0;                             // seconds left; 0 = idle
     bool     running_ = false;
     bool     building_ = false;                          // suppress live-apply while syncing
+    bool     startFailed_ = false;                       // retain startup error until next attempt
     std::wstring statusText_ = L"Stopped";
     static constexpr UINT_PTR kTimerStatus = 4, kTimerCount = 5;
 };

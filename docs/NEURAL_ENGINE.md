@@ -1,84 +1,81 @@
-# The neural engine — what is possible, what is not, and how we get there
+# Neural experiments — training and ONNX inference status
 
-## The DLSS question, answered honestly
+This document describes experimental code under `src/neural/`. It is not a description of a
+feature currently active in the FlowScale runtime. The application currently uses the
+flow-based `src/framegen/` implementation. `Engine` does not instantiate or call
+`NeuralEngine`, and placing an ONNX file in `models/` does not change frame generation.
 
-DLSS (including "DLSS 4.x" and anything NVIDIA ships next) is proprietary: closed weights,
-closed runtime, NDA-gated SDK, hard-wired to NVIDIA drivers and to per-game integration.
-There is **no legal or technical mechanism to embed DLSS in FlowScale** (or in any third-party
-tool). Any project claiming to "bundle DLSS" is misusing driver components or lying.
+## What exists in the repository
 
-What *is* achievable — and what FlowScale implements — is the same **class** of techniques
-using open components:
+- `src/neural/NeuralEngine.h/.cpp`: an ONNX Runtime wrapper with methods for spatial
+  upscaling and frame interpolation.
+- `src/neural/training/train_upscaler.py`: experimental training code for a small image
+  upscaler.
+- `src/neural/training/train_interpolator.py`: experimental training code for a frame
+  interpolator.
+- `src/neural/training/export_onnx.py`: exports a PyTorch checkpoint to ONNX.
 
-| Capability you asked for | How FlowScale delivers it |
-|---|---|
-| DLSS-class upscaling | NIS-class spatial upscaling (the open NVIDIA Image Scaling concept) + our trainable neural upscaler (below) |
-| Neural rendering / "DLSS 5" ideas | Temporal-accumulation upscaler is on the v1.5+ roadmap (open research: FSR3-style optical-flow-anchored temporal accumulation). The ONNX slot already accepts temporal models. |
-| "AI generating frames with learning" | `train_interpolator.py` trains a RIFE-style interpolation network on your footage → `neural_fg.onnx` → the frame generator uses it instead of (or fused with) the flow estimator |
-| Almost no ghosting | Neural interpolators trained on your content have near-zero ghosting on-distribution; the flow path fights ghosting with occlusion masks + flow clamping (below) |
-| Low latency | Max frame latency 1, waitable swapchain pacing, zero-copy capture, optional predictive extrapolation, HUD that measures the real number |
+The training scripts are prototypes, not a validated end-to-end training product. In
+particular, the interpolation model and sample construction need tests/fixes before a long
+training run is useful. Treat any generated checkpoint or ONNX model as experimental until
+its input/output contract and numerical output are tested independently.
 
-## Architecture
+## Runtime integration status
 
-```
-Engine (present thread)
-   │  real frames + timestamps
-   ▼
-FrameGen ── flow path (always available, any GPU) ──► blended frame
-   │
-   └── neural path (if FS_WITH_NEURAL and bin/models/neural_fg.onnx)
-         NeuralEngine (ONNX Runtime): inputs [prev RGB, cur RGB, t] → output [interpolated RGB]
-```
+The optional CMake flag `FLOWSCALE_WITH_NEURAL=ON` compiles `NeuralEngine.cpp` against ONNX
+Runtime. This is a build-time inclusion only. The live capture/presentation path currently
+uses `FrameGen` and does not invoke `NeuralEngine::Upscale()` or
+`NeuralEngine::Interpolate()`.
 
-* `neural_upscale.onnx` — contract: input `src` float16/32 `1×3×H×W` (NCHW, RGB 0..1) →
-  output `dst` `1×3×(sH)×(sW)`. Dynamic H/W supported; engine letterboxes to multiples of 8.
-* `neural_fg.onnx` — contract: inputs `prev` `1×3×H×W`, `cur` `1×3×H×W`, `t` scalar →
-  output `out` `1×3×H×W`. Same resolution both inputs (we scale first, interpolate second).
+The current wrapper also needs additional engineering before it can be considered a working
+GPU inference path: the DirectML provider is appended to a temporary `SessionOptions` object
+during `NeuralEngine::Init()`, but the model sessions are later created with separate options.
+Consequently, do not assume that a model session is using DirectML merely because the
+provider DLL is present. The current wrapper performs CPU staging/conversion of image data
+and has no zero-copy D3D11/ONNX interop.
 
-Execution: ONNX Runtime session created lazily on first use; EP selection order =
-DirectML (if `onnxruntime_providers_directml.dll` present) → CPU. DirectML runs on the same
-adapter as the D3D11 pipeline; frames cross via staging textures. FP16 is used when the model
-was exported with fp16 IO.
+## Intended model contracts (provisional)
 
-## Anti-ghosting techniques (flow path)
+The wrapper assumes float32 NCHW RGB tensors in the range 0..1:
 
-Ghosting in flow-based generation has three sources; each has a counter-measure:
+- Upscaler: `src` with shape `[1, 3, H, W]`, returning a 4-D tensor whose spatial dimensions
+  are determined by the model.
+- Interpolator: `prev` and `cur` with shape `[1, 3, H, W]`, plus scalar `t`; returns an
+  image tensor with the same spatial dimensions.
 
-1. **Occlusion** (content appears/disappears) → `warp_blend.hlsl` compares the warped luma of
-   both real frames at every output pixel; a side that disagrees with the other beyond
-   `tau1` loses weight exponentially (`k ≈ 18`). Fully occluded pixels fall back to the
-   sharper real frame instead of a 50/50 smear.
-2. **Flow overflow** (a vector pointing 300 px away is almost always wrong) → flow magnitude
-   is clamped to a fraction of the source diagonal; exposed as *Artifact suppression*.
-3. **Softness from blending** → optional RCAS pass after generation re-sharpens only the
-   generated frames.
+These are assumptions made by the wrapper, not a guarantee that every checkpoint exported by
+the training scripts satisfies them. Validate tensor names, shapes, dtype and output range
+before using a model.
 
-The neural path reduces ghosting further because the network learns where motion fields are
-untrustworthy (that is literally what RIFE-style training penalizes).
+## Training workflow (experimental)
 
-## Training your own models
+The repository's training README and scripts are the source of truth for the command-line
+arguments and expected dataset layout. At a high level, the intended sequence is:
 
-Everything lives in `src/neural/training/` (PyTorch, CPU or single GPU):
+1. Prepare correctly aligned training samples. For interpolation, each sample must contain
+   two endpoint frames and the real intermediate target frame(s) with known temporal position.
+2. Run a short smoke test that loads one batch, executes a forward pass, computes loss,
+   backpropagates, and saves/reloads a checkpoint. Do not start a multi-hour run until this
+   works.
+3. Export to ONNX.
+4. Run ONNX Runtime separately on a held-out sample and compare the output against the
+   PyTorch model.
+5. Only after these checks should a future runtime integration connect the model to
+   `FrameGen` and the presenter.
 
-```
-python train_upscaler.py --data D:\dataset --epochs 60 --scale 2
-python train_interpolator.py --data D:\vimeo_septuplets --epochs 120
-python export_onnx.py --ckpt runs\interp\best.pt --out bin\models\neural_fg.onnx
-```
+For frame-generation work, Vimeo-style triplets/septuplets or extracted game-video sequences
+can provide training material, but the dataset must preserve exact frame order and temporal
+spacing. Random screenshots without temporal correspondence are not suitable interpolation
+supervision.
 
-* **Upscaler dataset**: pairs of (low-res, high-res) stills — game screenshots downscaled
-  work well; 2–10k pairs is enough for a visible NIS-class improvement.
-* **Interpolator dataset**: [Vimeo-90k septuplets](http://toflow.csail.mit.edu/) (free for
-  research) or any frame-sequence folders; the loader expects `seq/frame_0..6.png`.
-* Models are deliberately small (≤ 4 M params) so inference costs ≈ 1–2 ms/frame at 1080p on
-  a mid-range GPU via DirectML.
+## What remains before this is a user-facing feature
 
-## Latency discipline
+- Repair and test the current interpolation training code and its sample indexing.
+- Add automated PyTorch forward/backward tests and export parity tests.
+- Validate ONNX tensor names, shapes, dtype, range and arbitrary `t` behavior.
+- Apply the selected execution provider to the actual model sessions.
+- Design a GPU-efficient D3D11/ONNX hand-off instead of copying full frames through CPU memory.
+- Integrate the model into the `Engine` / `FrameGen` scheduling path with a measured fallback
+  when inference misses the output budget.
 
-The neural slot is **not allowed to break the latency budget**:
-
-* inference is enqueued on the same tick that needs the frame (no prefetch queue);
-* if inference exceeds the tick budget twice in a row, the engine auto-reverts to the flow
-  path for that session and logs it (visible in the HUD as `FG: flow (neural fallback)`);
-* the HUD's p95 latency number is the acceptance test for any model you train — if a model
-  makes p95 worse than 1.5 display ticks, it is too heavy, full stop.
+Until those items are complete, the supported FlowScale mode is flow-based frame generation.

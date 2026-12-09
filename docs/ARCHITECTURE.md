@@ -1,6 +1,6 @@
 # Architecture
 
-FlowScale is a display-side scaling + frame generation pipeline: it never injects into a game.
+FlowScale is a display-side frame-generation pipeline: it never injects into a game.
 It watches a window, and renders a processed stream into its own borderless topmost window.
 
 ```
@@ -10,8 +10,8 @@ It watches a window, and renders a processed stream into its own borderless topm
 │  Video   │  (GPU)    │  WGC per-window│──►│ 1. waitable swapchain tick (display cadence)│
 │  player  │           │  DDA per-screen│   │ 2. Pacer: Real or Generated(t) this tick?   │
 └──────────┘           └───────────────┘   │ 3. Real → copy newest frame, update history │
-                                           │ 4. ScalerChain (compute) → final texture    │
-                                           │ 5. FrameGen flow passes  (Generated ticks)  │
+                                           │ 4. FrameGen flow passes (Generated ticks)   │
+                                           │ 5. Output: copy or bilinear aspect-fit      │
                                            │ 6. HUD (D2D) → Present()                    │
                                            └───────────────┬────────────────────────────┘
                                                            ▼
@@ -23,33 +23,31 @@ It watches a window, and renders a processed stream into its own borderless topm
 ### 1. Capture — `src/capture/`
 Two interchangeable backends behind `ICapture`:
 
-* **WGCCapture** — `Windows.Graphics.Capture` (per-window, hardware cursor excluded,
-  free-threaded frame pool). This is the default for game windows; it is the same public API
-  class that OBS uses. Frames arrive on a threadpool thread; the callback only stores the
-  surface reference + QPC timestamp — no D3D calls happen on that thread.
+* **WGCCapture** — `Windows.Graphics.Capture` per-window capture using a free-threaded frame
+  pool. This is the default for ordinary application/game windows. Frames arrive on a
+  callback thread; the callback stores the newest surface reference and timestamp. D3D11
+  processing remains on the present thread.
 * **DDACapture** — DXGI Desktop Duplication for full-monitor targets or pre-19041 systems.
   Polled (non-blocking, 0 ms timeout) from the present thread each tick.
 
 Both deliver textures on the FlowScale D3D11 device, so frames never round-trip through system
 memory.
 
-### 2. Scaler chain — `src/scaling/`
-Compute passes, each following one binding contract
-(`t0 = source SRV, u0 = destination UAV, cb0 = { srcSize, dstSize, params }`):
+### 2. Output fitting — `src/gfx/Presenter.cpp`
 
-`[optional CAS pre-sharpen] → [scale pass] → [optional RCAS post-sharpen]`
-
-Shipped scale passes: `nearest`, `bilinear`, `sharp_bilinear`, `lanczos3`, `fs1`
-(edge-adaptive, our own kernel). Any `.hlsl` that follows the contract can be dropped into
-`bin/shaders/user/` and hot-reloaded with F5 — see [SHADERS.md](SHADERS.md).
+Spatial upscalers are intentionally not part of the runtime path. When source and output
+resolution/format match, the presenter uses `CopyResource`. Otherwise, a single pixel-shader
+pass samples the source with a linear-clamp sampler and fits it proportionally inside the output
+monitor, using black bars when aspect ratios differ. This is meant for browser windows and older
+games where a size mismatch must be handled, not as a quality upscaler.
 
 ### 3. Frame generation — `src/framegen/`
 Flow-based interpolation, no ML required:
 
 1. `rgba_to_y` — luma extraction, downsampled into a mip-like pyramid (1/4, 1/2).
-2. `flow_coarse` — 8×8-block SAD search at 1/4 resolution over a ±search-radius window.
-3. `flow_refine` — refine at 1/2 resolution, seeded by the upsampled coarse field;
-   parabola sub-pixel fit on the 3×3 SAD neighborhood.
+2. `flow_coarse` — 3×3 SAD search at 1/4 resolution over a ±search-radius window.
+3. `flow_refine` — refine at 1/2 resolution, seeded by the coarse field;
+   separable parabola sub-pixel fit around the best SAD match.
 4. `warp_blend` — for each output pixel: sample the flow field bilinearly, warp the previous
    and current real frames to sub-frame position `t`, weight each side by occlusion confidence
    (luma disagreement, forward sample support), normalize, blend. Flow magnitude and blend
@@ -58,35 +56,35 @@ Flow-based interpolation, no ML required:
 Quality presets map to grid step / pyramid depth / search radius:
 
 | Preset | Grid (src px) | Pyramid | Search radius | Sub-pixel |
-|---|---|---|---|---|
-| Performance | 16 | 1/4 | 12 | no |
-| Balanced | 8 | 1/4 + 1/2 | 12 / 5 | yes |
-| Quality | 8 | 1/4 + 1/2 | 16 / 6 | yes |
+|---|---:|---|---:|---|
+| Performance | 16 | 1/4 | 6 | no |
+| Balanced | 16 | 1/4 + 1/2 | 8 / 3 | yes |
+| Quality | 16 | 1/4 + 1/2 | 10 / 4 | yes |
 
-### 4. Neural engine (optional) — `src/neural/`
-If `FS_WITH_NEURAL` is compiled in and `bin/models/*.onnx` exist:
-`neural_upscale.onnx` replaces the spatial scale pass, `neural_fg.onnx` replaces (or refines)
-the flow-based generator. ONNX Runtime executes on the same adapter; DirectML EP is used when
-available at runtime, otherwise CPU EP. See [NEURAL_ENGINE.md](NEURAL_ENGINE.md).
+### 4. Neural experiments — `src/neural/`
+The repository contains separate PyTorch training scripts and an optional ONNX Runtime inference
+wrapper. The wrapper is not called by `Engine` or `FrameGen`; placing a model in `models/` does
+not change runtime behavior. The active application always uses the flow-based generator. See
+[NEURAL_ENGINE.md](NEURAL_ENGINE.md) for the experimental code and its current limitations.
 
 ### 5. Presentation — `src/gfx/Presenter.cpp`
-Borderless `WS_POPUP` window covering the target monitor, flip-discard swapchain,
-`Scaling = NONE`, waitable object with **max frame latency = 1**. The present thread blocks on
-the waitable object each tick, which is the pacing source (optionally capped further by the
-FPS limiter). HDR: when the capture texture is `R16G16B16A16_FLOAT` and the monitor reports
-HDR, the swapchain is created float16 and tagged `RGB_FULL_G2084_NONE_P2020` when accepted.
+Borderless `WS_POPUP` window covering the target monitor, SDR BGRA8 flip-discard swapchain,
+`Scaling = NONE`, waitable object with **max frame latency = 1**. The present thread waits on
+the swapchain object each tick, optionally applying a further FPS cap. The current Engine
+requests the SDR path; HDR passthrough is not enabled in the application.
 
 ## Threading model
 
 | Thread | Owns | Never touches |
 |---|---|---|
-| UI thread | Win32 window, hotkeys, profiles | D3D11 |
-| Capture (threadpool) | Frame surface ref + timestamp | D3D11 calls |
-| Present | Immediate context, swapchain, all passes | Win32 message pump |
+| UI thread | Win32 window, hotkeys, profiles | D3D11 immediate context |
+| Capture callback | Latest frame reference + timestamp | D3D11 immediate-context work |
+| Present thread | D3D11 immediate context, swapchain, compute passes | UI message pump |
 
-Communication is: atomic settings snapshot (UI → present), mutex-guarded 2-slot frame inbox
-(capture → present), and `std::stop_token` for shutdown. There is exactly **one** in-flight
-frame between capture and present: latency is bounded by ~1 source frame + 1 display tick.
+Settings and pacing state are protected by a mutex. The WGC callback publishes the newest
+available surface; the present thread copies and processes it. Shutdown is coordinated with
+`std::stop_token`. The pacing design buffers a source-frame pair before presenting the
+interpolated interval, trading roughly one source-frame of latency for an available motion pair.
 
 ## Latency budget (HUD-verified)
 
@@ -95,10 +93,10 @@ game renders ──► compositor ──► capture arrives ──► present th
                                 t_arrive            ≤ 1 tick later          + queue
 ```
 
-The HUD measures `present submitted − frame arrived` for the real frame currently on screen
-(p50 / p95 over a 2 s window). Typical budget: 60 Hz source, 120 Hz display, x2 mode →
-8–12 ms. The **predictive motion** option extrapolates up to `t = 1.5` between real frames
-(lowest latency, slightly higher ghosting risk on cut scenes).
+The HUD reports the measured time between the newest captured-frame timestamp and a present
+submission (p50 / p95). This number is an application-side measurement, not end-to-end
+input-to-photon latency. The **predictive extrapolation** option can synthesize positions up
+to `t = 1.5` beyond the newest real frame; it may increase artifacts on cuts or abrupt motion.
 
 ## Why per-window capture + topmost window
 

@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <string>
+#include <mutex>
 #include <vector>
 
 namespace fs {
@@ -39,41 +40,42 @@ struct HudState {
     float latencyP95 = 0;
     bool  neuralActive = false;
     std::wstring fgLabel = L"Off";
-    std::wstring algoLabel;
     std::wstring status = L"Stopped";
 };
 
 class Stats {
 public:
     // Present-thread side --------------------------------------------------
-    void OnSourceFrame(double arrivalTime)      { srcArrivals_.Push(arrivalTime); }
-    void OnPresent(double submitTime)           { presents_.Push(submitTime); }
-    void OnGenerated()                          { ++genCount_; }
-    void OnFrameLatency(double seconds)         { latency_.Push(seconds); }
+    void OnSourceFrame(double arrivalTime)      { std::lock_guard<std::mutex> g(ringMtx_); srcArrivals_.Push(arrivalTime); }
+    void OnPresent(double submitTime)           { std::lock_guard<std::mutex> g(ringMtx_); presents_.Push(submitTime); }
+    void OnFrameLatency(double seconds)         { std::lock_guard<std::mutex> g(ringMtx_); latency_.Push(seconds); }
 
     // Clears every counter (new session). Atomic members make Stats
     // non-copy-assignable, so reset in place instead of `stats = Stats{}`.
     void Reset() {
-        srcArrivals_.Clear();
-        presents_.Clear();
-        latency_.Clear();
+        {
+            std::lock_guard<std::mutex> g(ringMtx_);
+            srcArrivals_.Clear();
+            presents_.Clear();
+            latency_.Clear();
+        }
         srcFps_.store(0.f, std::memory_order_relaxed);
         outFps_.store(0.f, std::memory_order_relaxed);
-        genCount_.store(0, std::memory_order_relaxed);
+        genFps_.store(0.f, std::memory_order_relaxed);
     }
 
     // Exponential moving averages for FPS reporting.
     void SetSrcFps(float fps)  { srcFps_.store(fps, std::memory_order_relaxed); }
     void SetOutFps(float fps)  { outFps_.store(fps, std::memory_order_relaxed); }
+    void SetGenFps(float fps)  { genFps_.store(fps, std::memory_order_relaxed); }
 
     // Reader side (UI/HUD) --------------------------------------------------
     HudState Snapshot() const;
-    MetricRing& Latency() { return latency_; }
 
 private:
+    mutable std::mutex ringMtx_;
     MetricRing srcArrivals_{ 240 }, presents_{ 240 }, latency_{ 240 };
-    std::atomic<float> srcFps_{ 0 }, outFps_{ 0 };
-    mutable std::atomic<uint32_t> genCount_{ 0 };
+    std::atomic<float> srcFps_{ 0 }, outFps_{ 0 }, genFps_{ 0 };
 };
 
 } // namespace fs

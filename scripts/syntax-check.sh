@@ -31,7 +31,6 @@ SRCS=(
   src/gfx/Hud.cpp
   src/capture/WGCCapture.cpp
   src/capture/DDACapture.cpp
-  src/scaling/ScalerChain.cpp
   src/framegen/FrameGen.cpp
   src/neural/NeuralEngine.cpp
 )

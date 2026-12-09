@@ -80,6 +80,7 @@ struct ID2D1Bitmap1 : ID2D1Bitmap {};
 struct ID2D1Brush : ID2D1Resource {};
 struct ID2D1SolidColorBrush : ID2D1Brush {};
 struct ID2D1RenderTarget : IUnknown {
+    virtual void SetDpi(FLOAT dpiX, FLOAT dpiY) { (void)dpiX; (void)dpiY; }
     virtual HRESULT CreateSolidColorBrush(const D2D1_COLOR_F& color, ID2D1SolidColorBrush** brush) {
         (void)color; (void)brush; return E_NOTIMPL;
     }

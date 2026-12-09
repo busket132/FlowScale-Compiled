@@ -121,7 +121,6 @@ jobs:
         shell: bash
         run: |
           test -f build/Release/FlowScale.exe || { echo "exe missing"; exit 1; }
-          test -f build/Release/shaders/scaling/fs1.hlsl || { echo "scaling shaders missing"; exit 1; }
           test -f build/Release/shaders/framegen/warp_blend.hlsl || { echo "framegen shaders missing"; exit 1; }
           test -d build/Release/models || { echo "models dir missing"; exit 1; }
           if [ "${{ inputs.neural }}" = "true" ]; then

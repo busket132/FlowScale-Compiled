@@ -25,7 +25,6 @@ set(FS_APP_SRC
     src/gfx/Hud.cpp
     src/capture/WGCCapture.cpp
     src/capture/DDACapture.cpp
-    src/scaling/ScalerChain.cpp
     src/framegen/FrameGen.cpp
 )
 
@@ -99,15 +98,10 @@ if (WIN32)
     find_package(nlohmann_json CONFIG REQUIRED)
     target_link_libraries(FlowScale PRIVATE nlohmann_json::nlohmann_json)
 
-    # Runtime shader assets: the engine compiles these with D3DCompile at start,
-    # so a shader tweak never requires a rebuild of the exe.
+    # Runtime frame-generation shader assets are copied next to the executable.
     add_custom_command(TARGET FlowScale POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_directory
-                ${CMAKE_SOURCE_DIR}/src/scaling/shaders $<TARGET_FILE_DIR:FlowScale>/shaders/scaling
-        COMMAND ${CMAKE_COMMAND} -E copy_directory
                 ${CMAKE_SOURCE_DIR}/src/framegen/shaders $<TARGET_FILE_DIR:FlowScale>/shaders/framegen
-        COMMAND ${CMAKE_COMMAND} -E copy_directory
-                ${CMAKE_SOURCE_DIR}/shaders/user           $<TARGET_FILE_DIR:FlowScale>/shaders/user
         COMMAND ${CMAKE_COMMAND} -E make_directory         $<TARGET_FILE_DIR:FlowScale>/models
         COMMENT "Copying HLSL sources next to the executable"
     )

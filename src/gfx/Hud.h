@@ -26,9 +26,10 @@ private:
     CPtr<ID2D1Device>         d2dDev_;
     CPtr<ID2D1DeviceContext>  ctx_;
     CPtr<ID2D1Bitmap1>        bitmap_;
+    CPtr<ID3D11Texture2D>     cachedBackbuffer_;
     CPtr<IDWriteFactory>      dwrite_;
     CPtr<IDWriteTextFormat>   fmtBig_, fmtSmall_, fmtTiny_;
-    CPtr<ID2D1SolidColorBrush> brushWhite_, brushAccent_, brushLabel_;
+    CPtr<ID2D1SolidColorBrush> brushWhite_, brushAccent_, brushLabel_, brushBg_;
 };
 
 } // namespace fs

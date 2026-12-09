@@ -26,13 +26,14 @@ double MetricRing::Mean() const {
 
 HudState Stats::Snapshot() const {
     HudState h;
-    h.srcFps     = srcFps_.load(std::memory_order_relaxed);
-    h.outFps     = outFps_.load(std::memory_order_relaxed);
-    h.latencyP50 = static_cast<float>(latency_.Percentile(0.50) * 1000.0);
-    h.latencyP95 = static_cast<float>(latency_.Percentile(0.95) * 1000.0);
-    const uint32_t g = genCount_.exchange(0, std::memory_order_relaxed);
-    const float total = presents_.Mean() > 0 ? static_cast<float>(1.0 / presents_.Mean()) : 0.f;
-    h.genFps = total > 0 ? std::min(total, static_cast<float>(g)) : 0.f;
+    h.srcFps = srcFps_.load(std::memory_order_relaxed);
+    h.outFps = outFps_.load(std::memory_order_relaxed);
+    h.genFps = genFps_.load(std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> g(ringMtx_);
+        h.latencyP50 = static_cast<float>(latency_.Percentile(0.50) * 1000.0);
+        h.latencyP95 = static_cast<float>(latency_.Percentile(0.95) * 1000.0);
+    }
     return h;
 }
 

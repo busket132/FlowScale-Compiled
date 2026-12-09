@@ -44,10 +44,19 @@ private:
     bool     hdr_ = false;
     Hud*     hud_ = nullptr;
 
+    bool CreateBlitResources();
+    bool EnsureSourceView(ID3D11Texture2D* frame);
+
     CPtr<IDXGISwapChain1>        swap_;
     CPtr<IDXGISwapChain2>        swap2_;      // waitable + frame latency control
     HANDLE                       waitable_ = nullptr;
     CPtr<ID3D11Texture2D>        backbuf_;
+    CPtr<ID3D11RenderTargetView> backbufRtv_;
+    CPtr<ID3D11Texture2D>        cachedSource_;
+    CPtr<ID3D11ShaderResourceView> sourceSrv_;
+    CPtr<ID3D11VertexShader>     blitVs_;
+    CPtr<ID3D11PixelShader>      blitPs_;
+    CPtr<ID3D11SamplerState>     blitSampler_;
     bool                         vsyncOn_ = true;
 };
 

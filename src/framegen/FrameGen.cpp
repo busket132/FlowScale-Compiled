@@ -8,6 +8,15 @@ namespace fs {
 
 static std::wstring FgShaderDir() { return ShaderDir() + L"\\framegen"; }
 
+static void RequireTypedUavFormat(ID3D11Device* device, DXGI_FORMAT format, const char* name) {
+    UINT support = 0;
+    ThrowIfFailed(device->CheckFormatSupport(format, &support), "CheckFormatSupport(FG UAV)");
+    if ((support & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW) == 0) {
+        LOGE("FrameGen requires typed UAV format %s; the selected adapter does not support it", name);
+        throw std::runtime_error(std::string("FrameGen unsupported UAV format: ") + name);
+    }
+}
+
 void FrameGen::BuildYChain(YChain& y) {
     auto makeTex = [&](uint32_t w, uint32_t h, DXGI_FORMAT fmt, UINT bind, CPtr<ID3D11Texture2D>& tex) {
         D3D11_TEXTURE2D_DESC td{};
@@ -114,17 +123,31 @@ void FrameGen::RecomputeFlow() {
 }
 
 bool FrameGen::Init(Device& dev, uint32_t srcW, uint32_t srcH, FgQuality q, float artifactSup) {
+    Shutdown();
+    if (!srcW || !srcH) {
+        LOGE("FrameGen: invalid source dimensions %ux%u", srcW, srcH);
+        return false;
+    }
+
     dev_ = &dev;
-    w_ = srcW; h_ = srcH;
+    w_ = srcW;
+    h_ = srcH;
+    ApplySettings(q, artifactSup);
     gw_ = std::max(1u, (w_ + gridStep_ - 1) / gridStep_);
     gh_ = std::max(1u, (h_ + gridStep_ - 1) / gridStep_);
 
+    // These formats are written by compute shaders. Query the actual adapter
+    // before allocating resources so unsupported formats produce a useful log.
+    RequireTypedUavFormat(dev.Dev(), DXGI_FORMAT_R8_UNORM, "R8_UNORM");
+    RequireTypedUavFormat(dev.Dev(), DXGI_FORMAT_R16G16_FLOAT, "R16G16_FLOAT");
+    RequireTypedUavFormat(dev.Dev(), DXGI_FORMAT_R8G8B8A8_UNORM, "R8G8B8A8_UNORM");
+
     const std::wstring dir = FgShaderDir();
-    if (!toY_.Compile(dev.Dev(), dir + L"\\rgba_to_y.hlsl"))     return false;
-    if (!down2x_.Compile(dev.Dev(), dir + L"\\downsample2x.hlsl")) return false;
-    if (!coarse_.Compile(dev.Dev(), dir + L"\\flow_coarse.hlsl")) return false;
-    if (!refine_.Compile(dev.Dev(), dir + L"\\flow_refine.hlsl")) return false;
-    if (!blend_.Compile(dev.Dev(), dir + L"\\warp_blend.hlsl"))   return false;
+    if (!toY_.Compile(dev.Dev(), dir + L"\\rgba_to_y.hlsl"))       { Shutdown(); return false; }
+    if (!down2x_.Compile(dev.Dev(), dir + L"\\downsample2x.hlsl")) { Shutdown(); return false; }
+    if (!coarse_.Compile(dev.Dev(), dir + L"\\flow_coarse.hlsl"))  { Shutdown(); return false; }
+    if (!refine_.Compile(dev.Dev(), dir + L"\\flow_refine.hlsl"))  { Shutdown(); return false; }
+    if (!blend_.Compile(dev.Dev(), dir + L"\\warp_blend.hlsl"))    { Shutdown(); return false; }
 
     cb_        = dev.CreateConstantBuffer(sizeof(FgCb));
     samPoint_  = dev.CreateSampler(false);
@@ -151,21 +174,23 @@ bool FrameGen::Init(Device& dev, uint32_t srcW, uint32_t srcH, FgQuality q, floa
     mkFlow(flowA_, flowASrv_, flowAUav_);
     mkFlow(flowB_, flowBSrv_, flowBUav_);
 
-    // Generated output at source resolution (the scaler chain scales it after).
+    // Generated output stays at capture resolution. Presenter performs the
+    // optional aspect-preserving bilinear fit when the monitor size differs.
     D3D11_TEXTURE2D_DESC od{};
     od.Width = w_; od.Height = h_; od.MipLevels = 1; od.ArraySize = 1;
-    od.Format = DXGI_FORMAT_B8G8R8A8_UNORM; od.SampleDesc.Count = 1;
+    // Use RGBA8 for compute output. BGRA8 is useful for capture/presentation,
+    // but is not a portable typed-UAV format for shader writes.
+    od.Format = DXGI_FORMAT_R8G8B8A8_UNORM; od.SampleDesc.Count = 1;
     od.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
     ThrowIfFailed(dev.Dev()->CreateTexture2D(&od, nullptr, out_.GetAddressOf()), "fg out tex");
     {
         D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
-        ud.Format = DXGI_FORMAT_B8G8R8A8_UNORM; ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+        ud.Format = DXGI_FORMAT_R8G8B8A8_UNORM; ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
         ThrowIfFailed(dev.Dev()->CreateUnorderedAccessView(out_.Get(), &ud,
                                                           outUav_.GetAddressOf()), "fg out uav");
     }
 
-    hasPrev_ = hasCur_ = false;
-    ApplySettings(q, artifactSup);
+    hasPrev_ = hasCur_ = hasOutput_ = false;
     LOGI("FrameGen ready (%ux%u, flow grid %ux%u)", w_, h_, gw_, gh_);
     return true;
 }
@@ -173,11 +198,11 @@ bool FrameGen::Init(Device& dev, uint32_t srcW, uint32_t srcH, FgQuality q, floa
 void FrameGen::ApplySettings(FgQuality q, float artifactSup) {
     switch (q) {
     case FgQuality::Performance:
-        coarseR_ = 10; refineR_ = 0; useRefine_ = false; gridStep_ = 16; break;
+        coarseR_ = 6; refineR_ = 0; useRefine_ = false; gridStep_ = 16; break;
     case FgQuality::Balanced:
-        coarseR_ = 12; refineR_ = 5; useRefine_ = true; gridStep_ = 8; break;
+        coarseR_ = 8; refineR_ = 3; useRefine_ = true; gridStep_ = 16; break;
     case FgQuality::Quality:
-        coarseR_ = 16; refineR_ = 6; useRefine_ = true; gridStep_ = 8; break;
+        coarseR_ = 10; refineR_ = 4; useRefine_ = true; gridStep_ = 16; break;
     }
     // Artifact suppression slider: stronger = smaller flow clamp + harder occlusion falloff.
     clampFrac_ = 0.04f + 0.16f * (1.0f - std::clamp(artifactSup, 0.0f, 1.0f));
@@ -185,12 +210,15 @@ void FrameGen::ApplySettings(FgQuality q, float artifactSup) {
 }
 
 void FrameGen::OnNewRealFrame(ID3D11Texture2D* rgba) {
+    // A previous generated texture belongs to the old interval and must not
+    // be held once a new source frame begins the next interval.
+    hasOutput_ = false;
     // Rotate: prev <- cur, cur <- new frame; recompute flow for the new segment.
     if (hasCur_) { std::swap(a_, b_); hasPrev_ = true; }
     dev_->Ctx()->CopyResource(b_.rgba.Get(), rgba);
     ComputeYChain(b_);
     hasCur_ = true;
-    RecomputeFlow();
+    if (hasPrev_) RecomputeFlow();
 }
 
 ID3D11Texture2D* FrameGen::Generate(double t) {
@@ -222,8 +250,10 @@ ID3D11Texture2D* FrameGen::Generate(double t) {
     ID3D11ShaderResourceView* nullSrv[5] = {};
     ctx->CSSetShaderResources(0, 5, nullSrv);
     ctx->CSSetShader(nullptr, nullptr, 0);
+    hasOutput_ = true;
     return out_.Get();
 }
+
 
 void FrameGen::Shutdown() {
     a_ = {}; b_ = {};
@@ -232,7 +262,7 @@ void FrameGen::Shutdown() {
     out_.Reset(); outUav_.Reset(); cb_.Reset(); samPoint_.Reset(); samLinear_.Reset();
     dev_ = nullptr;
     w_ = h_ = gw_ = gh_ = 0;
-    hasPrev_ = hasCur_ = false;
+    hasPrev_ = hasCur_ = hasOutput_ = false;
 }
 
 } // namespace fs

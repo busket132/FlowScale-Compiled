@@ -22,65 +22,109 @@ static int g_failed = 0;
 static bool Near(double a, double b, double eps = 1e-6) { return std::fabs(a - b) <= eps; }
 
 // ------------------------------------------------------------------ pacing --
-static void TestPacerRealFramesShownOncePerArrival() {
-    PacerMath p;
+static void TestPacerX2Schedule() {
+    PacerMath p(1.0, 2);
     p.OnSourceFrame(0.0);
-    auto d0 = p.Tick(0.016);                    // first tick: show the only frame
-    CHECK(d0.kind == TickDecision::Kind::Real);
+    CHECK(p.Tick(0.0).kind == TickDecision::Kind::Skip); // hold first source frame
 
     p.OnSourceFrame(0.033);
-    auto d1 = p.Tick(0.033);                    // arrival tick: Real
-    CHECK(d1.kind == TickDecision::Kind::Real);
-    auto d2 = p.Tick(0.041);                    // next tick: Generated t in (0,1]
-    CHECK(d2.kind == TickDecision::Kind::Generated);
-    CHECK(d2.t > 0.0 && d2.t <= 1.0);
-    auto d3 = p.Tick(0.049);                    // non-strict monotonic (clamps at 1 = hold)
-    CHECK(d3.kind == TickDecision::Kind::Generated);
-    CHECK(d3.t >= d2.t);
+    CHECK(p.Tick(0.033).kind == TickDecision::Kind::Real); // display buffered A
+    CHECK(p.Tick(0.049).kind == TickDecision::Kind::Skip);
+    auto midAB = p.Tick(0.050);
+    CHECK(midAB.kind == TickDecision::Kind::Generated);
+    CHECK(Near(midAB.t, 0.5));
+
+    p.OnSourceFrame(0.066);
+    auto realB = p.Tick(0.066);
+    CHECK(realB.kind == TickDecision::Kind::Real); // previous endpoint is now B
+    auto midBC = p.Tick(0.083);
+    CHECK(midBC.kind == TickDecision::Kind::Generated);
+    CHECK(Near(midBC.t, 0.5));
+}
+
+static void TestPacerX3Schedule() {
+    PacerMath p(1.0, 3);
+    p.OnSourceFrame(0.0);
+    p.OnSourceFrame(0.030);
+    CHECK(p.Tick(0.030).kind == TickDecision::Kind::Real);
+    const auto one = p.Tick(0.040);
+    const auto two = p.Tick(0.050);
+    CHECK(one.kind == TickDecision::Kind::Generated);
+    CHECK(two.kind == TickDecision::Kind::Generated);
+    CHECK(Near(one.t, 1.0 / 3.0));
+    CHECK(Near(two.t, 2.0 / 3.0));
+}
+
+
+static void TestPacerX4Schedule() {
+    PacerMath p(1.0, 4);
+    p.OnSourceFrame(0.0);
+    p.OnSourceFrame(0.040);
+    CHECK(p.Tick(0.040).kind == TickDecision::Kind::Real);
+    const auto one = p.Tick(0.050);
+    const auto two = p.Tick(0.060);
+    const auto three = p.Tick(0.070);
+    CHECK(one.kind == TickDecision::Kind::Generated);
+    CHECK(two.kind == TickDecision::Kind::Generated);
+    CHECK(three.kind == TickDecision::Kind::Generated);
+    CHECK(Near(one.t, 0.25));
+    CHECK(Near(two.t, 0.50));
+    CHECK(Near(three.t, 0.75));
+}
+
+static void TestPacerOffModeShowsRealFrames() {
+    PacerMath p(1.0, 1);
+    p.OnSourceFrame(0.0);
+    CHECK(p.Tick(0.0).kind == TickDecision::Kind::Real);
+    p.OnSourceFrame(0.016);
+    CHECK(p.Tick(0.016).kind == TickDecision::Kind::Real);
+    CHECK(p.Tick(0.024).kind == TickDecision::Kind::Skip);
+}
+
+static void TestPacerPredictiveExtrapolation() {
+    PacerMath p(1.5, 2);
+    p.OnSourceFrame(0.0);
+    p.OnSourceFrame(1.0);
+    CHECK(p.Tick(1.0).kind == TickDecision::Kind::Real);
+    const auto interior = p.Tick(1.5);
+    CHECK(interior.kind == TickDecision::Kind::Generated);
+    CHECK(Near(interior.t, 0.5));
+    CHECK(p.Tick(2.0).kind == TickDecision::Kind::Skip); // t==1 is the real endpoint
+    const auto extrapolated = p.Tick(2.5);
+    CHECK(extrapolated.kind == TickDecision::Kind::Generated);
+    CHECK(Near(extrapolated.t, 1.5));
+}
+
+static void TestPacerDuplicateArrivals() {
+    PacerMath p(1.0, 2);
+    p.OnSourceFrame(1.0);
+    p.OnSourceFrame(1.0); // zero-duration segment must never generate
+    CHECK(p.Tick(1.0).kind == TickDecision::Kind::Real);
+    CHECK(p.Tick(1.1).kind == TickDecision::Kind::Skip);
 }
 
 static void TestPacerMonotonicAndBounded() {
     std::mt19937 rng(7);
     std::uniform_real_distribution<double> jitter(0.0, 0.004);
-    PacerMath p(1.0);
+    PacerMath p(1.0, 2);
     double now = 0.0, lastT = -1.0;
     double arrival = 0.0;
     p.OnSourceFrame(arrival);
     for (int i = 0; i < 20000; ++i) {
-        now += 1.0 / 240.0;                     // 240 Hz display ticks
+        now += 1.0 / 240.0;
         if (now >= arrival + 1.0 / 60.0 + jitter(rng)) {
-            arrival += 1.0 / 60.0;              // 60 Hz source
+            arrival += 1.0 / 60.0;
             p.OnSourceFrame(arrival);
         }
         const auto d = p.Tick(now);
         if (d.kind == TickDecision::Kind::Generated) {
-            CHECK(d.t >= 0.0 && d.t <= 1.0);
-            CHECK(d.t >= lastT - 1e-9);         // monotonic within segment
+            CHECK(d.t >= 0.0 && d.t < 1.0);
+            CHECK(d.t >= lastT - 1e-9);
             lastT = d.t;
         } else if (d.kind == TickDecision::Kind::Real) {
-            lastT = -1.0;                       // reset per segment
+            lastT = -1.0;
         }
     }
-}
-
-static void TestPacerPredictiveExtrapolation() {
-    PacerMath p(1.5);
-    p.OnSourceFrame(0.0);
-    p.Tick(0.0);
-    p.OnSourceFrame(1.0);
-    p.Tick(1.0);
-    const auto d = p.Tick(1.6);                 // t = 1.6 -> clamped to 1.5
-    CHECK(d.kind == TickDecision::Kind::Generated);
-    CHECK(Near(d.t, 1.5, 1e-9));
-}
-
-static void TestPacerDuplicateArrivals() {
-    PacerMath p;
-    p.OnSourceFrame(1.0);
-    p.OnSourceFrame(1.0);                       // degenerate: zero span
-    p.Tick(1.0);
-    const auto d = p.Tick(1.1);
-    CHECK(d.kind == TickDecision::Kind::Generated || d.kind == TickDecision::Kind::Skip);
 }
 
 // --------------------------------------------------------------- flow math --
@@ -160,10 +204,13 @@ static void TestOcclusionWeight() {
 }
 
 int main() {
-    TestPacerRealFramesShownOncePerArrival();
-    TestPacerMonotonicAndBounded();
+    TestPacerX2Schedule();
+    TestPacerX3Schedule();
+    TestPacerX4Schedule();
+    TestPacerOffModeShowsRealFrames();
     TestPacerPredictiveExtrapolation();
     TestPacerDuplicateArrivals();
+    TestPacerMonotonicAndBounded();
     TestParabolaSubPixel();
     TestBilinearSample();
     TestSad();

@@ -55,11 +55,11 @@ copied next to the exe automatically.
 abseil, onnx …) from source; expect a multi-hour build. CMake picks it up automatically via
 `find_package` when `-DFLOWSCALE_WITH_NEURAL=ON` is set without `ONNXRUNTIME_ROOT_DIR`.
 
-This enables the `bin/models/*.onnx` integration. For GPU execution install the
-[DirectML execution provider](https://learn.microsoft.com/en-us/windows/ai/directml/):
-drop `DirectML.dll` + `onnxruntime_providers_directml.dll` next to `FlowScale.exe`; the engine
-detects them at runtime and falls back to CPU EP otherwise. Model training happens on any
-machine with PyTorch — see [NEURAL_ENGINE.md](NEURAL_ENGINE.md).
+This only compiles and packages the separate experimental `NeuralEngine` wrapper. The current
+`Engine` / `FrameGen` runtime does not call that wrapper, so adding a model or the DirectML
+provider does not enable neural frame generation in the application yet. The ONNX module and
+training scripts are research code; see [NEURAL_ENGINE.md](NEURAL_ENGINE.md) for current
+limitations and the work still required before runtime integration.
 
 ## Run the pure-math tests anywhere (even Linux/macOS)
 

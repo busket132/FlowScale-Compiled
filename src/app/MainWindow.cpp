@@ -50,8 +50,8 @@ namespace lay {
     constexpr int PanelPad   = 16;
     constexpr int FirstPanelY = 84;
     constexpr int TargetH  = 84;
-    constexpr int ScaleH   = 196;
-    constexpr int FgH      = 226;
+    constexpr int OutputH  = 64;
+    constexpr int FgH      = 176;
     constexpr int OverlayH = 110;
     constexpr int Gap      = 10;
 }
@@ -62,7 +62,6 @@ static bool InR(const RECT& r, int x, int y) {
 static D2D1_RECT_F RF(const RECT& r) {
     return { float(r.left), float(r.top), float(r.right), float(r.bottom) };
 }
-static float MapRange(float v, float lo, float hi) { return (v - lo) / (hi - lo); }
 
 // ---------------------------------------------------------------- lifecycle --
 bool MainWindow::Create(HINSTANCE hInst) {
@@ -156,6 +155,37 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
 
+<<<<<<< HEAD
+    case WM_DPICHANGED: {
+        // Keep the window and every child control in the same physical-pixel
+        // coordinate space when moving between monitors with different DPI.
+        const UINT newDpi = HIWORD(wp) ? HIWORD(wp) : LOWORD(wp);
+        dpi_ = newDpi ? newDpi : 96;
+
+        const RECT* suggested = reinterpret_cast<const RECT*>(lp);
+        if (suggested) {
+            SetWindowPos(h, nullptr,
+                         suggested->left, suggested->top,
+                         suggested->right - suggested->left,
+                         suggested->bottom - suggested->top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+
+        D2DCreateDpiResources();
+
+        // Existing native controls keep the old HFONT until explicitly updated.
+        const int controlIds[] = { IDC_TARGET, IDC_FGMODE, IDC_QUAL, IDC_FPS_CAP };
+        for (int id : controlIds) {
+            if (HWND control = GetDlgItem(h, id))
+                SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(gfont_), TRUE);
+        }
+
+        Layout();
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    }
+
+=======
     case WM_DPICHANGED: {
         // Keep the window and every child control in the same physical-pixel
         // coordinate space when moving between monitors with different DPI.
@@ -185,6 +215,7 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
 
+>>>>>>> a9bb3dba9c602d64263080dda4c8da96a9d3eaf9
     case WM_SIZE: {
         if (wp == SIZE_MINIMIZED) return 0;
 
@@ -193,7 +224,7 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (rt_) {
             const D2D1_SIZE_U size{ UINT(client.right - client.left),
                                     UINT(client.bottom - client.top) };
-            if (FAILED(rt_->Resize(size))) rt_.Reset();
+            if (FAILED(rt_->Resize(&size))) rt_.Reset();
         }
 
         // Reposition native combo/edit controls and recalculate all D2D hit
@@ -238,8 +269,7 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_COMMAND: {
         const int id = LOWORD(wp), code = HIWORD(wp);
-        if (code == CBN_SELCHANGE && (id == IDC_ALGO || id == IDC_FGMODE || id == IDC_QUAL ||
-                                      id == IDC_TARGET)) {
+        if (code == CBN_SELCHANGE && (id == IDC_FGMODE || id == IDC_QUAL || id == IDC_TARGET)) {
             ApplySettingsLive();
         } else if (id == IDC_FPS_CAP && code == EN_CHANGE) {
             ApplySettingsLive();
@@ -267,15 +297,15 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSEMOVE: {
         const int x = short(LOWORD(lp)), y = short(HIWORD(lp));
         if (drag_) { SetSliderFromX(drag_, x); return 0; }
-        const int h = HitTest(x, y);
-        if (h != hover_) { hover_ = h; InvalidateRect(hwnd_, nullptr, FALSE); }
+        const int hit = HitTest(x, y);
+        if (hit != hover_) { hover_ = hit; InvalidateRect(hwnd_, nullptr, FALSE); }
         return 0;
     }
 
     case WM_LBUTTONDOWN: {
         const int x = short(LOWORD(lp)), y = short(HIWORD(lp));
         const int hit = HitTest(x, y);
-        if (hit >= HIT_SL_SCALE && hit <= HIT_SL_ART) {
+        if (hit == HIT_SL_ART) {
             drag_ = hit;
             SetCapture(hwnd_);
             SetSliderFromX(hit, x);
@@ -289,16 +319,11 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             SaveCurrentAsProfile();
         } else if (hit == HIT_MINUS) {
             DeleteSelectedProfile();
-        } else if (hit == HIT_SHADERS) {
-            OpenShaderFolder();
         } else if (hit == HIT_SW_HUD) {
             ui_.showHud = !ui_.showHud;
             ApplySettingsLive();
         } else if (hit == HIT_SW_PRED) {
             ui_.predictive = !ui_.predictive;
-            ApplySettingsLive();
-        } else if (hit == HIT_SW_HDR) {
-            ui_.hdrPass = !ui_.hdrPass;
             ApplySettingsLive();
         } else if (hit >= HIT_PROFILE) {
             SelectProfile(hit - HIT_PROFILE);
@@ -490,24 +515,17 @@ void MainWindow::Layout() {
                   mw - 2 * Dp(lay::PanelPad) - Dp(58) - Dp(10), Dp(26));
         y += Dp(lay::TargetH + lay::Gap);
     }
-    {   // SCALING
-        const int p = y;
-        geo_.slScale = { mx + Dp(lay::PanelPad), p + Dp(104), mx + mw - Dp(lay::PanelPad), p + Dp(124) };
-        geo_.slCas   = { mx + Dp(lay::PanelPad), p + Dp(152), mx + mw - Dp(lay::PanelPad), p + Dp(172) };
-        MoveChild(IDC_ALGO, mx + Dp(lay::PanelPad), p + Dp(48), mw - 2 * Dp(lay::PanelPad), Dp(26));
-        y += Dp(lay::ScaleH + lay::Gap);
-    }
+    // OUTPUT: a native-resolution copy when sizes match, otherwise one
+    // lightweight bilinear fit pass. No CAS/RCAS or advanced upscaler.
+    y += Dp(lay::OutputH + lay::Gap);
     {   // FRAME GENERATION
         const int p = y;
         const int half = (mw - 2 * Dp(lay::PanelPad) - Dp(12)) / 2;
         MoveChild(IDC_FGMODE, mx + Dp(lay::PanelPad), p + Dp(48), half, Dp(26));
         MoveChild(IDC_QUAL, mx + Dp(lay::PanelPad) + half + Dp(12), p + Dp(48), half, Dp(26));
-        geo_.slRcas = { mx + Dp(lay::PanelPad), p + Dp(104), mx + mw - Dp(lay::PanelPad), p + Dp(124) };
-        geo_.slArt  = { mx + Dp(lay::PanelPad), p + Dp(152), mx + mw - Dp(lay::PanelPad), p + Dp(172) };
-        geo_.swPred = { mx + Dp(lay::PanelPad) + half - sw, p + Dp(184),
-                        mx + Dp(lay::PanelPad) + half,      p + Dp(184) + Dp(20) };
-        geo_.swHdr  = { mx + mw - Dp(lay::PanelPad) - sw, p + Dp(184),
-                        mx + mw - Dp(lay::PanelPad),      p + Dp(184) + Dp(20) };
+        geo_.slArt  = { mx + Dp(lay::PanelPad), p + Dp(108), mx + mw - Dp(lay::PanelPad), p + Dp(128) };
+        geo_.swPred = { mx + Dp(lay::PanelPad) + half - sw, p + Dp(146),
+                        mx + Dp(lay::PanelPad) + half,      p + Dp(146) + Dp(20) };
         y += Dp(lay::FgH + lay::Gap);
     }
     {   // OVERLAY
@@ -525,10 +543,9 @@ void MainWindow::Layout() {
         r = { Dp(20), py, Dp(kSidebarW) - Dp(20), py + Dp(34) };
         py += Dp(38);
     }
-    // sidebar header buttons + bottom
+    // sidebar header buttons
     geo_.plus  = { Dp(kSidebarW) - Dp(20) - Dp(24), Dp(84), Dp(kSidebarW) - Dp(20), Dp(84) + Dp(24) };
     geo_.minus = { geo_.plus.left - Dp(30),          Dp(84), geo_.plus.left - Dp(6),  Dp(84) + Dp(24) };
-    geo_.shaders = { Dp(20), crc.bottom - Dp(64), Dp(kSidebarW) - Dp(20), crc.bottom - Dp(34) };
 }
 
 void MainWindow::BuildChildren() {
@@ -543,14 +560,11 @@ void MainWindow::BuildChildren() {
     };
     const DWORD combo = DWORD(CBS_DROPDOWNLIST) | DWORD(CBS_OWNERDRAWFIXED) | DWORD(CBS_HASSTRINGS);
     mk(L"COMBOBOX", combo | DWORD(WS_VSCROLL), IDC_TARGET);
-    mk(L"COMBOBOX", combo, IDC_ALGO);
     mk(L"COMBOBOX", combo, IDC_FGMODE);
     mk(L"COMBOBOX", combo, IDC_QUAL);
     mk(L"EDIT", DWORD(WS_BORDER) | DWORD(ES_CENTER) | DWORD(ES_NUMBER), IDC_FPS_CAP);
     SetDlgItemTextW(hwnd_, IDC_FPS_CAP, L"0");
 
-    for (int a = 0; a <= 5; ++a)
-        ComboBox_AddString(GetDlgItem(hwnd_, IDC_ALGO), Settings::AlgoName(ScaleAlgo(a)));
     for (int m = 0; m <= 3; ++m)
         ComboBox_AddString(GetDlgItem(hwnd_, IDC_FGMODE), Settings::FgModeName(FgMode(m)));
     for (int q = 0; q <= 2; ++q)
@@ -609,10 +623,6 @@ void MainWindow::PaintSidebar() {
     for (int i = 0; i < 3; ++i)
         Txt({ Dp(24), by + i * Dp(18), W - Dp(12), by + i * Dp(18) + Dp(16) }, keys[i], fTiny_, pal::Text3);
 
-    // shader folder row
-    if (hover_ == HIT_SHADERS) FillRound(geo_.shaders, Dpf(8), pal::Hover);
-    Txt({ geo_.shaders.left + Dp(12), geo_.shaders.top, geo_.shaders.right, geo_.shaders.bottom },
-        L"Open shader folder", fLabel_, pal::Text2);
 }
 
 void MainWindow::PaintMain() {
@@ -662,23 +672,11 @@ void MainWindow::PaintMain() {
     }
     y += Dp(lay::TargetH + lay::Gap);
 
-    // ---- SCALING ----
-    panel(y, Dp(lay::ScaleH), L"SCALING");
-    {
-        const int p = y;
-        caption(mx + Dp(lay::PanelPad), p + Dp(30), mw / 2, L"Algorithm");
-        wchar_t v[32];
-        swprintf_s(v, L"%.2f\x00D7", double(ui_.scaleFactor));
-        caption(mx + Dp(lay::PanelPad), p + Dp(84), mw / 2, L"Scale factor");
-        Txt({ geo_.slScale.left, p + Dp(84), geo_.slScale.right, p + Dp(100) }, v, fValue_, pal::Text2);
-        DrawSlider(geo_.slScale, MapRange(ui_.scaleFactor, 0.25f, 4.0f), hover_ == HIT_SL_SCALE || drag_ == HIT_SL_SCALE);
-
-        swprintf_s(v, L"%d%%", int(ui_.casAmount * 100.f + 0.5f));
-        caption(mx + Dp(lay::PanelPad), p + Dp(132), mw / 2, L"Sharpen before scale (CAS)");
-        Txt({ geo_.slCas.left, p + Dp(132), geo_.slCas.right, p + Dp(148) }, v, fValue_, pal::Text2);
-        DrawSlider(geo_.slCas, ui_.casAmount, hover_ == HIT_SL_CAS || drag_ == HIT_SL_CAS);
-    }
-    y += Dp(lay::ScaleH + lay::Gap);
+    // ---- OUTPUT ----
+    panel(y, Dp(lay::OutputH), L"OUTPUT");
+    Txt({ mx + Dp(lay::PanelPad), y + Dp(34), mx + mw - Dp(lay::PanelPad), y + Dp(54) },
+        L"Native copy at matching resolution; automatic bilinear fit otherwise.", fSmall_, pal::Text2);
+    y += Dp(lay::OutputH + lay::Gap);
 
     // ---- FRAME GENERATION ----
     panel(y, Dp(lay::FgH), L"FRAME GENERATION");
@@ -689,22 +687,14 @@ void MainWindow::PaintMain() {
         caption(mx + Dp(lay::PanelPad) + half + Dp(12), p + Dp(30), half, L"Flow quality");
 
         wchar_t v[32];
-        swprintf_s(v, L"%d%%", int(ui_.rcasAmount * 100.f + 0.5f));
-        caption(mx + Dp(lay::PanelPad), p + Dp(84), mw / 2, L"Sharpen after FG (RCAS)");
-        Txt({ geo_.slRcas.left, p + Dp(84), geo_.slRcas.right, p + Dp(100) }, v, fValue_, pal::Text2);
-        DrawSlider(geo_.slRcas, ui_.rcasAmount, hover_ == HIT_SL_RCAS || drag_ == HIT_SL_RCAS);
-
         swprintf_s(v, L"%d%%", int(ui_.artifactSuppression * 100.f + 0.5f));
-        caption(mx + Dp(lay::PanelPad), p + Dp(132), mw / 2, L"Artifact suppression");
-        Txt({ geo_.slArt.left, p + Dp(132), geo_.slArt.right, p + Dp(148) }, v, fValue_, pal::Text2);
+        caption(mx + Dp(lay::PanelPad), p + Dp(84), mw / 2, L"Artifact suppression");
+        Txt({ geo_.slArt.left, p + Dp(84), geo_.slArt.right, p + Dp(100) }, v, fValue_, pal::Text2);
         DrawSlider(geo_.slArt, ui_.artifactSuppression, hover_ == HIT_SL_ART || drag_ == HIT_SL_ART);
 
-        Txt({ mx + Dp(lay::PanelPad), p + Dp(182), geo_.swPred.left - Dp(8), p + Dp(204) },
-            L"Predictive motion", fLabel_, pal::Text2);
+        Txt({ mx + Dp(lay::PanelPad), p + Dp(142), geo_.swPred.left - Dp(8), p + Dp(164) },
+            L"Predictive extrapolation (experimental)", fLabel_, pal::Text2);
         DrawSwitch(geo_.swPred, ui_.predictive, hover_ == HIT_SW_PRED);
-        Txt({ mx + mw / 2 + Dp(12), p + Dp(182), geo_.swHdr.left - Dp(8), p + Dp(204) },
-            L"HDR float pipeline", fLabel_, pal::Text2);
-        DrawSwitch(geo_.swHdr, ui_.hdrPass, hover_ == HIT_SW_HDR);
     }
     y += Dp(lay::FgH + lay::Gap);
 
@@ -725,14 +715,9 @@ int MainWindow::HitTest(int x, int y) const {
     if (InR(geo_.refresh, x, y))  return HIT_REFRESH;
     if (InR(geo_.plus, x, y))     return HIT_PLUS;
     if (InR(geo_.minus, x, y))    return HIT_MINUS;
-    if (InR(geo_.shaders, x, y))  return HIT_SHADERS;
-    if (InR(geo_.slScale, x, y))  return HIT_SL_SCALE;
-    if (InR(geo_.slCas, x, y))    return HIT_SL_CAS;
-    if (InR(geo_.slRcas, x, y))   return HIT_SL_RCAS;
     if (InR(geo_.slArt, x, y))    return HIT_SL_ART;
     if (InR(geo_.swHud, x, y))    return HIT_SW_HUD;
     if (InR(geo_.swPred, x, y))   return HIT_SW_PRED;
-    if (InR(geo_.swHdr, x, y))    return HIT_SW_HDR;
     RECT crc{};
     GetClientRect(hwnd_, &crc);                          // same cutoff as PaintSidebar
     for (size_t i = 0; i < geo_.profileRows.size(); ++i) {
@@ -749,14 +734,7 @@ float MainWindow::SliderT(const RECT& track, int x) const {
 
 void MainWindow::SetSliderFromX(int hit, int x) {
     switch (hit) {
-    case HIT_SL_SCALE: {
-        const float t = SliderT(geo_.slScale, x);
-        ui_.scaleFactor = 0.25f + t * (4.0f - 0.25f);
-        break;
-    }
-    case HIT_SL_CAS:  ui_.casAmount = SliderT(geo_.slCas, x); break;
-    case HIT_SL_RCAS: ui_.rcasAmount = SliderT(geo_.slRcas, x); break;
-    case HIT_SL_ART:  ui_.artifactSuppression = SliderT(geo_.slArt, x); break;
+    case HIT_SL_ART: ui_.artifactSuppression = SliderT(geo_.slArt, x); break;
     default: return;
     }
     ApplySettingsLive();
@@ -765,7 +743,6 @@ void MainWindow::SetSliderFromX(int hit, int x) {
 
 // --------------------------------------------------------------- data glue --
 void MainWindow::SyncComboSelections() {
-    ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_ALGO), int(ui_.algo));
     ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_FGMODE), int(ui_.fgMode));
     ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_QUAL), int(ui_.fgQuality));
     SetDlgItemInt(hwnd_, IDC_FPS_CAP, UINT(std::max(0, ui_.fpsCap)), FALSE);
@@ -773,10 +750,8 @@ void MainWindow::SyncComboSelections() {
 
 void MainWindow::CollectSettings(Settings& s) const {
     s = ui_;
-    const int a = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_ALGO));
     const int m = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_FGMODE));
     const int q = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_QUAL));
-    if (a >= 0) s.algo = ScaleAlgo(a);
     if (m >= 0) s.fgMode = FgMode(m);
     if (q >= 0) s.fgQuality = FgQuality(q);
     s.fpsCap = int(GetDlgItemInt(hwnd_, IDC_FPS_CAP, nullptr, FALSE));
@@ -866,6 +841,7 @@ void MainWindow::BeginCountdown() {
         InvalidateRect(hwnd_, nullptr, FALSE);
         return;
     }
+    startFailed_ = false;
     countdown_ = 5;                                      // 5 s to focus the game window
     SetTimer(hwnd_, kTimerCount, 1000, nullptr);
     UpdateStatus();
@@ -899,13 +875,18 @@ void MainWindow::StartEngine() {
     Settings s;
     CollectSettings(s);
     if (!Engine::I().Start(targets_[sel].hwnd, s)) {
-        statusText_ = L"Start failed \x2014 capture device or shader error, see flowscale.log";
+        startFailed_ = true;
+        statusText_ = L"Start failed \x2014 open %LOCALAPPDATA%\\FlowScale\\flowscale.log";
+        UpdateStatus();
+        return;
     }
+    startFailed_ = false;
     UpdateStatus();
 }
 
 void MainWindow::StopEngine() {
     Engine::I().Stop();
+    startFailed_ = false;
     UpdateStatus();
 }
 
@@ -915,21 +896,15 @@ void MainWindow::UpdateStatus() {
         statusText_ = L"Starting in " + std::to_wstring(countdown_)
                     + L" \x2014 focus the game window (click SCALE to cancel)";
     } else if (running_) {
+        startFailed_ = false;
         const HudState h = Engine::I().stats.Snapshot();
         wchar_t buf[160];
         swprintf_s(buf, L"Running \x00B7 in %.0f fps \x00B7 generated %.0f fps \x00B7 p50 %.1f ms",
                    double(h.srcFps), double(h.genFps), double(h.latencyP50));
         statusText_ = buf;
-    } else {
+    } else if (!startFailed_) {
         statusText_ = L"Stopped \x00B7 pick a window, adjust, then SCALE (5 s head-start)";
     }
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
-
-void MainWindow::OpenShaderFolder() {
-    const std::wstring dir = ShaderDir() + L"\\user";
-    CreateDirectoryW(dir.c_str(), nullptr);
-    ShellExecuteW(hwnd_, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-}
-
 } // namespace fs

@@ -17,6 +17,7 @@ typedef enum D3D11_USAGE { D3D11_USAGE_DEFAULT = 0, D3D11_USAGE_IMMUTABLE = 1,
                            D3D11_USAGE_DYNAMIC = 2, D3D11_USAGE_STAGING = 3 } D3D11_USAGE;
 
 enum : UINT {
+    D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW = 0x40000000L,
     D3D11_BIND_VERTEX_BUFFER       = 0x1L,
     D3D11_BIND_INDEX_BUFFER        = 0x2L,
     D3D11_BIND_CONSTANT_BUFFER     = 0x4L,
@@ -94,6 +95,9 @@ typedef struct D3D11_UNORDERED_ACCESS_VIEW_DESC {
     struct { UINT MipSlice; } Texture2D;
 } D3D11_UNORDERED_ACCESS_VIEW_DESC;
 
+typedef struct D3D11_VIEWPORT { FLOAT TopLeftX, TopLeftY, Width, Height, MinDepth, MaxDepth; } D3D11_VIEWPORT;
+typedef enum D3D11_PRIMITIVE_TOPOLOGY { D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED = 0, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST = 4 } D3D11_PRIMITIVE_TOPOLOGY;
+
 // ------------------------------------------------------------ interfaces --
 struct ID3D11Device;
 struct ID3D11DeviceChild : IUnknown {
@@ -145,6 +149,16 @@ struct ID3D11DeviceContext : ID3D11DeviceChild {
     virtual void Dispatch(UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ) {
         (void)ThreadGroupCountX; (void)ThreadGroupCountY; (void)ThreadGroupCountZ;
     }
+    virtual void OMSetRenderTargets(UINT, ID3D11RenderTargetView* const*, IUnknown*) {}
+    virtual void ClearRenderTargetView(ID3D11RenderTargetView*, const FLOAT[4]) {}
+    virtual void RSSetViewports(UINT, const D3D11_VIEWPORT*) {}
+    virtual void IASetInputLayout(ID3D11InputLayout*) {}
+    virtual void IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY) {}
+    virtual void VSSetShader(ID3D11VertexShader*, ID3D11ClassLinkage* const*, UINT) {}
+    virtual void PSSetShader(ID3D11PixelShader*, ID3D11ClassLinkage* const*, UINT) {}
+    virtual void PSSetShaderResources(UINT, UINT, ID3D11ShaderResourceView* const*) {}
+    virtual void PSSetSamplers(UINT, UINT, ID3D11SamplerState* const*) {}
+    virtual void Draw(UINT, UINT) {}
 };
 
 struct ID3D11Device : IUnknown {
@@ -171,6 +185,10 @@ struct ID3D11Device : IUnknown {
                                         ID3D11ClassLinkage* pClassLinkage, ID3D11ComputeShader** ppComputeShader) {
         (void)pShaderBytecode; (void)BytecodeLength; (void)pClassLinkage; (void)ppComputeShader; return E_NOTIMPL;
     }
+    virtual HRESULT CreateRenderTargetView(ID3D11Resource*, const void*, ID3D11RenderTargetView**) { return E_NOTIMPL; }
+    virtual HRESULT CreateVertexShader(const void*, SIZE_T, ID3D11ClassLinkage*, ID3D11VertexShader**) { return E_NOTIMPL; }
+    virtual HRESULT CreatePixelShader(const void*, SIZE_T, ID3D11ClassLinkage*, ID3D11PixelShader**) { return E_NOTIMPL; }
+    virtual HRESULT CheckFormatSupport(DXGI_FORMAT, UINT* pSupport) { if (pSupport) *pSupport = 0; return E_NOTIMPL; }
     virtual void GetImmediateContext(ID3D11DeviceContext** ppImmediateContext) { (void)ppImmediateContext; }
 };
 
