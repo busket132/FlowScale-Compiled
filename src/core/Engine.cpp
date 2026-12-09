@@ -218,10 +218,11 @@ void Engine::PresentLoop(std::stop_token st) {
         bool generated = false;
     };
 
-    constexpr size_t kMaxOutputQueue = 16;  // Safety cap; the playout target is smaller.
-    constexpr size_t kOutputQueueTarget = 2; // Two output intervals of jitter headroom.
+    // Keep at most one source segment of generated outputs. A deeper software
+    // queue only turns a missed present slot into stale frames and input lag.
+    constexpr size_t kMaxOutputQueue = 5; // Largest supported effective factor.
     constexpr size_t kMaxOutputSlots = 10;
-    constexpr double kMinPlayoutDelay = 0.020;
+    constexpr double kMinPlayoutDelay = 0.008;
     constexpr double kMaxPlayoutDelay = 0.120;
 
     std::vector<OutputSlot> slots;
@@ -239,6 +240,7 @@ void Engine::PresentLoop(std::stop_token st) {
     uint32_t presents = 0;
     uint32_t generatedPresented = 0;
     uint32_t outputDropped = 0;
+    uint32_t generationFailures = 0;
     std::deque<double> presentTimes;  // Track actual Present() timings
     constexpr size_t kPresentTimeWindow = 300;
     auto* wgcStats = dynamic_cast<WGCCapture*>(capture_.get());
@@ -249,6 +251,7 @@ void Engine::PresentLoop(std::stop_token st) {
     bool firstGeneratedLogged = false;
     bool startupQueued = false;
     bool frameGenActive = false;
+    size_t outputQueueLimit = 1;
 
     auto releaseOutput = [&](const QueuedOutput& item) {
         if (item.slot < slots.size()) slots[item.slot].busy = false;
@@ -322,7 +325,8 @@ void Engine::PresentLoop(std::stop_token st) {
     auto enqueueSlot = [&](size_t slotIndex, double pts, double sourceTime,
                            bool generated) -> bool {
         if (slotIndex >= slots.size()) { ++outputDropped; return false; }
-        while (output.size() >= kMaxOutputQueue) dropOldestOutput();
+        while (!output.empty() && output.size() >= outputQueueLimit)
+            dropOldestOutput();
         slots[slotIndex].busy = true;
         QueuedOutput item{ slotIndex, pts, sourceTime, generated };
         auto position = std::upper_bound(
@@ -335,7 +339,6 @@ void Engine::PresentLoop(std::stop_token st) {
     auto queueOutput = [&](ID3D11Texture2D* source, double pts,
                            double sourceTime, bool generated) -> bool {
         if (!source) { ++outputDropped; return false; }
-        while (output.size() >= kMaxOutputQueue) dropOldestOutput();
         D3D11_TEXTURE2D_DESC sourceDesc{};
         source->GetDesc(&sourceDesc);
         const size_t slotIndex = acquireOutputSlot(sourceDesc, false);
@@ -359,14 +362,14 @@ void Engine::PresentLoop(std::stop_token st) {
         if (slotIndex >= slots.size()) { ++outputDropped; return false; }
         if (!frameGen_.GenerateInto(t, slots[slotIndex].uav.Get())) {
             ++outputDropped;
+            ++generationFailures;
             return false;
         }
         return enqueueSlot(slotIndex, pts, sourceTime, true);
     };
 
     try {
-        LOGI("Playout queue initialized: target=%u, max=%u, monitor=%.2f Hz, mode=%s",
-             static_cast<unsigned>(kOutputQueueTarget),
+        LOGI("Playout queue initialized: one source segment, max=%u outputs, monitor=%.2f Hz, mode=%s",
              static_cast<unsigned>(kMaxOutputQueue), presenter_.RefreshRateHz(),
              CurrentSettings().presentMode == PresentMode::VSync ? "VSync" :
              CurrentSettings().presentMode == PresentMode::Default ? "Default" : "Immediate/Tearing");
@@ -377,7 +380,9 @@ void Engine::PresentLoop(std::stop_token st) {
                 s.presentMode == PresentMode::VSync ||
                 (s.presentMode == PresentMode::ImmediateTearing &&
                  !presenter_.TearingSupported());
-            presenter_.SetFrameLatencyLimit(effectiveVSync ? 1u : 3u);
+            // A single in-flight DXGI frame minimizes the display-side queue.
+            // The software playout queue already absorbs the interpolation segment.
+            presenter_.SetFrameLatencyLimit(1u);
 
             // A mode switch invalidates the temporal pair. Discard its pending
             // output and rebuild history from the next captured source frame.
@@ -437,6 +442,9 @@ void Engine::PresentLoop(std::stop_token st) {
                 const int factor = configuredFactor;
                 const int outputFactor = (s.fgMode != FgMode::Off && s.predictive)
                     ? factor + 1 : factor;
+                outputQueueLimit = static_cast<size_t>(std::clamp(
+                    outputFactor, 1, static_cast<int>(kMaxOutputQueue)));
+                while (output.size() > outputQueueLimit) dropOldestOutput();
                 const double outputInterval = sourceIntervalEma /
                     static_cast<double>(std::max(1, outputFactor));
 
@@ -446,10 +454,8 @@ void Engine::PresentLoop(std::stop_token st) {
                         frameGen_.FlowGpuMs(), frameGen_.BlendGpuMs(),
                         presenter_.RefreshRateHz(),
                         kMinPlayoutDelay, kMaxPlayoutDelay);
-                    const double queueHeadroom =
-                        outputInterval * static_cast<double>(kOutputQueueTarget);
                     const double targetDelay = std::clamp(
-                        requiredDelay + queueHeadroom,
+                        requiredDelay,
                         kMinPlayoutDelay, kMaxPlayoutDelay);
                     if (!havePlayoutDelayEstimate) {
                         playoutDelay = targetDelay;
@@ -562,7 +568,7 @@ void Engine::PresentLoop(std::stop_token st) {
                     hud.fgLabel = L"x" + std::to_wstring(hudFactor);
                 }
                 hud.outputQueueDepth = static_cast<float>(output.size());
-                hud.outputQueueTarget = static_cast<float>(kOutputQueueTarget);
+                hud.outputQueueTarget = static_cast<float>(outputQueueLimit);
                 if (wgcStats)
                     hud.captureQueueDepth = static_cast<float>(wgcStats->PendingCount());
 
@@ -634,10 +640,20 @@ void Engine::PresentLoop(std::stop_token st) {
                 stats.SetFlowGpuMs(frameGen_.FlowGpuMs());
                 stats.SetBlendGpuMs(frameGen_.BlendGpuMs());
 
+                if (outputDropped > 0) {
+                    LOGW("Playout shed %u stale/late frames in %.1f s (queue=%zu/%zu, submit=%.1f fps)",
+                         outputDropped, elapsed, output.size(), outputQueueLimit, outFps);
+                }
+                if (generationFailures > 0) {
+                    LOGE("Frame generation failed %u times in %.1f s; temporal history may need rebuilding",
+                         generationFailures, elapsed);
+                }
+
                 sourceFrames = 0;
                 presents = 0;
                 generatedPresented = 0;
                 outputDropped = 0;
+                generationFailures = 0;
                 lastStatUpdate = statsNow;
 
                 if (TargetClosed()) {
