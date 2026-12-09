@@ -12,6 +12,7 @@
 #include <winrt/Windows.Graphics.Capture.h>
 #include <winrt/Windows.Graphics.DirectX.h>
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
+#include <inspectable.h>
 // The native interop headers declare classic COM interfaces inside the GLOBAL
 // ::Windows namespace. Include them AFTER the C++/WinRT headers and NEVER add
 // "using namespace winrt;" in this file: it would make the name 'Windows'
@@ -35,6 +36,46 @@ using wgc::Direct3D11CaptureFrame;
 using wgc::Direct3D11CaptureFramePool;
 using wgc::GraphicsCaptureItem;
 using wgdx::DirectXPixelFormat;
+
+namespace {
+
+// MinUpdateInterval is exposed by IGraphicsCaptureSession5 starting with
+// Windows 11 24H2. Declare the small ABI surface locally so the project can
+// still build with older Windows SDKs; QueryInterface keeps the runtime path
+// optional on older Windows versions.
+struct WgcAbiTimeSpan {
+    INT64 Duration;
+};
+
+MIDL_INTERFACE("67C0EA62-1F85-5061-925A-239BE0AC09CB")
+IGraphicsCaptureSessionRateControl : public IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_MinUpdateInterval(WgcAbiTimeSpan* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE put_MinUpdateInterval(WgcAbiTimeSpan value) = 0;
+};
+
+void RequestUnthrottledCapture(const wgc::GraphicsCaptureSession& session) {
+    CPtr<IGraphicsCaptureSessionRateControl> rateControl;
+    const HRESULT queryHr = winrt::get_unknown(session)->QueryInterface(
+        IID_PPV_ARGS(rateControl.GetAddressOf()));
+    if (queryHr == E_NOINTERFACE) {
+        LOGI("WGC MinUpdateInterval unavailable; keeping the OS default");
+        return;
+    }
+    if (FAILED(queryHr)) {
+        LOGW("WGC MinUpdateInterval query failed: 0x%08lX", (unsigned long)queryHr);
+        return;
+    }
+
+    // A zero interval lets WGC deliver updates at the source/display cadence.
+    const HRESULT setHr = rateControl->put_MinUpdateInterval(WgcAbiTimeSpan{ 0 });
+    if (FAILED(setHr)) {
+        LOGW("WGC MinUpdateInterval(0) failed: 0x%08lX", (unsigned long)setHr);
+    } else {
+        LOGI("WGC MinUpdateInterval set to 0 for high-refresh capture");
+    }
+}
+
+} // namespace
 
 // ---- WinRT <-> D3D interop helpers (documented COM interfaces, header-only) ----
 // NOTE: windows.graphics.capture.interop.h is WIDL-generated and declares the
@@ -126,6 +167,7 @@ bool WGCCapture::Start(Device& dev, HWND hwnd) {
         // The session (pool.CreateCaptureSession(item)) owns capture start/stop:
         // Direct3D11CaptureFramePool itself has neither StartCapture nor StopCapture.
         session_ = pool_.CreateCaptureSession(item_);
+        RequestUnthrottledCapture(session_);
 
         // Keep the pool resized to the window while content size changes.
         auto contentSize = item_.Size();

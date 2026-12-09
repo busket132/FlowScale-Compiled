@@ -134,14 +134,12 @@ bool Presenter::CreateSwapchain(bool tryHdr) {
         if (FAILED(latencyHr))
             LOGW("SetMaximumFrameLatency(3) failed: 0x%08lX", (unsigned long)latencyHr);
         
-        // DISABLED: Frame-latency waitable causes artificial frame rate caps on mobile GPUs
-        // GetFrameLatencyWaitableObject returns handle that can WAIT_TIMEOUT, blocking Present
-        // Even with SetMaximumFrameLatency(3), waitable still limits to ~60Hz on RTX 3070 laptop
-        // Disabling it and relying on VSync syncInterval=1 is more reliable
+        // Keep the frame-latency waitable disabled; the configured Present mode
+        // controls synchronization in Present() below.
         // waitable_ = swap2_->GetFrameLatencyWaitableObject();
         waitable_ = nullptr;
         
-        LOGI("Frame-latency waitable disabled for stability; using VSync only");
+        LOGI("Frame-latency waitable disabled; using configured Present mode");
     } else {
         LOGW("IDXGISwapChain2 unavailable; frame-latency waitable object disabled");
     }
@@ -319,10 +317,12 @@ bool Presenter::Present(ID3D11Texture2D* frame, bool vsync, const HudState* hudS
     // Let D3D11 manage the command queue internally.
     // ctx->Flush();  ← REMOVED: was causing CPU stalls
 
-    UINT syncInterval = 0;  // NO VSYNC - immediate mode always
-    UINT presentFlags = DXGI_PRESENT_ALLOW_TEARING;  // Tearing allowed, no sync
-    
-    // Present with zero sync - no blocking, no waitable, pure throughput
+    const UINT syncInterval = vsync ? 1u : 0u;
+    const UINT presentFlags = (!vsync && tearingSupported_)
+        ? DXGI_PRESENT_ALLOW_TEARING : 0u;
+
+    // Match the selected presentation mode. Tearing is only valid for an
+    // unsynchronized Present on a swap chain created with ALLOW_TEARING.
     const HRESULT hr = swap_->Present(syncInterval, presentFlags);
     if (FAILED(hr)) {
         LOGE("Swapchain Present failed 0x%08lX", (unsigned long)hr);
