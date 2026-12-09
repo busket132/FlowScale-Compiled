@@ -74,7 +74,7 @@ static void TestPacerOffModeShowsRealFrames() {
     CHECK(p.Tick(0.0).kind == TickDecision::Kind::Real);
     p.OnSourceFrame(0.016);
     CHECK(p.Tick(0.016).kind == TickDecision::Kind::Real);
-    CHECK(p.Tick(0.024).kind == TickDecision::Kind::Current);
+    CHECK(p.Tick(0.024).kind == TickDecision::Kind::Skip);
 }
 
 
@@ -102,11 +102,11 @@ static void TestPacerPredictiveExtrapolation() {
     const auto interior = p.Tick(0.024);
     CHECK(interior.kind == TickDecision::Kind::Generated);
     CHECK(Near(interior.t, 0.5));
-    CHECK(p.Tick(0.032).kind == TickDecision::Kind::Current); // endpoint, no fake t==1
+    CHECK(p.Tick(0.032).kind == TickDecision::Kind::Current); // endpoint shown once
     const auto extrapolated = p.Tick(0.03248);
     CHECK(extrapolated.kind == TickDecision::Kind::Generated);
     CHECK(Near(extrapolated.t, 1.03));
-    CHECK(p.Tick(0.034).kind == TickDecision::Kind::Current); // bounded at 1.04
+    CHECK(p.Tick(0.034).kind == TickDecision::Kind::Skip); // no duplicate endpoint after clamp
 }
 
 static void TestPacerSkipsStaleSamplesAfterLateTick() {
@@ -135,7 +135,21 @@ static void TestPacerLargeGapResetsToCurrent() {
     p.OnSourceFrame(0.0);
     p.OnSourceFrame(0.5);
     CHECK(p.Tick(0.5).kind == TickDecision::Kind::Current);
-    CHECK(p.Tick(0.55).kind == TickDecision::Kind::Current);
+    CHECK(p.Tick(0.55).kind == TickDecision::Kind::Skip);
+}
+
+
+static void TestPacerDoesNotDoublePresentSourceEndpoint() {
+    PacerMath p(1.0, 2);
+    p.OnSourceFrame(0.0);
+    p.OnSourceFrame(0.020);
+    CHECK(p.Tick(0.020).kind == TickDecision::Kind::Real);       // A
+    CHECK(p.Tick(0.030).kind == TickDecision::Kind::Generated);  // A/B midpoint
+    CHECK(p.Tick(0.041).kind == TickDecision::Kind::Current);    // B endpoint
+    CHECK(p.Tick(0.048).kind == TickDecision::Kind::Skip);       // hold B
+    p.OnSourceFrame(0.040);
+    CHECK(p.Tick(0.050).kind == TickDecision::Kind::Skip);       // B already shown
+    CHECK(p.Tick(0.060).kind == TickDecision::Kind::Generated);  // B/C midpoint
 }
 
 static void TestPacerMonotonicAndBounded() {
@@ -262,6 +276,7 @@ int main() {
     TestPacerSkipsStaleSamplesAfterLateTick();
     TestPacerRejectsDuplicateAndOutOfOrderTimestamps();
     TestPacerLargeGapResetsToCurrent();
+    TestPacerDoesNotDoublePresentSourceEndpoint();
     TestPacerMonotonicAndBounded();
     TestMatchConfidenceRejectsAmbiguousPatches();
     TestParabolaSubPixel();

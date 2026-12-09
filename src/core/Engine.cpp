@@ -83,6 +83,8 @@ bool Engine::Start(HWND target, const Settings& s) {
     frameGen_.Shutdown();
     frameGenInitFailed_ = false;
 
+    lastPresented_.Reset();
+
     // 1) Capture backend.
     capture_ = CreateCapture(dev_, target);
     if (!capture_) {
@@ -150,6 +152,7 @@ void Engine::Stop() {
     presenter_.Shutdown();
     if (capture_) { capture_->Stop(); capture_.reset(); }
     realTex_.Reset();
+    lastPresented_.Reset();
     dev_.Shutdown();
     LOGI("Engine stopped");
 }
@@ -211,9 +214,10 @@ bool Engine::EnsureFrameGen(const Settings& s) {
 void Engine::PresentLoop(std::stop_token st) {
     double lastRealArrival = 0.0;
     double lastStatUpdate = Timer::Now();
-    uint32_t sourceFrames = 0; // consumed source frames (also used for DDA)
-    uint32_t presents = 0;
-    uint32_t generated = 0;
+    uint32_t sourceFrames = 0; // source frames consumed by the engine
+    uint32_t presents = 0;      // successful DXGI Present submissions
+    uint32_t generated = 0;     // generated frames successfully submitted
+    uint32_t repeated = 0;      // successful HOLD/repeat submissions
     auto* wgcStats = dynamic_cast<WGCCapture*>(capture_.get());
     uint64_t lastCaptureCount = wgcStats ? wgcStats->FramesArrived() : 0;
     uint64_t lastDroppedCount = wgcStats ? wgcStats->FramesDropped() : 0;
@@ -287,8 +291,12 @@ void Engine::PresentLoop(std::stop_token st) {
         // --- decide what this display tick shows ---------------------------
         const TickDecision d = TickPacer(now);
         ID3D11Texture2D* frame = nullptr;
+        bool repeatFrame = (d.kind == TickDecision::Kind::Skip);
+        bool generatedFrame = false;
+
         if (d.kind == TickDecision::Kind::Real) {
-            // With FG enabled, show the left endpoint of the buffered pair.
+            // First endpoint of a new temporal pair. If it was already shown
+            // as the previous pair's right endpoint, PacerMath returns Skip.
             frame = (s.fgMode != FgMode::Off && frameGen_.Ready())
                 ? frameGen_.PreviousFrame() : realTex_.Get();
         } else if (d.kind == TickDecision::Kind::Current) {
@@ -297,49 +305,64 @@ void Engine::PresentLoop(std::stop_token st) {
         } else if (d.kind == TickDecision::Kind::Generated) {
             if (s.fgMode != FgMode::Off && frameGen_.Ready()) {
                 frame = frameGen_.Generate(d.t);
-                if (frame) {
-                    ++generated;
-                    if (!firstGeneratedLogged) {
-                        LOGI("FrameGen produced first interpolated frame (t=%.3f)", d.t);
-                        firstGeneratedLogged = true;
-                    }
+                generatedFrame = (frame != nullptr);
+                if (frame && !firstGeneratedLogged) {
+                    LOGI("FrameGen produced first generated frame (t=%.3f)", d.t);
+                    firstGeneratedLogged = true;
                 }
-            } else {
-                frame = realTex_.Get();
             }
-        } else if (s.fgMode != FgMode::Off && frameGen_.Ready()) {
-            // Hold the most recent generated frame, or the real left endpoint
-            // until the first generated sample of this interval is ready.
-            frame = frameGen_.LastOutput();
-            if (!frame) frame = frameGen_.PreviousFrame();
-        } else if (s.fgMode == FgMode::Off || frameGen_.Width() == 0) {
-            // If FG is disabled or could not initialize, preserve ordinary
-            // window-to-monitor presentation. During FG warm-up, wait for a pair.
-            if (pacerLatestArrival() > 0.0) frame = realTex_.Get();
-        }
-        if (!frame) continue;
-
-        // Presenter handles exact-size copies and a single bilinear fit when
-        // the captured window does not match the output monitor.
-        const double submit = Timer::Now();
-        if (lastRealArrival > 0.0) stats.OnFrameLatency(submit - lastRealArrival);
-        stats.OnPresent(submit);
-        ++presents;
-
-        if (s.showHud) {
-            HudState hud = stats.Snapshot();
-            hud.fgLabel    = Settings::FgModeName(s.fgMode);
-            presenter_.Present(frame, true, &hud);
         } else {
-            presenter_.Present(frame, true, nullptr);
+            // Skip is a display refresh slot with no new temporal sample.
+            // Re-submit the retained image to keep the flip-model waitable
+            // swapchain paced; this is counted as HOLD, not as new output.
+            frame = lastPresented_.Get();
+        }
+
+        // If FG is warming up or a generated sample failed, retain the last
+        // valid output. Never count that as a newly generated frame.
+        if (!frame) {
+            frame = lastPresented_.Get();
+            repeatFrame = (frame != nullptr);
+        }
+        if (!frame) {
+            // Startup warm-up: wait for the next capture without spinning on
+            // an already-signaled waitable swapchain object.
+            Sleep(1);
+            continue;
+        }
+
+        const double submit = Timer::Now();
+        const HudState priorHud = stats.Snapshot();
+        HudState hud = priorHud;
+        hud.fgLabel = Settings::FgModeName(s.fgMode);
+        hud.outputQueueTarget = float(presenter_.OutputQueueTarget());
+        if (auto* wgc = dynamic_cast<WGCCapture*>(capture_.get()))
+            hud.captureQueueDepth = float(wgc->PendingCount());
+
+        const bool presentAccepted = s.showHud
+            ? presenter_.Present(frame, true, &hud)
+            : presenter_.Present(frame, true, nullptr);
+
+        if (presentAccepted) {
+            ++presents;
+            if (repeatFrame) {
+                ++repeated;
+            } else {
+                if (lastRealArrival > 0.0)
+                    stats.OnFrameLatency(submit - lastRealArrival);
+                if (generatedFrame) ++generated;
+            }
+            stats.OnPresent(submit);
+            lastPresented_ = frame;
         }
 
         // --- ~1 Hz stats update ---------------------------------------------
-        if (now - lastStatUpdate >= 1.0) {
+        const double statsNow = Timer::Now();
+        if (statsNow - lastStatUpdate >= 1.0) {
             // Report measured throughput over the whole statistics window.
             // The old HUD used 1 / last source-frame interval, which is not an
             // FPS average and can look frozen at (for example) 55.0 indefinitely.
-            const double statsElapsed = std::max(now - lastStatUpdate, 1e-3);
+            const double statsElapsed = std::max(statsNow - lastStatUpdate, 1e-3);
             const double consumedRate = double(sourceFrames) / statsElapsed;
             double captureRate = consumedRate;
             double droppedRate = 0.0;
@@ -356,10 +379,16 @@ void Engine::PresentLoop(std::stop_token st) {
             stats.SetDroppedFps(float(droppedRate));
             stats.SetOutFps(float(double(presents) / statsElapsed));
             stats.SetGenFps(float(double(generated) / statsElapsed));
+            stats.SetRepeatFps(float(double(repeated) / statsElapsed));
+            if (wgcStats)
+                stats.SetCaptureQueueDepth(float(wgcStats->PendingCount()));
+            else
+                stats.SetCaptureQueueDepth(0.0f);
             sourceFrames = 0;
             presents = 0;
             generated = 0;
-            lastStatUpdate = now;
+            repeated = 0;
+            lastStatUpdate = statsNow;
             if (TargetClosed()) {
                 LOGI("target closed; present loop exits (UI thread will finalize)");
                 break;   // never Stop() from this thread: it would join itself

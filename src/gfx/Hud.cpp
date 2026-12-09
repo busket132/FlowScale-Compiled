@@ -3,6 +3,7 @@
 #include <d2d1_1.h>
 #include <dwrite.h>
 #include <wincodec.h>
+#include <algorithm>
 
 #pragma comment(lib, "d2d1.lib")
 #pragma comment(lib, "dwrite.lib")
@@ -98,11 +99,15 @@ void Hud::Draw(ID3D11Texture2D* target, const HudState& s) {
         ctx_->DrawTextW(L"OFF", 3, fmtBig_.Get(), rGenVal, brushLabel_.Get());
     }
 
-    wchar_t sub[160];
-    swprintf_s(sub, L"used %.0f   skip %.0f/s   out %.0f   p95 %.1f ms",
-               double(s.consumedFps), double(s.droppedFps),
-               double(s.outFps), double(s.latencyP95));
-    ctx_->DrawTextW(sub, UINT32(wcslen(sub)), fmtSmall_.Get(), rSub, brushLabel_.Get());
+    wchar_t sub1[160], sub2[192];
+    const float newFps = std::max(0.0f, s.outFps - s.repeatFps);
+    swprintf_s(sub1, L"used %.0f   qdrop %.0f/s   out %.0f/s",
+               double(s.consumedFps), double(s.droppedFps), double(s.outFps));
+    swprintf_s(sub2, L"new %.0f/s   hold %.0f/s   capQ %.0f/2   outQ max %.0f   p95 %.1f ms",
+               double(newFps), double(s.repeatFps), double(s.captureQueueDepth),
+               double(s.outputQueueTarget), double(s.latencyP95));
+    ctx_->DrawTextW(sub1, UINT32(wcslen(sub1)), fmtSmall_.Get(), rSub1, brushLabel_.Get());
+    ctx_->DrawTextW(sub2, UINT32(wcslen(sub2)), fmtSmall_.Get(), rSub2, brushLabel_.Get());
 
     ctx_->EndDraw();
     ctx_->SetTarget(nullptr);

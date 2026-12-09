@@ -62,6 +62,7 @@ private:
     bool              frameGenInitFailed_ = false; // retry only after mode change or next session
 
     CPtr<ID3D11Texture2D> realTex_;   // latest captured frame at source size (BGRA)
+    CPtr<ID3D11Texture2D> lastPresented_; // retained source/generated image used for HOLD slots
     uint32_t capW_ = 0, capH_ = 0;
 
     std::jthread      presentThread_;

@@ -35,9 +35,12 @@ private:
 struct HudState {
     float srcFps = 0;       // frames delivered by capture backend per second
     float consumedFps = 0;  // capture frames actually consumed by the present thread
-    float droppedFps = 0;   // capture frames superseded before consumption per second
-    float outFps = 0;       // presented FPS
-    float genFps = 0;       // generated-frame share of outFps
+    float droppedFps = 0;   // capture frames discarded by bounded queue per second
+    float outFps = 0;       // successful swapchain Present submissions per second
+    float genFps = 0;       // generated frames successfully submitted per second
+    float repeatFps = 0;    // successful submissions that repeat the prior image
+    float captureQueueDepth = 0; // current WGC queue occupancy (0..2)
+    float outputQueueTarget = 1;  // DXGI frame-latency target
     float latencyP50 = 0;   // capture->present ms
     float latencyP95 = 0;
     bool  neuralActive = false;
@@ -66,6 +69,8 @@ public:
         genFps_.store(0.f, std::memory_order_relaxed);
         consumedFps_.store(0.f, std::memory_order_relaxed);
         droppedFps_.store(0.f, std::memory_order_relaxed);
+        repeatFps_.store(0.f, std::memory_order_relaxed);
+        captureQueueDepth_.store(0.f, std::memory_order_relaxed);
     }
 
     // One-second rolling-window rates supplied by the present thread.
@@ -74,6 +79,8 @@ public:
     void SetGenFps(float fps)  { genFps_.store(fps, std::memory_order_relaxed); }
     void SetConsumedFps(float fps) { consumedFps_.store(fps, std::memory_order_relaxed); }
     void SetDroppedFps(float fps)  { droppedFps_.store(fps, std::memory_order_relaxed); }
+    void SetRepeatFps(float fps)   { repeatFps_.store(fps, std::memory_order_relaxed); }
+    void SetCaptureQueueDepth(float depth) { captureQueueDepth_.store(depth, std::memory_order_relaxed); }
 
     // Reader side (UI/HUD) --------------------------------------------------
     HudState Snapshot() const;
@@ -83,6 +90,7 @@ private:
     MetricRing srcArrivals_{ 240 }, presents_{ 240 }, latency_{ 240 };
     std::atomic<float> srcFps_{ 0 }, outFps_{ 0 }, genFps_{ 0 };
     std::atomic<float> consumedFps_{ 0 }, droppedFps_{ 0 };
+    std::atomic<float> repeatFps_{ 0 }, captureQueueDepth_{ 0 };
 };
 
 } // namespace fs

@@ -94,25 +94,29 @@ bool WGCCapture::Start(Device& dev, HWND hwnd) {
         // Free-threaded pool: FrameArrived fires on a threadpool thread.
         pool_ = Direct3D11CaptureFramePool::CreateFreeThreaded(MakeDirect3DDevice(dev.Dev()),
                                                                DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                                                               2, size);
+                                                               3, size);
         // TypedEventHandler<FramePool, IInspectable> — the handler must accept both args.
         arrived_ = pool_.FrameArrived(winrt::auto_revoke, [this](auto&& sender, auto&&) {
-            auto storeNewest = [this](const Direct3D11CaptureFrame& frame) {
+            auto enqueueFrame = [this](const Direct3D11CaptureFrame& frame) {
                 if (!frame) return;
                 framesArrived_.fetch_add(1, std::memory_order_relaxed);
                 const auto qpcTime = frame.SystemRelativeTime().count();
                 const double timestamp = qpcTime > 0
                     ? static_cast<double>(qpcTime) / 10'000'000.0 : Timer::Now();
+
                 std::lock_guard<std::mutex> g(pendingMtx_);
-                if (pending_) framesDropped_.fetch_add(1, std::memory_order_relaxed);
-                pending_ = frame;  // keep only the newest frame for low latency
-                pendingTime_ = timestamp;
+                // Bounded FIFO: preserve short-term temporal continuity, but
+                // discard the oldest stale frame rather than allowing latency
+                // to grow without bound. Pool size is 3, queue capacity is 2.
+                if (pendingFrames_.size() >= kPendingCapacity) {
+                    pendingFrames_.pop_front();
+                    framesDropped_.fetch_add(1, std::memory_order_relaxed);
+                }
+                pendingFrames_.push_back(PendingFrame{ frame, timestamp });
             };
 
-            storeNewest(sender.TryGetNextFrame());
-            // The pool may contain several queued frames. Count each one and
-            // retain the newest; every overwritten pending frame is a drop.
-            while (auto newer = sender.TryGetNextFrame()) storeNewest(newer);
+            enqueueFrame(sender.TryGetNextFrame());
+            while (auto newer = sender.TryGetNextFrame()) enqueueFrame(newer);
         });
 
         closedRevoker_ = item_.Closed(winrt::auto_revoke, [this](auto&&, auto&&) {
@@ -138,7 +142,7 @@ bool WGCCapture::Start(Device& dev, HWND hwnd) {
 }
 
 void WGCCapture::RecreateFramePool(Device& dev, const winrt::Windows::Graphics::SizeInt32& size) {
-    pool_.Recreate(MakeDirect3DDevice(dev.Dev()), DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size);
+    pool_.Recreate(MakeDirect3DDevice(dev.Dev()), DirectXPixelFormat::B8G8R8A8UIntNormalized, 3, size);
     width_ = uint32_t(size.Width); height_ = uint32_t(size.Height);
     LOGI("WGC frame pool recreated at %ux%u", width_, height_);
 }
@@ -150,10 +154,10 @@ bool WGCCapture::CopyPendingSurface(ID3D11Texture2D* destination, double* arriva
     double captureTime = 0.0;
     {
         std::lock_guard<std::mutex> g(pendingMtx_);
-        frame = pending_;
-        captureTime = pendingTime_;
-        pending_ = nullptr;
-        pendingTime_ = 0.0;
+        if (pendingFrames_.empty()) return false;
+        frame = pendingFrames_.front().frame;
+        captureTime = pendingFrames_.front().time;
+        pendingFrames_.pop_front();
     }
     if (!frame) return false;
 
@@ -190,7 +194,7 @@ void WGCCapture::Stop() {
     item_ = nullptr;
     ctx_.Reset();
     std::lock_guard<std::mutex> g(pendingMtx_);
-    pending_ = nullptr;
+    pendingFrames_.clear();
 }
 
 std::unique_ptr<ICapture> CreateCapture(Device& dev, HWND hwnd) {

@@ -1,7 +1,8 @@
 // FlowScale — borderless fullscreen presenter with waitable-swapchain pacing.
 //
 // The presenter owns a WS_POPUP topmost window covering the monitor that contains
-// the target window, and a flip-model swapchain with max frame latency 1. The
+// the target window, and a flip-model swapchain with up to 3 buffers / 2 queued
+// frames when the waitable-object interface is available. The
 // present thread calls WaitTick() every display period — that wait is the pacing
 // source for the whole engine.
 #pragma once
@@ -27,7 +28,9 @@ public:
 
     // Copies `frame` to the backbuffer, draws the HUD if wired, and presents.
     void SetHud(Hud* hud) { hud_ = hud; }
-    void Present(ID3D11Texture2D* frame, bool vsync, const HudState* hudState = nullptr);
+    // Returns true only when DXGI accepted the submission (SUCCEEDED HRESULT).
+    bool Present(ID3D11Texture2D* frame, bool vsync, const HudState* hudState = nullptr);
+    UINT OutputQueueTarget() const { return outputQueueTarget_; }
 
     HWND      Hwnd()     const { return hwnd_; }
     uint32_t  Width()    const { return width_; }
@@ -42,6 +45,7 @@ private:
     HWND     hwnd_ = nullptr;
     uint32_t width_ = 0, height_ = 0;
     bool     hdr_ = false;
+    UINT     outputQueueTarget_ = 1;
     Hud*     hud_ = nullptr;
 
     bool CreateBlitResources();

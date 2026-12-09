@@ -55,7 +55,8 @@ bool Presenter::Init(Device& dev, HMONITOR monitor, bool tryHdr) {
 
     ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
     SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    LOGI("Presenter %ux%u on monitor %p (HDR=%d)", width_, height_, (void*)monitor, hdr_);
+    LOGI("Presenter %ux%u on monitor %p (HDR=%d, output queue target=%u)",
+         width_, height_, (void*)monitor, hdr_, outputQueueTarget_);
     return true;
 }
 
@@ -65,7 +66,9 @@ bool Presenter::CreateSwapchain(bool tryHdr) {
     d.Format = tryHdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
     d.SampleDesc.Count = 1;
     d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    d.BufferCount = 2;                                  // minimum latency
+    // Three flip buffers with max frame latency 2 provide a small bounded
+    // presentation queue. The waitable object back-pressures the CPU when full.
+    d.BufferCount = 3;
     d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     d.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 
@@ -90,9 +93,13 @@ bool Presenter::CreateSwapchain(bool tryHdr) {
         if (!hdr_) LOGW("HDR requested but display/driver declined; running SDR float16 path");
     }
 
+    outputQueueTarget_ = 1;
     if (SUCCEEDED(swap_.As(&swap2_))) {
-        ThrowIfFailed(swap2_->SetMaximumFrameLatency(1), "SetMaximumFrameLatency");
+        ThrowIfFailed(swap2_->SetMaximumFrameLatency(2), "SetMaximumFrameLatency");
         waitable_ = swap2_->GetFrameLatencyWaitableObject();
+        outputQueueTarget_ = 2;
+        if (!waitable_)
+            LOGW("Frame-latency waitable handle unavailable; VSync pacing remains active");
     } else {
         LOGW("Waitable swapchain unavailable; pacing falls back to vsync only");
     }
@@ -191,7 +198,7 @@ double Presenter::WaitTick() { return WaitTick(0.0); }
 double Presenter::WaitTick(double minInterval) {
     const double t0 = Timer::Now();
     if (waitable_) {
-        // 1-frame-latency waitable: blocks until the previous present retires a slot.
+        // Waitable flip-model chain: block until the bounded output queue has room.
         WaitForSingleObject(waitable_, 100);
     }
     if (minInterval > 0.0) {
@@ -202,8 +209,8 @@ double Presenter::WaitTick(double minInterval) {
     return Timer::Now();
 }
 
-void Presenter::Present(ID3D11Texture2D* frame, bool vsync, const HudState* hudState) {
-    if (!swap_ || !frame || !dev_) return;
+bool Presenter::Present(ID3D11Texture2D* frame, bool vsync, const HudState* hudState) {
+    if (!swap_ || !frame || !dev_) return false;
     ID3D11DeviceContext* ctx = dev_->Ctx();
 
     D3D11_TEXTURE2D_DESC srcDesc{};
@@ -218,7 +225,7 @@ void Presenter::Present(ID3D11Texture2D* frame, bool vsync, const HudState* hudS
     } else {
         // Fit the captured window proportionally into the output monitor.
         // Bilinear sampling is intentionally the only spatial resampling mode.
-        if (!EnsureSourceView(frame)) return;
+        if (!EnsureSourceView(frame)) return false;
 
         const float sx = float(width_) / float(std::max(1u, srcDesc.Width));
         const float sy = float(height_) / float(std::max(1u, srcDesc.Height));
@@ -252,7 +259,11 @@ void Presenter::Present(ID3D11Texture2D* frame, bool vsync, const HudState* hudS
 
     if (hud_ && hudState) hud_->Draw(backbuf_.Get(), *hudState);
     const HRESULT hr = swap_->Present(vsync ? 1 : 0, 0);
-    if (FAILED(hr)) LOGE("Swapchain Present failed 0x%08lX", (unsigned long)hr);
+    if (FAILED(hr)) {
+        LOGE("Swapchain Present failed 0x%08lX", (unsigned long)hr);
+        return false;
+    }
+    return true;
 }
 
 void Presenter::Shutdown() {
@@ -266,6 +277,7 @@ void Presenter::Shutdown() {
     swap2_.Reset();
     swap_.Reset();
     if (waitable_) { CloseHandle(waitable_); waitable_ = nullptr; }
+    outputQueueTarget_ = 1;
     if (hwnd_) { DestroyWindow(hwnd_); hwnd_ = nullptr; }
     dev_ = nullptr;
 }

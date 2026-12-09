@@ -7,6 +7,8 @@
 #include "capture/ICapture.h"
 #include <atomic>
 #include <cstdint>
+#include <cstddef>
+#include <deque>
 #include <mutex>
 #include <winrt/Windows.Graphics.h>
 #include <winrt/Windows.Graphics.Capture.h>
@@ -32,6 +34,10 @@ public:
     bool TargetClosed() const { return closed_.load(std::memory_order_relaxed); }
     uint64_t FramesArrived() const { return framesArrived_.load(std::memory_order_relaxed); }
     uint64_t FramesDropped() const { return framesDropped_.load(std::memory_order_relaxed); }
+    uint32_t PendingCount() const {
+        std::lock_guard<std::mutex> g(pendingMtx_);
+        return static_cast<uint32_t>(pendingFrames_.size());
+    }
 
 private:
     void RecreateFramePool(Device& dev, const winrt::Windows::Graphics::SizeInt32& size);
@@ -49,15 +55,18 @@ private:
     // { nullptr } required here too (same reason as item_/pool_/session_):
     // without it the implicit WGCCapture default ctor is deleted and every
     // std::make_unique<WGCCapture>() fails to compile (MSVC C2280).
-    winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame pending_{ nullptr };
-    std::mutex pendingMtx_;
+    struct PendingFrame {
+        winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame frame{ nullptr };
+        double time = 0.0;
+    };
+    static constexpr std::size_t kPendingCapacity = 2;
+    std::deque<PendingFrame> pendingFrames_;
+    mutable std::mutex pendingMtx_;
     CPtr<ID3D11DeviceContext> ctx_; // retained from the selected processing adapter
-    double   pendingTime_ = 0.0;
     uint32_t width_ = 0, height_ = 0;
     std::atomic<bool> closed_{ false };
-    // Counts all frames obtained from the WGC pool, including frames later
-    // superseded by a newer pending frame. This separates capture cadence from
-    // the present thread's consumption cadence.
+    // FramesArrived counts every frame dequeued from WGC. FramesDropped counts
+    // frames discarded only when the bounded two-frame FIFO overflows.
     std::atomic<uint64_t> framesArrived_{ 0 };
     std::atomic<uint64_t> framesDropped_{ 0 };
 };
