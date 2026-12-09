@@ -1,5 +1,6 @@
 #include "capture/DDACapture.h"
 #include "util/Log.h"
+#include "util/Timer.h"
 
 namespace fs {
 
@@ -45,7 +46,7 @@ bool DDACapture::Start(Device& dev, HWND hwnd) {
     return true;
 }
 
-bool DDACapture::PollFrame(ID3D11Texture2D* out) {
+bool DDACapture::PollFrame(ID3D11Texture2D* out, double* captureTimeOut) {
     if (!dup_ || !ctx_) return false;
 
     DXGI_OUTDUPL_FRAME_INFO info{};
@@ -59,7 +60,12 @@ bool DDACapture::PollFrame(ID3D11Texture2D* out) {
     }
     ThrowIfFailed(hr, "AcquireNextFrame");
 
-    if (info.LastPresentTime.QuadPart != 0 || info.AccumulatedFrames > 0) {
+    const bool newContent = info.LastPresentTime.QuadPart != 0 || info.AccumulatedFrames > 0;
+    if (newContent) {
+        if (captureTimeOut) {
+            *captureTimeOut = info.LastPresentTime.QuadPart != 0
+                ? Timer::FromQpcTicks(info.LastPresentTime.QuadPart) : Timer::Now();
+        }
         CPtr<ID3D11Texture2D> desktop;
         if (SUCCEEDED(res->QueryInterface(IID_PPV_ARGS(desktop.GetAddressOf())))) {
             ctx_->CopyResource(out ? out : staged_.Get(), desktop.Get());
@@ -67,7 +73,7 @@ bool DDACapture::PollFrame(ID3D11Texture2D* out) {
         }
     }
     ThrowIfFailed(dup_->ReleaseFrame(), "ReleaseFrame");
-    return haveFrame_;
+    return newContent && haveFrame_;
 }
 
 void DDACapture::Stop() {

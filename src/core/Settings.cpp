@@ -11,13 +11,14 @@ static const wchar_t* kQualNames[]  = { L"Performance", L"Balanced", L"Quality" 
 
 std::string Settings::ToJson() const {
     json j;
-    j["settingsVersion"] = 2;
+    j["settingsVersion"] = 3;
     j["fgMode"]       = static_cast<int>(fgMode);
     j["fgQuality"]    = static_cast<int>(fgQuality);
     j["predictive"]   = predictive;
     j["artifactSup"]  = artifactSuppression;
     j["hud"]          = showHud;
     j["fpsCap"]       = fpsCap;
+    j["gpuAdapterLuid"] = gpuAdapterLuid;
     j["title"]        = WideToUtf8(targetTitle);
     j["exe"]          = WideToUtf8(targetExe);
     return j.dump(2);
@@ -41,6 +42,9 @@ void Settings::FromJson(const std::string& text) {
     if (auto v = get("artifactSup"); v.is_number())     artifactSuppression = std::clamp(v.get<float>(), 0.0f, 1.0f);
     if (auto v = get("hud");     v.is_boolean())        showHud    = v.get<bool>();
     if (auto v = get("fpsCap");  v.is_number_integer()) fpsCap     = std::clamp(v.get<int>(), 0, 1000);
+    if (auto v = get("gpuAdapterLuid"); v.is_number_unsigned()) gpuAdapterLuid = v.get<uint64_t>();
+    else if (auto v = get("gpuAdapterLuid"); v.is_number_integer() && v.get<int64_t>() >= 0)
+        gpuAdapterLuid = static_cast<uint64_t>(v.get<int64_t>());
     if (auto v = get("title");   v.is_string())         targetTitle = Utf8ToWide(v.get<std::string>());
     if (auto v = get("exe");     v.is_string())         targetExe   = Utf8ToWide(v.get<std::string>());
 }

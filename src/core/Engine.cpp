@@ -75,7 +75,10 @@ bool Engine::Start(HWND target, const Settings& s) {
     // Recover cleanly if a previous present thread exited after a runtime error.
     if (presentThread_.joinable() || capture_ || presenter_.Hwnd()) Stop();
     try {
-    if (!dev_.IsValid() && !dev_.Init(false)) return false;
+    // Recreate the D3D device per session so a changed GPU selection is honoured.
+    // This also guarantees WGC, FrameGen and Presenter all share the same adapter.
+    dev_.Shutdown();
+    if (!dev_.Init(false, s.gpuAdapterLuid)) return false;
     settings_ = s;
     frameGen_.Shutdown();
     frameGenInitFailed_ = false;
@@ -116,7 +119,7 @@ bool Engine::Start(HWND target, const Settings& s) {
     // 5) Pacer + present thread.
     {
         std::lock_guard<std::mutex> g(settingsMtx_);
-        pacer_ = PacerMath(s.predictive ? 1.5 : 1.0, FrameFactor(s.fgMode));
+        pacer_ = PacerMath(s.predictive ? 1.08 : 1.0, FrameFactor(s.fgMode));
     }
     stats.Reset();
     running_ = true;
@@ -147,6 +150,7 @@ void Engine::Stop() {
     presenter_.Shutdown();
     if (capture_) { capture_->Stop(); capture_.reset(); }
     realTex_.Reset();
+    dev_.Shutdown();
     LOGI("Engine stopped");
 }
 
@@ -160,7 +164,7 @@ void Engine::ApplySettings(const Settings& s) {
     // Slider/HUD/FPS-cap changes must not discard the current temporal segment.
     // Rebuild pacing only when the FG factor or prediction policy actually changes.
     if (s.fgMode != settings_.fgMode || s.predictive != settings_.predictive)
-        pacer_ = PacerMath(s.predictive ? 1.5 : 1.0, FrameFactor(s.fgMode));
+        pacer_ = PacerMath(s.predictive ? 1.08 : 1.0, FrameFactor(s.fgMode));
     settings_ = s;
 }
 
@@ -219,21 +223,21 @@ void Engine::PresentLoop(std::stop_token st) {
         // therefore take effect without restarting the capture session.
         const Settings s = CurrentSettings();
         const double minInterval = s.fpsCap > 0 ? 1.0 / s.fpsCap : 0.0;
-        const double now = presenter_.WaitTick(minInterval);
+        double now = presenter_.WaitTick(minInterval);
 
         // --- drain the newest capture frame -------------------------------
+        const double previousSourceTime = lastRealArrival;
         bool newReal = false;
         if (auto* wgc = dynamic_cast<WGCCapture*>(capture_.get())) {
             double tArr = 0.0;
-            CPtr<ID3D11Texture2D> surf = wgc->TakePendingSurface(&tArr);
-            if (surf) {
-                dev_.Ctx()->CopyResource(realTex_.Get(), surf.Get());
-                lastRealArrival = tArr;
+            if (wgc->CopyPendingSurface(realTex_.Get(), &tArr)) {
+                lastRealArrival = tArr > 0.0 ? tArr : Timer::Now();
                 newReal = true;
             }
         } else if (capture_ && capture_->IsMonitor()) {
-            if (capture_->PollFrame(realTex_.Get())) {
-                lastRealArrival = Timer::Now();
+            double captureTime = 0.0;
+            if (capture_->PollFrame(realTex_.Get(), &captureTime)) {
+                lastRealArrival = captureTime > 0.0 ? captureTime : Timer::Now();
                 newReal = true;
             }
         }
@@ -249,6 +253,14 @@ void Engine::PresentLoop(std::stop_token st) {
         }
 
         if (newReal) {
+            const double sourceGap = previousSourceTime > 0.0
+                ? lastRealArrival - previousSourceTime : 0.0;
+            if (sourceGap > 0.250) {
+                // Do not estimate optical flow across a pause, alt-tab or a
+                // capture stall. Keep allocations, but require a fresh pair.
+                frameGen_.ResetHistory();
+                LOGW("Capture discontinuity %.1f ms; resetting FrameGen history", sourceGap * 1000.0);
+            }
             { std::lock_guard<std::mutex> g(settingsMtx_); pacer_.OnSourceFrame(lastRealArrival); }
             stats.OnSourceFrame(lastRealArrival);
             if (s.fgMode != FgMode::Off) {
@@ -262,6 +274,11 @@ void Engine::PresentLoop(std::stop_token st) {
             }
         }
 
+        // Capture draining and flow recomputation above can take measurable
+        // CPU/GPU submission time. Sample QPC again immediately before pacing
+        // so generated t follows the frame that will actually be submitted.
+        now = Timer::Now();
+
         // --- decide what this display tick shows ---------------------------
         const TickDecision d = TickPacer(now);
         ID3D11Texture2D* frame = nullptr;
@@ -269,6 +286,9 @@ void Engine::PresentLoop(std::stop_token st) {
             // With FG enabled, show the left endpoint of the buffered pair.
             frame = (s.fgMode != FgMode::Off && frameGen_.Ready())
                 ? frameGen_.PreviousFrame() : realTex_.Get();
+        } else if (d.kind == TickDecision::Kind::Current) {
+            frame = (s.fgMode != FgMode::Off && frameGen_.Ready())
+                ? frameGen_.CurrentFrame() : realTex_.Get();
         } else if (d.kind == TickDecision::Kind::Generated) {
             if (s.fgMode != FgMode::Off && frameGen_.Ready()) {
                 frame = frameGen_.Generate(d.t);

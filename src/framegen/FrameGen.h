@@ -8,6 +8,7 @@
 //   warp_blend(prev, cur, Yfull both, flowB, t) -> generated RGBA (source resolution)
 // Presenter performs only a simple bilinear fit when source and monitor sizes differ.
 #pragma once
+#include <algorithm>
 #include <cmath>
 #include "gfx/CShader.h"
 #include "gfx/Device.h"
@@ -47,6 +48,9 @@ public:
     // Feed a new real frame (engine-owned texture); internally rotates prev<-cur.
     // Runs on the present thread with the shared context.
     void OnNewRealFrame(ID3D11Texture2D* rgba);
+    // Drop temporal history after a capture pause/large timestamp discontinuity.
+    // GPU resources remain allocated; the next two real frames rebuild the pair.
+    void ResetHistory();
 
     // True once two real frames are in history (generation becomes possible).
     bool Ready() const { return hasPrev_ && hasCur_; }
@@ -57,6 +61,7 @@ public:
 
     // The left endpoint remains stable until the next real frame arrives.
     ID3D11Texture2D* PreviousFrame() const { return Ready() ? a_.rgba.Get() : nullptr; }
+    ID3D11Texture2D* CurrentFrame() const { return hasCur_ ? b_.rgba.Get() : nullptr; }
     // Last generated frame can be held between scheduled display samples.
     ID3D11Texture2D* LastOutput() const { return hasOutput_ ? out_.Get() : nullptr; }
 
@@ -76,7 +81,7 @@ private:
     void BuildYChain(YChain& y);
     void ComputeYChain(YChain& y);          // rgba -> full -> half -> quart
     void RecomputeFlow();                   // coarse (+ refine) after each real frame
-    float FlowClampPx() const { return clampFrac_ * sqrtf(float(w_ * w_ + h_ * h_)); }
+    float FlowClampPx() const { return clampFrac_ * float(std::min(w_, h_)); }
 
     Device* dev_ = nullptr;
     uint32_t w_ = 0, h_ = 0, gw_ = 0, gh_ = 0;

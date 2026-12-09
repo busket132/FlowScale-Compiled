@@ -1,107 +1,127 @@
 // FlowScale — source/display pacing state machine (pure math, no OS dependencies).
 #pragma once
 #include <algorithm>
+#include <cmath>
 
 namespace fs {
 
 struct TickDecision {
-    enum class Kind { Skip, Real, Generated };
+    enum class Kind { Skip, Real, Current, Generated };
     Kind kind = Kind::Skip;
-    double t = 0.0; // interpolation position [0,1], or extrapolation position >1
+    double t = 0.0; // interpolation position [0,1], or bounded extrapolation >1
 };
 
 class PacerMath {
 public:
     explicit PacerMath(double clampMax = 1.0, int outputFactor = 2)
-        : factor_(std::clamp(outputFactor, 1, 4)),
-          clampMax_(std::max(1.0, clampMax)) {}
+        : clampMax_(std::clamp(clampMax, 1.0, 1.08)),
+          factor_(std::clamp(outputFactor, 1, 4)) {}
 
-    void OnSourceFrame(double arrival) {
-        if (n_ == 0) {
-            arrivals_[0] = arrival;
-            n_ = 1;
+    void OnSourceFrame(double captureTime) {
+        if (!std::isfinite(captureTime)) return;
+
+        if (!haveFrame_) {
+            latestArrival_ = captureTime;
+            haveFrame_ = true;
             firstRealPending_ = (factor_ == 1);
-            realPending_ = false;
             return;
         }
 
-        if (n_ == 1) {
-            // Preserve the timestamp of the first frame: the pair A/B defines
-            // the first interpolation interval. For FG, display A only after
-            // B has arrived, so the first generated frame can be placed after A.
-            arrivals_[1] = arrival;
-            n_ = 2;
-            PrepareSegment(arrival, true);
-            return;
-        }
+        // Ignore duplicate or out-of-order timestamps. WGC/DDA now supply
+        // compositor/presentation QPC timestamps rather than callback time.
+        const double delta = captureTime - latestArrival_;
+        if (delta <= 1e-5) return;
 
-        arrivals_[0] = arrivals_[1];
-        arrivals_[1] = arrival;
-        // FrameGen has rotated its history before Tick() is called: `a` is B,
-        // the previous endpoint of the newly received B/C segment.
-        PrepareSegment(arrival, true);
+        previousArrival_ = latestArrival_;
+        latestArrival_ = captureTime;
+        segmentStart_ = captureTime;
+        segmentSpan_ = delta;
+        nextGenIndex_ = 1;
+        lastGeneratedT_ = 0.0;
+        realPending_ = true;
+        haveSegment_ = true;
+
+        // Very large discontinuities (window alt-tab, pause/resume, capture
+        // stall) should not be turned into giant motion vectors. Present the
+        // newest real endpoint and wait for the next pair to resume FG.
+        segmentDiscontinuous_ = delta > 0.250;
     }
 
     TickDecision Tick(double now) {
-        if (n_ == 0) return {};
-        if (n_ == 1) {
-            if (firstRealPending_) {
-                firstRealPending_ = false;
-                return { TickDecision::Kind::Real, 0.0 };
+        if (!haveFrame_) return {};
+        if (firstRealPending_) {
+            firstRealPending_ = false;
+            return { TickDecision::Kind::Real, 0.0 };
+        }
+        if (realPending_) {
+            realPending_ = false;
+            return { segmentDiscontinuous_ ? TickDecision::Kind::Current
+                                           : TickDecision::Kind::Real, 0.0 };
+        }
+        if (!haveSegment_ || segmentSpan_ <= 1e-5) return {};
+
+        if (segmentDiscontinuous_) return { TickDecision::Kind::Current, 1.0 };
+
+        // The current real pair is A->B. We display A when B arrives, then
+        // derive t from the actual display timestamp on every refresh. This
+        // avoids the old fixed-step backlog after a missed VBlank and keeps
+        // generated samples synchronized to the captured source timeline.
+        const double phase = (now - segmentStart_) / segmentSpan_;
+        if (phase <= 0.0) return {};
+
+        if (phase < 1.0 && factor_ > 1) {
+            // Generate at the display refresh closest to each ideal fractional
+            // sample. Waiting until phase >= k/factor made 144 Hz displays
+            // consistently late for 60 Hz sources (e.g. t=.83 instead of .5).
+            // The midpoint threshold avoids emitting a sample too early.
+            if (nextGenIndex_ < factor_) {
+                const double threshold = (double(nextGenIndex_) - 0.5) / double(factor_);
+                if (phase + 1e-4 >= threshold) {
+                    const int nearestSlot = std::clamp(
+                        static_cast<int>(std::floor(phase * factor_ + 0.5)),
+                        nextGenIndex_, factor_ - 1);
+                    nextGenIndex_ = nearestSlot + 1;
+                    lastGeneratedT_ = std::clamp(phase, 0.0, 0.999);
+                    return { TickDecision::Kind::Generated, lastGeneratedT_ };
+                }
             }
             return {};
         }
 
-        if (realPending_) {
-            realPending_ = false;
-            return { TickDecision::Kind::Real, 0.0 };
-        }
-
-        const double span = arrivals_[1] - arrivals_[0];
-        if (span <= 0.0) return {};
-
-        // For x2/x3/x4, emit (factor - 1) interior samples for each source
-        // interval. The caller holds the last presented image on other ticks.
-        if (factor_ > 1 && nextGenIndex_ < factor_) {
-            const double t = double(nextGenIndex_) / double(factor_);
-            const double due = segmentStart_ + span * t;
-            if (now >= due) {
-                ++nextGenIndex_;
+        if (phase > 1.0 + 1e-4 && phase <= clampMax_ + 1e-4 && clampMax_ > 1.0) {
+            const double t = std::min(phase, clampMax_);
+            if (t > lastGeneratedT_ + 1e-4) {
+                lastGeneratedT_ = t;
                 return { TickDecision::Kind::Generated, t };
             }
         }
 
-        // Optional extrapolation only after all interior samples have been
-        // produced. Do not emit t==1: that is the real right endpoint, not FG.
-        if (clampMax_ > 1.0 && nextGenIndex_ >= factor_) {
-            const double t = (now - segmentStart_) / span;
-            if (t > 1.0 + 1e-6 && t <= clampMax_)
-                return { TickDecision::Kind::Generated, t };
-        }
-        return {};
+        // At/after the right endpoint, show the newest actual source frame.
+        // If prediction is enabled, the short extrapolation window above gets
+        // first priority; after the bounded 1.08x window we fall back to this crisp real endpoint.
+        return { TickDecision::Kind::Current, 1.0 };
     }
 
-    bool HasSegment() const { return n_ == 2 && arrivals_[1] > arrivals_[0]; }
-    double LatestArrival() const { return n_ ? arrivals_[n_ - 1] : 0.0; }
-    double SegmentSpan() const { return HasSegment() ? arrivals_[1] - arrivals_[0] : 0.0; }
+    bool HasSegment() const { return haveSegment_ && segmentSpan_ > 1e-5; }
+    double LatestArrival() const { return haveFrame_ ? latestArrival_ : 0.0; }
+    double SegmentSpan() const { return HasSegment() ? segmentSpan_ : 0.0; }
     double ClampMax() const { return clampMax_; }
     int OutputFactor() const { return factor_; }
 
 private:
-    void PrepareSegment(double arrival, bool showPreviousReal) {
-        segmentStart_ = arrival;
-        nextGenIndex_ = 1;
-        realPending_ = (factor_ == 1) || showPreviousReal;
-    }
-
-    double arrivals_[2] = { 0.0, 0.0 };
-    int n_ = 0;
-    int factor_ = 2;
-    int nextGenIndex_ = 1;
+    double previousArrival_ = 0.0;
+    double latestArrival_ = 0.0;
     double segmentStart_ = 0.0;
+    double segmentSpan_ = 0.0;
     double clampMax_ = 1.0;
+    int factor_ = 2;
+    double lastGeneratedT_ = 0.0;
+    int nextGenIndex_ = 1;
+    bool haveFrame_ = false;
+    bool haveSegment_ = false;
     bool firstRealPending_ = false;
     bool realPending_ = false;
+    bool segmentDiscontinuous_ = false;
 };
 
 } // namespace fs

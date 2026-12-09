@@ -25,21 +25,18 @@ static bool Near(double a, double b, double eps = 1e-6) { return std::fabs(a - b
 static void TestPacerX2Schedule() {
     PacerMath p(1.0, 2);
     p.OnSourceFrame(0.0);
-    CHECK(p.Tick(0.0).kind == TickDecision::Kind::Skip); // hold first source frame
-
+    CHECK(p.Tick(0.0).kind == TickDecision::Kind::Skip);
     p.OnSourceFrame(0.033);
-    CHECK(p.Tick(0.033).kind == TickDecision::Kind::Real); // display buffered A
-    CHECK(p.Tick(0.049).kind == TickDecision::Kind::Skip);
-    auto midAB = p.Tick(0.050);
+    CHECK(p.Tick(0.033).kind == TickDecision::Kind::Real);
+    auto midAB = p.Tick(0.049);
     CHECK(midAB.kind == TickDecision::Kind::Generated);
-    CHECK(Near(midAB.t, 0.5));
-
+    CHECK(Near(midAB.t, (0.049 - 0.033) / 0.033));
+    CHECK(p.Tick(0.050).kind == TickDecision::Kind::Skip); // one generated slot per interval
     p.OnSourceFrame(0.066);
-    auto realB = p.Tick(0.066);
-    CHECK(realB.kind == TickDecision::Kind::Real); // previous endpoint is now B
+    CHECK(p.Tick(0.066).kind == TickDecision::Kind::Real);
     auto midBC = p.Tick(0.083);
     CHECK(midBC.kind == TickDecision::Kind::Generated);
-    CHECK(Near(midBC.t, 0.5));
+    CHECK(Near(midBC.t, (0.083 - 0.066) / 0.033));
 }
 
 static void TestPacerX3Schedule() {
@@ -54,7 +51,6 @@ static void TestPacerX3Schedule() {
     CHECK(Near(one.t, 1.0 / 3.0));
     CHECK(Near(two.t, 2.0 / 3.0));
 }
-
 
 static void TestPacerX4Schedule() {
     PacerMath p(1.0, 4);
@@ -78,38 +74,77 @@ static void TestPacerOffModeShowsRealFrames() {
     CHECK(p.Tick(0.0).kind == TickDecision::Kind::Real);
     p.OnSourceFrame(0.016);
     CHECK(p.Tick(0.016).kind == TickDecision::Kind::Real);
-    CHECK(p.Tick(0.024).kind == TickDecision::Kind::Skip);
+    CHECK(p.Tick(0.024).kind == TickDecision::Kind::Current);
+}
+
+
+static void TestPacer144HzChoosesNearestX2Sample() {
+    PacerMath p(1.0, 2);
+    p.OnSourceFrame(0.0);
+    p.OnSourceFrame(1.0 / 60.0);
+    CHECK(p.Tick(1.0 / 60.0).kind == TickDecision::Kind::Real);
+
+    // 144 Hz output refreshes do not coincide with the ideal 120 Hz X2 cadence.
+    // The first refresh at phase ~0.416 is nearer to t=.5 than to t=0, so
+    // present that phase instead of waiting until a visibly-late t~.83.
+    const auto first = p.Tick(1.0 / 60.0 + 1.0 / 144.0);
+    CHECK(first.kind == TickDecision::Kind::Generated);
+    CHECK(Near(first.t, 0.4166666666666667, 1e-5));
+    CHECK(p.Tick(1.0 / 60.0 + 2.0 / 144.0).kind == TickDecision::Kind::Skip);
 }
 
 static void TestPacerPredictiveExtrapolation() {
-    PacerMath p(1.5, 2);
+    PacerMath p(1.08, 2);
     p.OnSourceFrame(0.0);
-    p.OnSourceFrame(1.0);
-    CHECK(p.Tick(1.0).kind == TickDecision::Kind::Real);
-    const auto interior = p.Tick(1.5);
+    p.OnSourceFrame(0.016);
+    CHECK(p.Tick(0.016).kind == TickDecision::Kind::Real);
+    const auto interior = p.Tick(0.024);
     CHECK(interior.kind == TickDecision::Kind::Generated);
     CHECK(Near(interior.t, 0.5));
-    CHECK(p.Tick(2.0).kind == TickDecision::Kind::Skip); // t==1 is the real endpoint
-    const auto extrapolated = p.Tick(2.5);
+    CHECK(p.Tick(0.032).kind == TickDecision::Kind::Current); // endpoint, no fake t==1
+    const auto extrapolated = p.Tick(0.0328);
     CHECK(extrapolated.kind == TickDecision::Kind::Generated);
-    CHECK(Near(extrapolated.t, 1.5));
+    CHECK(Near(extrapolated.t, 1.05));
+    CHECK(p.Tick(0.034).kind == TickDecision::Kind::Current); // bounded at 1.08
 }
 
-static void TestPacerDuplicateArrivals() {
+static void TestPacerSkipsStaleSamplesAfterLateTick() {
+    PacerMath p(1.0, 4);
+    p.OnSourceFrame(0.0);
+    p.OnSourceFrame(0.040);
+    CHECK(p.Tick(0.040).kind == TickDecision::Kind::Real);
+    const auto late = p.Tick(0.067); // phase .675; do not emit stale t=.25
+    CHECK(late.kind == TickDecision::Kind::Generated);
+    CHECK(Near(late.t, 0.675));
+    CHECK(p.Tick(0.070).kind == TickDecision::Kind::Skip); // nearest .75 slot was emitted at t=.675
+}
+
+static void TestPacerRejectsDuplicateAndOutOfOrderTimestamps() {
     PacerMath p(1.0, 2);
     p.OnSourceFrame(1.0);
-    p.OnSourceFrame(1.0); // zero-duration segment must never generate
-    CHECK(p.Tick(1.0).kind == TickDecision::Kind::Real);
-    CHECK(p.Tick(1.1).kind == TickDecision::Kind::Skip);
+    p.OnSourceFrame(1.0);
+    p.OnSourceFrame(0.9);
+    CHECK(p.Tick(1.0).kind == TickDecision::Kind::Skip);
+    p.OnSourceFrame(1.016);
+    CHECK(p.Tick(1.016).kind == TickDecision::Kind::Real);
+}
+
+static void TestPacerLargeGapResetsToCurrent() {
+    PacerMath p(1.08, 2);
+    p.OnSourceFrame(0.0);
+    p.OnSourceFrame(0.5);
+    CHECK(p.Tick(0.5).kind == TickDecision::Kind::Current);
+    CHECK(p.Tick(0.55).kind == TickDecision::Kind::Current);
 }
 
 static void TestPacerMonotonicAndBounded() {
     std::mt19937 rng(7);
-    std::uniform_real_distribution<double> jitter(0.0, 0.004);
-    PacerMath p(1.0, 2);
-    double now = 0.0, lastT = -1.0;
+    std::uniform_real_distribution<double> jitter(0.0, 0.0015);
+    PacerMath p(1.08, 2);
+    double now = 0.0;
     double arrival = 0.0;
     p.OnSourceFrame(arrival);
+    double lastT = -1.0;
     for (int i = 0; i < 20000; ++i) {
         now += 1.0 / 240.0;
         if (now >= arrival + 1.0 / 60.0 + jitter(rng)) {
@@ -118,10 +153,10 @@ static void TestPacerMonotonicAndBounded() {
         }
         const auto d = p.Tick(now);
         if (d.kind == TickDecision::Kind::Generated) {
-            CHECK(d.t >= 0.0 && d.t < 1.0);
+            CHECK(d.t >= 0.0 && d.t <= 1.08 + 1e-9);
             CHECK(d.t >= lastT - 1e-9);
             lastT = d.t;
-        } else if (d.kind == TickDecision::Kind::Real) {
+        } else if (d.kind == TickDecision::Kind::Real || d.kind == TickDecision::Kind::Current) {
             lastT = -1.0;
         }
     }
@@ -208,8 +243,11 @@ int main() {
     TestPacerX3Schedule();
     TestPacerX4Schedule();
     TestPacerOffModeShowsRealFrames();
+    TestPacer144HzChoosesNearestX2Sample();
     TestPacerPredictiveExtrapolation();
-    TestPacerDuplicateArrivals();
+    TestPacerSkipsStaleSamplesAfterLateTick();
+    TestPacerRejectsDuplicateAndOutOfOrderTimestamps();
+    TestPacerLargeGapResetsToCurrent();
     TestPacerMonotonicAndBounded();
     TestParabolaSubPixel();
     TestBilinearSample();

@@ -57,18 +57,16 @@ static CaptureItemInterop* CaptureInterop() {
 }
 
 static wgdd::IDirect3DDevice MakeDirect3DDevice(ID3D11Device* dev) {
-    static wgdd::IDirect3DDevice cached{ nullptr };
-    if (!cached) {
-        CPtr<IDXGIDevice> dxgi;
-        ThrowIfFailed(dev->QueryInterface(IID_PPV_ARGS(dxgi.GetAddressOf())), "QI dxgidevice");
-        // CreateDirect3D11DeviceFromDXGIDevice hands out an IInspectable that IS the
-        // IDirect3DDevice interface; wrap it into the projected winrt type.
-        winrt::com_ptr<::IInspectable> inspectable;
-        ThrowIfFailed(CreateDirect3D11DeviceFromDXGIDevice(dxgi.Get(), inspectable.put()),
-                      "CreateDirect3D11DeviceFromDXGIDevice");
-        cached = inspectable.as<wgdd::IDirect3DDevice>();
-    }
-    return cached;
+    // Do not cache this globally: Engine recreates its D3D11 device when the
+    // session stops or the user selects another GPU. A cached WinRT wrapper
+    // would keep WGC attached to the previous adapter and cause cross-device
+    // copies / stale device references on the next run.
+    CPtr<IDXGIDevice> dxgi;
+    ThrowIfFailed(dev->QueryInterface(IID_PPV_ARGS(dxgi.GetAddressOf())), "QI dxgidevice");
+    winrt::com_ptr<::IInspectable> inspectable;
+    ThrowIfFailed(CreateDirect3D11DeviceFromDXGIDevice(dxgi.Get(), inspectable.put()),
+                  "CreateDirect3D11DeviceFromDXGIDevice");
+    return inspectable.as<wgdd::IDirect3DDevice>();
 }
 
 bool WgcAvailable() {
@@ -79,6 +77,7 @@ bool WgcAvailable() {
 
 bool WGCCapture::Start(Device& dev, HWND hwnd) {
     try {
+        ctx_ = dev.Ctx();
         item_ = nullptr;
         auto* interop = CaptureInterop();
         if (!interop) { LOGE("WGC: interop factory unavailable"); return false; }
@@ -101,13 +100,15 @@ bool WGCCapture::Start(Device& dev, HWND hwnd) {
             {
                 std::lock_guard<std::mutex> g(pendingMtx_);
                 pending_ = frame;                    // refcounted copy; MTA process-wide
-                pendingTime_ = Timer::Now();
+                const auto qpcTime = frame.SystemRelativeTime().count();
+                pendingTime_ = qpcTime > 0 ? static_cast<double>(qpcTime) / 10'000'000.0 : Timer::Now();
             }
             // Drain older frames so latency stays at exactly one capture frame.
             while (auto older = sender.TryGetNextFrame()) {
                 std::lock_guard<std::mutex> g(pendingMtx_);
                 pending_ = older;
-                pendingTime_ = Timer::Now();
+                const auto qpcTime = older.SystemRelativeTime().count();
+                pendingTime_ = qpcTime > 0 ? static_cast<double>(qpcTime) / 10'000'000.0 : Timer::Now();
             }
         });
 
@@ -139,21 +140,42 @@ void WGCCapture::RecreateFramePool(Device& dev, const winrt::Windows::Graphics::
     LOGI("WGC frame pool recreated at %ux%u", width_, height_);
 }
 
-CPtr<ID3D11Texture2D> WGCCapture::TakePendingSurface(double* arrivalTimeOut) {
+bool WGCCapture::CopyPendingSurface(ID3D11Texture2D* destination, double* arrivalTimeOut) {
+    if (!destination || !ctx_) return false;
+
     Direct3D11CaptureFrame frame{ nullptr };
+    double captureTime = 0.0;
     {
         std::lock_guard<std::mutex> g(pendingMtx_);
         frame = pending_;
-        *arrivalTimeOut = pendingTime_;
-        pending_ = nullptr;                          // consumed
+        captureTime = pendingTime_;
+        pending_ = nullptr;
+        pendingTime_ = 0.0;
     }
-    if (!frame) return nullptr;
+    if (!frame) return false;
+
+    // Keep `frame` alive until CopyResource has been submitted. Releasing a WGC
+    // frame returns its surface to the frame pool; extracting a texture COM
+    // pointer alone does not stop that pool from recycling the underlying frame.
     auto access = frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
-    ID3D11Texture2D* raw = nullptr;
-    ThrowIfFailed(access->GetInterface(IID_PPV_ARGS(&raw)), "GetInterface(capture surface)");
-    CPtr<ID3D11Texture2D> tex;                        // GetInterface returns an AddRef'd
-    tex.Attach(raw);                                  // reference: adopt, don't AddRef again
-    return tex;
+    CPtr<ID3D11Texture2D> source;
+    ThrowIfFailed(access->GetInterface(IID_PPV_ARGS(source.GetAddressOf())),
+                  "GetInterface(capture surface)");
+
+    D3D11_TEXTURE2D_DESC srcDesc{}, dstDesc{};
+    source->GetDesc(&srcDesc);
+    destination->GetDesc(&dstDesc);
+    if (srcDesc.Width != dstDesc.Width || srcDesc.Height != dstDesc.Height ||
+        srcDesc.Format != dstDesc.Format) {
+        LOGE("WGC surface mismatch: source %ux%u format %u, destination %ux%u format %u",
+             srcDesc.Width, srcDesc.Height, unsigned(srcDesc.Format),
+             dstDesc.Width, dstDesc.Height, unsigned(dstDesc.Format));
+        return false;
+    }
+
+    ctx_->CopyResource(destination, source.Get());
+    if (arrivalTimeOut) *arrivalTimeOut = captureTime;
+    return true;
 }
 
 void WGCCapture::Stop() {
@@ -163,6 +185,7 @@ void WGCCapture::Stop() {
     if (session_) { try { session_.Close(); } catch (...) {} session_ = nullptr; }
     pool_ = nullptr;
     item_ = nullptr;
+    ctx_.Reset();
     std::lock_guard<std::mutex> g(pendingMtx_);
     pending_ = nullptr;
 }

@@ -205,8 +205,20 @@ void FrameGen::ApplySettings(FgQuality q, float artifactSup) {
         coarseR_ = 10; refineR_ = 4; useRefine_ = true; gridStep_ = 16; break;
     }
     // Artifact suppression slider: stronger = smaller flow clamp + harder occlusion falloff.
-    clampFrac_ = 0.04f + 0.16f * (1.0f - std::clamp(artifactSup, 0.0f, 1.0f));
+    // Keep motion vectors bounded. The previous range allowed very large
+    // displacements on 1440p/4K captures, which made predictive extrapolation
+    // visibly unstable. High suppression now means a tighter clamp.
+    // Clamp against the shorter image dimension, not the diagonal. The old
+    // diagonal-based limit was much larger than the search pyramid could ever
+    // estimate and therefore did not suppress outlier vectors in practice.
+    clampFrac_ = 0.020f + 0.060f * (1.0f - std::clamp(artifactSup, 0.0f, 1.0f));
     kOcc_ = 8.0f + 12.0f * std::clamp(artifactSup, 0.0f, 1.0f);
+}
+
+void FrameGen::ResetHistory() {
+    hasPrev_ = false;
+    hasCur_ = false;
+    hasOutput_ = false;
 }
 
 void FrameGen::OnNewRealFrame(ID3D11Texture2D* rgba) {
@@ -228,10 +240,11 @@ ID3D11Texture2D* FrameGen::Generate(double t) {
     FgCb p{};
     p.srcSize[0] = w_; p.srcSize[1] = h_;
     p.dstSize[0] = w_; p.dstSize[1] = h_;
-    p.tParam = static_cast<float>(t);
+    p.tParam = static_cast<float>(std::clamp(t, 0.0, 1.08));
     p.tau = tau_;
     p.kOcc = kOcc_;
     p.flowClamp = FlowClampPx();
+    p.gridStep = gridStep_;
     UploadCb(ctx, cb_.Get(), p);
 
     ID3D11ShaderResourceView* srvs[5] = {

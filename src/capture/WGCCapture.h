@@ -23,9 +23,10 @@ public:
     uint32_t Width()  const override { return width_; }
     uint32_t Height() const override { return height_; }
 
-    // Present-thread API: pops the newest frame surface (caller copies, then drops
-    // the returned ComPtr). Returns null when nothing arrived.
-    CPtr<ID3D11Texture2D> TakePendingSurface(double* arrivalTimeOut);
+    // Present-thread API: copies the newest frame into the engine-owned texture
+    // while the Direct3D11CaptureFrame is still alive. This prevents the WGC
+    // frame pool from recycling the source surface before CopyResource is queued.
+    bool CopyPendingSurface(ID3D11Texture2D* destination, double* arrivalTimeOut);
     // True when the user closed the captured window; engine stops itself.
     bool TargetClosed() const { return closed_.load(std::memory_order_relaxed); }
 
@@ -47,6 +48,7 @@ private:
     // std::make_unique<WGCCapture>() fails to compile (MSVC C2280).
     winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame pending_{ nullptr };
     std::mutex pendingMtx_;
+    CPtr<ID3D11DeviceContext> ctx_; // retained from the selected processing adapter
     double   pendingTime_ = 0.0;
     uint32_t width_ = 0, height_ = 0;
     std::atomic<bool> closed_{ false };

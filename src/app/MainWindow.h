@@ -63,6 +63,7 @@ private:
     void    CollectSettings(Settings& s) const;
     void    ApplySettingsLive();
     void    RefreshTargetList();
+    void    RefreshGpuList();
     void    RefreshProfileRows();
     void    SelectProfile(int idx);                      // 0 = Default
     void    SaveCurrentAsProfile();
@@ -91,8 +92,9 @@ private:
     float Dpf(float v) const { return v * float(dpi_) / 96.f; }
 
     // ---- native controls ----
-    enum { IDC_TARGET = 101, IDC_FGMODE, IDC_QUAL, IDC_FPS_CAP };
+    enum { IDC_TARGET = 101, IDC_GPU, IDC_FGMODE, IDC_QUAL, IDC_FPS_CAP };
     std::vector<TargetWindow> targets_;
+    std::vector<GpuAdapterInfo> gpuAdapters_;
     ProfileStore profiles_;
     std::vector<std::wstring> profileNames_;             // [0] = L"Default"
     int  selProfile_ = 0;

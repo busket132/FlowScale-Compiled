@@ -42,17 +42,32 @@ void main(uint3 dt : SV_DispatchThreadID)
     const float2 uv  = px / float2(srcSize);
     const float2 tex = 1.0 / float2(srcSize);
 
-    // Flow field, bilinear, clamped (artifact suppression).
-    float2 F = flowTex.SampleLevel(samLinear, uv, 0);
-    F = clamp(F, -flowClamp, flowClamp);
+    // Flow is estimated on a coarse grid. A five-tap bilateral filter reduces
+    // block-to-block vector flicker while preserving motion boundaries.
+    const uint step = uint(max(gridStep, 1));
+    const uint2 flowSize = max(uint2(1, 1), (srcSize + uint2(step - 1, step - 1)) / step);
+    const int2 flowCell = clamp(int2(uv * float2(flowSize)), int2(0, 0), int2(flowSize) - 1);
+    const float2 rawFlow = flowTex.Load(int3(flowCell, 0));
+    float2 flowSum = rawFlow * 2.0;
+    float flowWeight = 2.0;
+    const float edgeScale = max(flowClamp * 0.10, 3.0);
+    const int2 flowMax = int2(flowSize) - 1;
+    const float2 flowL = flowTex.Load(int3(clamp(flowCell + int2(-1, 0), int2(0, 0), flowMax), 0));
+    const float2 flowR = flowTex.Load(int3(clamp(flowCell + int2( 1, 0), int2(0, 0), flowMax), 0));
+    const float2 flowU = flowTex.Load(int3(clamp(flowCell + int2(0, -1), int2(0, 0), flowMax), 0));
+    const float2 flowD = flowTex.Load(int3(clamp(flowCell + int2(0,  1), int2(0, 0), flowMax), 0));
+    const float wL = exp(-length(flowL - rawFlow) / edgeScale);
+    const float wR = exp(-length(flowR - rawFlow) / edgeScale);
+    const float wU = exp(-length(flowU - rawFlow) / edgeScale);
+    const float wD = exp(-length(flowD - rawFlow) / edgeScale);
+    flowSum += flowL * wL + flowR * wR + flowU * wU + flowD * wD;
+    flowWeight += wL + wR + wU + wD;
+    const float2 F = clamp(flowSum / max(flowWeight, 1e-4), -flowClamp, flowClamp);
+    const float flowResidual = length(rawFlow - F);
 
-    const float t = clamp(tParam, 0.0, 2.0);
+    const float t = clamp(tParam, 0.0, 1.08);
     const float2 uvPrev = uv + F * t * tex;
     const float2 uvCur  = uv - F * (1.0 - t) * tex;
-
-    // Divergence: how much the field disagrees with itself at the sampled point.
-    const float2 F2 = flowTex.SampleLevel(samLinear, uvPrev, 0);
-    const float  div = distance(F, F2);
 
     const float3 cPrev = texPrev.SampleLevel(samLinear, uvPrev, 0).rgb;
     const float3 cCur  = texCur.SampleLevel(samLinear, uvCur, 0).rgb;
@@ -60,27 +75,46 @@ void main(uint3 dt : SV_DispatchThreadID)
     const float  yCur  = curY.SampleLevel(samLinear, uvCur, 0);
 
     float3 outC;
+    const float3 curHere = texCur.SampleLevel(samLinear, uv, 0).rgb;
+    // Keep confidence numerically useful for normal game motion. The old
+    // kOcc*0.5 multiplier drove confidence almost to zero on ordinary edges,
+    // causing most generated pixels to fall back to a full current-frame copy.
+    const float occScale = lerp(0.75, 1.45, saturate((kOcc - 8.0) / 12.0));
+    const float photoScale = max(tau * 2.5, 0.035);
+    const float motionScale = max(flowClamp * 0.18, 4.0);
+    const float photometricConfidence = exp(-abs(yPrev - yCur) / photoScale * occScale);
+    const float motionConfidence = exp(-flowResidual / motionScale * occScale);
+    const float confidence = saturate(photometricConfidence * motionConfidence);
+
     if (t <= 1.0)
     {
-        // Interpolation: time position, then occlusion confidence.
-        float wPrev = (1.0 - t) * exp(-abs(yPrev - yCur) / max(tau, 1e-4) * (kOcc * 0.5))
-                              * exp(-div / max(flowClamp, 1.0) * kOcc);
-        float wCur  = t;
-        const float sum = wPrev + wCur;
-        outC = (cPrev * wPrev + cCur * wCur) / max(sum, 1e-5);
-
-        // Fallback: when the previous side is fully discredited, show the
-        // current frame content at this pixel (crisp, never a stale smear).
-        const float prevSupport = saturate(wPrev / max(sum, 1e-5));
-        const float3 curHere = texCur.SampleLevel(samLinear, uv, 0).rgb;
-        outC = lerp(outC, curHere, 1.0 - prevSupport);
+        // Blend only motion-compensated samples. The previous implementation
+        // blended the result back toward the *unwarped* current pixel by
+        // (1-prevSupport), which reintroduced a second copy of moving objects
+        // and was a major source of ghosting/jitter.
+        if (confidence < 0.02)
+        {
+            outC = curHere; // uncertain flow: prefer one crisp real sample
+        }
+        else
+        {
+            const float3 warpedBlend = lerp(cPrev, cCur, t);
+            // Low-confidence pixels favour one crisp real sample; high-confidence
+            // pixels use the motion-compensated interpolation.
+            outC = lerp(curHere, warpedBlend, confidence);
+        }
     }
     else
     {
-        // Extrapolation: the confidence blend above is only defined on [0,1].
-        // Use the two motion-compensated endpoint samples directly; the temporal
-        // lerp intentionally extrapolates beyond the current frame at t > 1.
-        outC = saturate(lerp(cPrev, cCur, t));
+        // Predict from the current endpoint only. At t>1, uvCur is the
+        // backward sample position for the future output pixel. Extrapolating
+        // a lerp between both endpoints amplified vector noise and caused
+        // overshoot. Confidence also limits how much uncertain flow is trusted.
+        const float horizon = saturate((t - 1.0) / 0.08);
+        // Fade prediction trust toward the real current frame as the horizon
+        // grows; this retains the low-latency feel without amplifying noisy flow.
+        const float predictionWeight = confidence * exp(-2.2 * horizon);
+        outC = lerp(curHere, cCur, predictionWeight);
     }
 
     dst[dt.xy] = float4(max(outC, 0.0), 1.0);

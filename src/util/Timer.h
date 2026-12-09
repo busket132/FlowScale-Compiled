@@ -14,6 +14,10 @@ public:
         return static_cast<double>(c.QuadPart) / static_cast<double>(s_freq.QuadPart);
     }
 
+    static double FromQpcTicks(int64_t ticks) {
+        return static_cast<double>(ticks) / static_cast<double>(s_freq.QuadPart);
+    }
+
     static int64_t Ticks() {
         LARGE_INTEGER c; QueryPerformanceCounter(&c);
         return c.QuadPart;

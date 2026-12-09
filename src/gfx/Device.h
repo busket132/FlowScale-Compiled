@@ -1,12 +1,23 @@
 // FlowScale — D3D11 device wrapper (single device shared by capture/present/passes).
 #pragma once
 #include "util/Common.h"
+#include <vector>
 
 namespace fs {
 
+struct GpuAdapterInfo {
+    uint64_t luid = 0;
+    std::wstring name;
+    uint32_t vendorId = 0;
+    uint32_t deviceId = 0;
+    uint64_t dedicatedVideoMemory = 0;
+};
+
 class Device {
 public:
-    bool Init(bool debugLayer);
+    // preferredLuid=0 selects automatically (NVIDIA dGPU first, then other dGPUs).
+    bool Init(bool debugLayer, uint64_t preferredLuid = 0);
+    void Shutdown();
     bool IsValid() const { return dev_ != nullptr; }
 
     ID3D11Device*        Dev()  const { return dev_.Get(); }
@@ -19,8 +30,9 @@ public:
     CPtr<ID3D11Buffer>    CreateConstantBuffer(size_t bytes);
     CPtr<ID3D11SamplerState> CreateSampler(bool linear, bool clamp = true);
 
-    // Adapter description for the UI / HUD.
     std::wstring AdapterName() const;
+    uint64_t AdapterLuid() const;
+    static std::vector<GpuAdapterInfo> EnumerateAdapters();
 
 private:
     CPtr<ID3D11Device>        dev_;

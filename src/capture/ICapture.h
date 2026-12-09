@@ -20,7 +20,11 @@ public:
 
     // DDA backends poll: copy the latest desktop frame into `out` (engine-owned texture)
     // and return true when a new frame was acquired this tick. WGC ignores this.
-    virtual bool PollFrame(ID3D11Texture2D* out) { UNREFERENCED_PARAMETER(out); return false; }
+    virtual bool PollFrame(ID3D11Texture2D* out, double* captureTimeOut) {
+        UNREFERENCED_PARAMETER(out);
+        if (captureTimeOut) *captureTimeOut = 0.0;
+        return false;
+    }
 
     // WGC backends push: called on a threadpool thread; implementations must not
     // make D3D11 calls here — only store the surface + timestamp.

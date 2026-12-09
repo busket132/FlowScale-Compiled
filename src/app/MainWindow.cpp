@@ -19,7 +19,7 @@ namespace fs {
 
 // Resizable top-level window. Keep this style identical in Create() and WM_CREATE.
 constexpr DWORD kMainWindowStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU |
-                                   WS_MINIMIZEBOX | WS_THICKFRAME | WS_MAXIMIZEBOX;
+                                   WS_MINIMIZEBOX | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_CLIPCHILDREN;
 constexpr DWORD kMainWindowExStyle = WS_EX_APPWINDOW;
 
 // ------------------------------------------------------------------ palette --
@@ -49,7 +49,7 @@ namespace lay {
     constexpr int PanelPad   = 16;
     constexpr int FirstPanelY = 84;
     constexpr int TargetH  = 84;
-    constexpr int OutputH  = 64;
+    constexpr int OutputH  = 86;
     constexpr int FgH      = 176;
     constexpr int OverlayH = 110;
     constexpr int Gap      = 10;
@@ -130,6 +130,7 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         D2DInit();
         BuildChildren();
         RefreshProfileRows();
+        RefreshGpuList();
         RefreshTargetList();
         SyncComboSelections();
         // Global hotkeys (work while any app has focus):
@@ -172,7 +173,7 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         D2DCreateDpiResources();
 
         // Existing native controls keep the old HFONT until explicitly updated.
-        const int controlIds[] = { IDC_TARGET, IDC_FGMODE, IDC_QUAL, IDC_FPS_CAP };
+        const int controlIds[] = { IDC_TARGET, IDC_GPU, IDC_FGMODE, IDC_QUAL, IDC_FPS_CAP };
         for (int id : controlIds) {
             if (HWND control = GetDlgItem(h, id))
                 SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(gfont_), TRUE);
@@ -201,11 +202,26 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
 
-    case WM_PAINT:
-        RTEnsure();
-        RTPaint();
-        ValidateRect(hwnd_, nullptr);
+    case WM_PAINT: {
+        // Always pair WM_PAINT with BeginPaint/EndPaint. The old ValidateRect-only
+        // path left native owner-drawn child controls with unreliable update
+        // regions; together with the missing WS_CLIPCHILDREN this made ComboBoxes
+        // appear only after mouse-hover forced a repaint.
+        PAINTSTRUCT ps{};
+        BeginPaint(h, &ps);
+        try {
+            RTEnsure();
+            RTPaint();
+        } catch (const std::exception& e) {
+            LOGE("MainWindow paint failed: %s", e.what());
+            rt_.Reset();
+        } catch (...) {
+            LOGE("MainWindow paint failed: unknown exception");
+            rt_.Reset();
+        }
+        EndPaint(h, &ps);
         return 0;
+    }
 
     case WM_ERASEBKGND:
         return 1;                                          // D2D covers every pixel
@@ -236,7 +252,12 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_COMMAND: {
         const int id = LOWORD(wp), code = HIWORD(wp);
-        if (code == CBN_SELCHANGE && (id == IDC_FGMODE || id == IDC_QUAL || id == IDC_TARGET)) {
+        if (code == CBN_SELCHANGE && id == IDC_GPU) {
+            // Device changes require a full D3D/WGC/Presenter rebuild; the GPU
+            // selector is disabled while running and takes effect on next start.
+            if (!Engine::I().Running()) statusText_ = L"GPU selection saved for next start";
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        } else if (code == CBN_SELCHANGE && (id == IDC_FGMODE || id == IDC_QUAL || id == IDC_TARGET)) {
             ApplySettingsLive();
         } else if (id == IDC_FPS_CAP && code == EN_CHANGE) {
             ApplySettingsLive();
@@ -448,9 +469,15 @@ void MainWindow::DrawComboItem(const DRAWITEMSTRUCT* di) const {
     static HBRUSH bAcc   = CreateSolidBrush(pal::Accent);
     const bool picked = (di->itemState & ODS_SELECTED) && !(di->itemState & ODS_COMBOBOXEDIT);
     FillRect(di->hDC, &di->rcItem, picked ? bAcc : bPanel);
-    if (di->itemID == UINT(-1)) return;
+    UINT item = di->itemID;
+    if (item == UINT(-1) && (di->itemState & ODS_COMBOBOXEDIT)) {
+        const LRESULT current = SendMessageW(di->hwndItem, CB_GETCURSEL, 0, 0);
+        if (current == CB_ERR) return;
+        item = static_cast<UINT>(current);
+    }
+    if (item == UINT(-1)) return;
     wchar_t buf[256]{};
-    SendMessageW(di->hwndItem, CB_GETLBTEXT, di->itemID, reinterpret_cast<LPARAM>(buf));
+    SendMessageW(di->hwndItem, CB_GETLBTEXT, item, reinterpret_cast<LPARAM>(buf));
     SetBkMode(di->hDC, TRANSPARENT);
     SetTextColor(di->hDC, picked ? 0xFFFFFF : pal::ComboTx);
     RECT rc = di->rcItem;
@@ -482,8 +509,13 @@ void MainWindow::Layout() {
                   mw - 2 * Dp(lay::PanelPad) - Dp(58) - Dp(10), Dp(26));
         y += Dp(lay::TargetH + lay::Gap);
     }
-    // OUTPUT: a native-resolution copy when sizes match, otherwise one
-    // lightweight bilinear fit pass. No CAS/RCAS or advanced upscaler.
+    // OUTPUT / GPU selector. The selected adapter owns capture, FrameGen and
+    // presentation; changing it rebuilds the D3D device on the next start.
+    {
+        const int p = y;
+        MoveChild(IDC_GPU, mx + Dp(lay::PanelPad), p + Dp(48),
+                  mw - 2 * Dp(lay::PanelPad), Dp(26));
+    }
     y += Dp(lay::OutputH + lay::Gap);
     {   // FRAME GENERATION
         const int p = y;
@@ -517,7 +549,7 @@ void MainWindow::Layout() {
 
 void MainWindow::BuildChildren() {
     auto mk = [&](const wchar_t* cls, DWORD extra, int id) {
-        HWND c = CreateWindowExW(0, cls, nullptr, WS_CHILD | WS_VISIBLE | extra,
+        HWND c = CreateWindowExW(0, cls, nullptr, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_TABSTOP | extra,
                                  0, 0, 10, 10, hwnd_,
                                  reinterpret_cast<HMENU>(static_cast<intptr_t>(id)), inst_, nullptr);
         if (c) {
@@ -527,6 +559,7 @@ void MainWindow::BuildChildren() {
     };
     const DWORD combo = DWORD(CBS_DROPDOWNLIST) | DWORD(CBS_OWNERDRAWFIXED) | DWORD(CBS_HASSTRINGS);
     mk(L"COMBOBOX", combo | DWORD(WS_VSCROLL), IDC_TARGET);
+    mk(L"COMBOBOX", combo | DWORD(WS_VSCROLL), IDC_GPU);
     mk(L"COMBOBOX", combo, IDC_FGMODE);
     mk(L"COMBOBOX", combo, IDC_QUAL);
     mk(L"EDIT", DWORD(WS_BORDER) | DWORD(ES_CENTER) | DWORD(ES_NUMBER), IDC_FPS_CAP);
@@ -639,10 +672,10 @@ void MainWindow::PaintMain() {
     }
     y += Dp(lay::TargetH + lay::Gap);
 
-    // ---- OUTPUT ----
-    panel(y, Dp(lay::OutputH), L"OUTPUT");
-    Txt({ mx + Dp(lay::PanelPad), y + Dp(34), mx + mw - Dp(lay::PanelPad), y + Dp(54) },
-        L"Native copy at matching resolution; automatic bilinear fit otherwise.", fSmall_, pal::Text2);
+    // ---- OUTPUT / GPU ----
+    panel(y, Dp(lay::OutputH), L"OUTPUT / PROCESSING GPU");
+    Txt({ mx + Dp(lay::PanelPad), y + Dp(31), mx + mw - Dp(lay::PanelPad), y + Dp(45) },
+        L"Automatic prefers NVIDIA; explicit selection applies on next start.", fTiny_, pal::Text3);
     y += Dp(lay::OutputH + lay::Gap);
 
     // ---- FRAME GENERATION ----
@@ -710,6 +743,16 @@ void MainWindow::SetSliderFromX(int hit, int x) {
 
 // --------------------------------------------------------------- data glue --
 void MainWindow::SyncComboSelections() {
+    int gpuSelection = 0; // automatic
+    if (ui_.gpuAdapterLuid != 0) {
+        for (size_t i = 0; i < gpuAdapters_.size(); ++i) {
+            if (gpuAdapters_[i].luid == ui_.gpuAdapterLuid) {
+                gpuSelection = static_cast<int>(i + 1);
+                break;
+            }
+        }
+    }
+    ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_GPU), gpuSelection);
     ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_FGMODE), int(ui_.fgMode));
     ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_QUAL), int(ui_.fgQuality));
     SetDlgItemInt(hwnd_, IDC_FPS_CAP, UINT(std::max(0, ui_.fpsCap)), FALSE);
@@ -717,8 +760,11 @@ void MainWindow::SyncComboSelections() {
 
 void MainWindow::CollectSettings(Settings& s) const {
     s = ui_;
+    const int gpu = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_GPU));
     const int m = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_FGMODE));
     const int q = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_QUAL));
+    s.gpuAdapterLuid = (gpu > 0 && static_cast<size_t>(gpu - 1) < gpuAdapters_.size())
+        ? gpuAdapters_[static_cast<size_t>(gpu - 1)].luid : 0;
     if (m >= 0) s.fgMode = FgMode(m);
     if (q >= 0) s.fgQuality = FgQuality(q);
     s.fpsCap = int(GetDlgItemInt(hwnd_, IDC_FPS_CAP, nullptr, FALSE));
@@ -730,6 +776,33 @@ void MainWindow::ApplySettingsLive() {
     Settings s;
     CollectSettings(s);
     if (Engine::I().Running()) Engine::I().ApplySettings(s);
+}
+
+void MainWindow::RefreshGpuList() {
+    HWND combo = GetDlgItem(hwnd_, IDC_GPU);
+    if (!combo) return;
+    gpuAdapters_ = Device::EnumerateAdapters();
+    ComboBox_ResetContent(combo);
+    ComboBox_AddString(combo, L"Automatic (prefer NVIDIA discrete GPU)");
+    for (const auto& adapter : gpuAdapters_) {
+        std::wstring label = adapter.name;
+        if (adapter.dedicatedVideoMemory >= (512ull << 20)) {
+            const uint64_t gb = (adapter.dedicatedVideoMemory + (512ull << 20)) >> 30;
+            label += L"  (" + std::to_wstring(gb) + L" GB VRAM)";
+        } else {
+            label += L"  (integrated/shared memory)";
+        }
+        ComboBox_AddString(combo, label.c_str());
+    }
+    ComboBox_SetCurSel(combo, 0);
+    if (gpuAdapters_.empty()) {
+        LOGW("No hardware DXGI adapters were enumerated; automatic selection will use the system default");
+    } else {
+        LOGI("Enumerated %zu hardware GPU adapter(s)", gpuAdapters_.size());
+        for (const auto& adapter : gpuAdapters_)
+            LOGI("GPU option: %ls (LUID 0x%016llX, vendor 0x%04X)", adapter.name.c_str(),
+                 static_cast<unsigned long long>(adapter.luid), adapter.vendorId);
+    }
 }
 
 void MainWindow::RefreshTargetList() {
@@ -859,6 +932,7 @@ void MainWindow::StopEngine() {
 
 void MainWindow::UpdateStatus() {
     running_ = Engine::I().Running();
+    if (HWND gpu = GetDlgItem(hwnd_, IDC_GPU)) EnableWindow(gpu, running_ ? FALSE : TRUE);
     if (countdown_ > 0) {
         statusText_ = L"Starting in " + std::to_wstring(countdown_)
                     + L" \x2014 focus the game window (click SCALE to cancel)";

@@ -11,10 +11,11 @@ enum class FgQuality { Performance, Balanced, Quality };
 struct Settings {
     FgMode     fgMode     = FgMode::X2;   // FG is the primary feature; x2 is the default
     FgQuality  fgQuality  = FgQuality::Balanced;
-    bool       predictive = false;        // extrapolate motion to t<=1.5 (lower latency)
+    bool       predictive = false;        // extrapolate motion for a short interval beyond the newest source frame (lower latency)
     float      artifactSuppression = 0.50f; // 0..1: clamps flow + occlusion strength
     bool       showHud    = true;
     int        fpsCap     = 0;            // 0 = display refresh; else hard present cap
+    uint64_t   gpuAdapterLuid = 0;        // 0 = automatic (prefer discrete NVIDIA)
 
     // Target descriptor (what we capture).
     HWND       targetHwnd = nullptr;
