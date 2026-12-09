@@ -312,7 +312,14 @@ bool Presenter::Present(ID3D11Texture2D* frame, bool vsync, const HudState* hudS
         ctx->OMSetRenderTargets(0, nullptr, nullptr);
     }
 
+    // HUD Drawing BEFORE Present (but after main render)
+    // This allows GPU to process while CPU waits for Present
     if (hud_ && hudState) hud_->Draw(backbuf_.Get(), *hudState);
+
+    // Flush commands before Present to avoid GPU stalls
+    // Use immediate context flush with minimal synchronization
+    ctx->Flush();
+
     UINT syncInterval = vsync ? 1u : 0u;
     UINT presentFlags = 0;
     if (!vsync) {
@@ -328,6 +335,8 @@ bool Presenter::Present(ID3D11Texture2D* frame, bool vsync, const HudState* hudS
             }
         }
     }
+
+    // Present with minimal stalling: use non-blocking flags when possible
     const HRESULT hr = swap_->Present(syncInterval, presentFlags);
     if (FAILED(hr)) {
         LOGE("Swapchain Present failed 0x%08lX", (unsigned long)hr);
