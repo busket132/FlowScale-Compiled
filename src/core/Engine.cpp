@@ -218,9 +218,10 @@ void Engine::PresentLoop(std::stop_token st) {
         bool generated = false;
     };
 
-    constexpr size_t kMaxOutputQueue = 16;  // Increased from 8 to handle higher refresh rates (120Hz+)
+    constexpr size_t kMaxOutputQueue = 16;  // Safety cap; the playout target is smaller.
+    constexpr size_t kOutputQueueTarget = 2; // Two output intervals of jitter headroom.
     constexpr size_t kMaxOutputSlots = 10;
-    constexpr double kMinPlayoutDelay = 0.020;  // Increased from 0.008 to 0.020 (20ms minimum buffer for GPU work)
+    constexpr double kMinPlayoutDelay = 0.020;
     constexpr double kMaxPlayoutDelay = 0.120;
 
     std::vector<OutputSlot> slots;
@@ -229,6 +230,8 @@ void Engine::PresentLoop(std::stop_token st) {
     double sourceIntervalEma = 1.0 / 60.0;
     bool haveSourceIntervalEstimate = false;
     double playoutDelay = kMinPlayoutDelay;
+    bool havePlayoutDelayEstimate = false;
+    double lastOutputEndpointPts = 0.0;
     double lastPresentTime = 0.0;
     double lastStatUpdate = Timer::Now();
 
@@ -362,7 +365,8 @@ void Engine::PresentLoop(std::stop_token st) {
     };
 
     try {
-        LOGI("Playout queue initialized: max=%u, monitor=%.2f Hz, mode=%s",
+        LOGI("Playout queue initialized: target=%u, max=%u, monitor=%.2f Hz, mode=%s",
+             static_cast<unsigned>(kOutputQueueTarget),
              static_cast<unsigned>(kMaxOutputQueue), presenter_.RefreshRateHz(),
              CurrentSettings().presentMode == PresentMode::VSync ? "VSync" :
              CurrentSettings().presentMode == PresentMode::Default ? "Default" : "Immediate/Tearing");
@@ -387,6 +391,8 @@ void Engine::PresentLoop(std::stop_token st) {
                 lastSourceTime = 0.0;
                 haveSourceIntervalEstimate = false;
                 startupQueued = false;
+                lastOutputEndpointPts = 0.0;
+                havePlayoutDelayEstimate = false;
                 activeFgMode = s.fgMode;
                 LOGI("FG mode changed; playout/history flushed");
             }
@@ -418,24 +424,39 @@ void Engine::PresentLoop(std::stop_token st) {
                     if (!haveSourceIntervalEstimate) {
                         sourceIntervalEma = delta;
                         haveSourceIntervalEstimate = true;
-                    } else if (delta < sourceIntervalEma) {
-                        // React quickly when the source speeds up so the playout
-                        // delay tracks the current source cadence.
-                        sourceIntervalEma = sourceIntervalEma * 0.35 + delta * 0.65;
                     } else {
-                        sourceIntervalEma = sourceIntervalEma * 0.85 + delta * 0.15;
+                        // Reject one-frame capture spikes, then let the output
+                        // clock follow sustained source-rate changes gradually.
+                        const double boundedDelta = std::clamp(
+                            delta, sourceIntervalEma * 0.70, sourceIntervalEma * 1.30);
+                        sourceIntervalEma = sourceIntervalEma * 0.85 + boundedDelta * 0.15;
                     }
                 }
 
                 const int configuredFactor = FrameFactor(s.fgMode);
                 const int factor = configuredFactor;
+                const int outputFactor = (s.fgMode != FgMode::Off && s.predictive)
+                    ? factor + 1 : factor;
+                const double outputInterval = sourceIntervalEma /
+                    static_cast<double>(std::max(1, outputFactor));
 
                 if (validSourceDelta) {
-                    playoutDelay = RecommendedPlayoutDelay(
-                        sourceIntervalEma, factor,
+                    const double requiredDelay = RecommendedPlayoutDelay(
+                        sourceIntervalEma, outputFactor,
                         frameGen_.FlowGpuMs(), frameGen_.BlendGpuMs(),
                         presenter_.RefreshRateHz(),
                         kMinPlayoutDelay, kMaxPlayoutDelay);
+                    const double queueHeadroom =
+                        outputInterval * static_cast<double>(kOutputQueueTarget);
+                    const double targetDelay = std::clamp(
+                        requiredDelay + queueHeadroom,
+                        kMinPlayoutDelay, kMaxPlayoutDelay);
+                    if (!havePlayoutDelayEstimate) {
+                        playoutDelay = targetDelay;
+                        havePlayoutDelayEstimate = true;
+                    } else {
+                        playoutDelay += (targetDelay - playoutDelay) * 0.10;
+                    }
                 }
 
                 if (discontinuity) {
@@ -443,6 +464,8 @@ void Engine::PresentLoop(std::stop_token st) {
                     flushOutput();
                     haveSourceIntervalEstimate = false;
                     startupQueued = false;
+                    lastOutputEndpointPts = 0.0;
+                    havePlayoutDelayEstimate = false;
                     LOGW("Capture discontinuity %.1f ms; reset temporal and output queues",
                          delta * 1000.0);
                 }
@@ -476,30 +499,35 @@ void Engine::PresentLoop(std::stop_token st) {
                     discontinuity || !startupQueued || factor <= 1) {
                     // This is a standalone source frame (startup, FG-off, or
                     // discontinuity), not an interpolation segment.
-                    queueOutput(currentEndpoint, captureTime + playoutDelay,
-                                captureTime, false);
+                    double endpointPts = captureTime + playoutDelay;
+                    if (validSourceDelta && startupQueued && !discontinuity &&
+                        lastOutputEndpointPts > 0.0) {
+                        endpointPts = lastOutputEndpointPts + sourceIntervalEma;
+                    }
+                    queueOutput(currentEndpoint, endpointPts, captureTime, false);
+                    lastOutputEndpointPts = endpointPts;
                     startupQueued = true;
                 } else {
-                    for (int slot = 1; slot < factor; ++slot) {
-                        const double t = double(slot) / double(factor);
-                        const double pts = FrameSlotTimestamp(
-                            previousSourceTime, captureTime, slot, factor, playoutDelay);
+                    // Advance a phase-smoothed output clock. Each source interval
+                    // contributes exactly outputFactor evenly spaced presents,
+                    // regardless of small WGC arrival-time jitter.
+                    const double startPts = lastOutputEndpointPts > 0.0
+                        ? lastOutputEndpointPts
+                        : previousSourceTime + playoutDelay;
+                    for (int slot = 1; slot < outputFactor; ++slot) {
+                        const double t = double(slot) / double(outputFactor);
+                        const double pts = startPts + outputInterval * double(slot);
                         if (queueGenerated(t, pts, captureTime) && !firstGeneratedLogged) {
-                            LOGI("FrameGen generated first midpoint (factor=%d, t=%.3f)",
-                                 factor, t);
+                            LOGI("FrameGen generated first paced sample (factor=%d, t=%.3f)",
+                                 outputFactor, t);
                             firstGeneratedLogged = true;
                         }
                     }
 
-                    queueOutput(currentEndpoint,
-                                FrameSlotTimestamp(previousSourceTime, captureTime, factor, factor, playoutDelay),
-                                captureTime, false);
-
-                    if (s.predictive) {
-                        queueGenerated(1.04,
-                            captureTime + delta * 0.04 + playoutDelay,
-                            captureTime);
-                    }
+                    const double endpointPts =
+                        startPts + outputInterval * double(outputFactor);
+                    queueOutput(currentEndpoint, endpointPts, captureTime, false);
+                    lastOutputEndpointPts = endpointPts;
                 }
 
                 lastSourceTime = captureTime;
@@ -530,10 +558,11 @@ void Engine::PresentLoop(std::stop_token st) {
                 if (s.fgMode == FgMode::Off) {
                     hud.fgLabel = L"OFF";
                 } else {
-                    hud.fgLabel = L"x" + std::to_wstring(FrameFactor(s.fgMode));
+                    const int hudFactor = FrameFactor(s.fgMode) + (s.predictive ? 1 : 0);
+                    hud.fgLabel = L"x" + std::to_wstring(hudFactor);
                 }
                 hud.outputQueueDepth = static_cast<float>(output.size());
-                hud.outputQueueTarget = static_cast<float>(kMaxOutputQueue);
+                hud.outputQueueTarget = static_cast<float>(kOutputQueueTarget);
                 if (wgcStats)
                     hud.captureQueueDepth = static_cast<float>(wgcStats->PendingCount());
 

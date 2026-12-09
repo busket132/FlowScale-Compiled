@@ -28,7 +28,7 @@ inline double RecommendedPlayoutDelay(double sourceInterval, int factor,
                                       double refreshHz,
                                       double minDelay = 0.008,
                                       double maxDelay = 0.120) {
-    const int safeFactor = std::clamp(factor, 1, 4);
+    const int safeFactor = std::clamp(factor, 1, 5);
     const double interval = std::isfinite(sourceInterval)
         ? std::clamp(sourceInterval, 0.0, 0.250) : 0.0;
     const double flow = std::isfinite(flowGpuMs)

@@ -42,7 +42,7 @@ struct HudState {
     float captureQueueDepth = 0; // current WGC queue occupancy (0..2)
     float outputQueueDepth = 0;   // ready playout frames waiting for presentation
     float outputQueueDroppedFps = 0; // stale output frames dropped per second
-    float outputQueueTarget = 1;  // internal bounded playout queue capacity
+    float outputQueueTarget = 2;  // desired ready-frame headroom, not the queue capacity
     float latencyP50 = 0;   // capture->present ms
     float latencyP95 = 0;
     float flowGpuMs = 0;    // coarse flow + luma pyramid GPU time (EMA)

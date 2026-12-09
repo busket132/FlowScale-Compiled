@@ -713,7 +713,7 @@ void MainWindow::PaintMain() {
         DrawSlider(geo_.slArt, ui_.artifactSuppression, hover_ == HIT_SL_ART || drag_ == HIT_SL_ART);
 
         Txt({ mx + Dp(lay::PanelPad), p + Dp(142), geo_.swPred.left - Dp(8), p + Dp(164) },
-            L"Predictive extrapolation (experimental)", fLabel_, pal::Text2);
+            L"Extra frame (effective factor +1)", fLabel_, pal::Text2);
         DrawSwitch(geo_.swPred, ui_.predictive, hover_ == HIT_SW_PRED);
     }
     y += Dp(lay::FgH + lay::Gap);

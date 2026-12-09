@@ -15,7 +15,7 @@ struct Settings {
     // Default mode uses Present(0, 0), matching Lossless Scaling's sync default.
     // ImmediateTearing remains a separate explicit opt-in.
     PresentMode presentMode = PresentMode::Default;
-    bool       predictive = false;        // extrapolate motion for a short interval beyond the newest source frame (lower latency)
+    bool       predictive = false;        // adds one evenly spaced generated frame per source interval
     float      artifactSuppression = 0.50f; // 0..1: clamps flow + occlusion strength
     bool       showHud    = true;
     int        fpsCap     = 0;            // 0 = display refresh; else hard present cap
