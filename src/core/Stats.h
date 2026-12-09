@@ -1,39 +1,96 @@
-// FlowScale — user settings model + JSON persistence.
+// FlowScale — live statistics + HUD presentation state.
 #pragma once
+#include <atomic>
+#include <array>
+#include <cmath>
 #include <string>
-#include "util/Common.h"
+#include <mutex>
+#include <vector>
 
 namespace fs {
 
-enum class FgMode    { Off, X2, X3, X4 };
-enum class FgQuality { Performance, Balanced, Quality };
-enum class PresentMode { VSync, ImmediateTearing };
+// Fixed-capacity ring of samples in seconds, with percentile queries.
+class MetricRing {
+public:
+    explicit MetricRing(size_t capacity = 240) : buf_(capacity) {}
 
-struct Settings {
-    FgMode     fgMode     = FgMode::X2;   // FG is the primary feature; x2 is the default
-    FgQuality  fgQuality  = FgQuality::Balanced;
-    // ImmediateTearing presents without waiting for VBlank. On a VRR display
-    // this enables variable-refresh presentation; on fixed-refresh displays
-    // visible tearing is possible. DXGI capability is checked at runtime.
-    PresentMode presentMode = PresentMode::ImmediateTearing;
-    bool       predictive = false;        // extrapolate motion for a short interval beyond the newest source frame (lower latency)
-    float      artifactSuppression = 0.50f; // 0..1: clamps flow + occlusion strength
-    bool       showHud    = true;
-    int        fpsCap     = 0;            // 0 = display refresh; else hard present cap
-    uint64_t   gpuAdapterLuid = 0;        // 0 = automatic (prefer discrete NVIDIA)
+    void Push(double v) {
+        buf_[head_] = v;
+        head_ = (head_ + 1) % buf_.size();
+        if (count_ < buf_.size()) ++count_;
+    }
+    void Clear() { head_ = 0; count_ = 0; }
+    size_t Count() const { return count_; }
 
-    // Target descriptor (what we capture).
-    HWND       targetHwnd = nullptr;
-    std::wstring targetTitle;
-    std::wstring targetExe;
+    // Percentile in 0..1 over the current window (approximate: partial sort copy).
+    double Percentile(double p) const;
+    double Mean() const;
 
-    // ---- serialization (nlohmann-based, implemented in Settings.cpp) ----
-    std::string ToJson() const;
-    void        FromJson(const std::string& text);
+private:
+    std::vector<double> buf_;
+    size_t head_ = 0, count_ = 0;
+};
 
-    // ---- conversions for the UI layer ----
-    static const wchar_t* FgModeName(FgMode m);
-    static const wchar_t* FgQualityName(FgQuality q);
+// Snapshot the present thread pushes to the UI/HUD once per interval.
+struct HudState {
+    float srcFps = 0;       // frames delivered by capture backend per second
+    float consumedFps = 0;  // capture frames actually consumed by the present thread
+    float droppedFps = 0;   // capture frames discarded by bounded queue per second
+    float outFps = 0;       // successful swapchain Present submissions per second
+    float genFps = 0;       // generated frames successfully submitted per second
+    float repeatFps = 0;    // successful submissions that repeat the prior image
+    float captureQueueDepth = 0; // current WGC queue occupancy (0..2)
+    float outputQueueTarget = 1;  // DXGI frame-latency target
+    float latencyP50 = 0;   // capture->present ms
+    float latencyP95 = 0;
+    bool  neuralActive = false;
+    std::wstring fgLabel = L"Off";
+    std::wstring status = L"Stopped";
+};
+
+class Stats {
+public:
+    // Present-thread side --------------------------------------------------
+    void OnSourceFrame(double arrivalTime)      { std::lock_guard<std::mutex> g(ringMtx_); srcArrivals_.Push(arrivalTime); }
+    void OnPresent(double submitTime)           { std::lock_guard<std::mutex> g(ringMtx_); presents_.Push(submitTime); }
+    void OnFrameLatency(double seconds)         { std::lock_guard<std::mutex> g(ringMtx_); latency_.Push(seconds); }
+
+    // Clears every counter (new session). Atomic members make Stats
+    // non-copy-assignable, so reset in place instead of `stats = Stats{}`.
+    void Reset() {
+        {
+            std::lock_guard<std::mutex> g(ringMtx_);
+            srcArrivals_.Clear();
+            presents_.Clear();
+            latency_.Clear();
+        }
+        srcFps_.store(0.f, std::memory_order_relaxed);
+        outFps_.store(0.f, std::memory_order_relaxed);
+        genFps_.store(0.f, std::memory_order_relaxed);
+        consumedFps_.store(0.f, std::memory_order_relaxed);
+        droppedFps_.store(0.f, std::memory_order_relaxed);
+        repeatFps_.store(0.f, std::memory_order_relaxed);
+        captureQueueDepth_.store(0.f, std::memory_order_relaxed);
+    }
+
+    // One-second rolling-window rates supplied by the present thread.
+    void SetSrcFps(float fps)  { srcFps_.store(fps, std::memory_order_relaxed); }
+    void SetOutFps(float fps)  { outFps_.store(fps, std::memory_order_relaxed); }
+    void SetGenFps(float fps)  { genFps_.store(fps, std::memory_order_relaxed); }
+    void SetConsumedFps(float fps) { consumedFps_.store(fps, std::memory_order_relaxed); }
+    void SetDroppedFps(float fps)  { droppedFps_.store(fps, std::memory_order_relaxed); }
+    void SetRepeatFps(float fps)   { repeatFps_.store(fps, std::memory_order_relaxed); }
+    void SetCaptureQueueDepth(float depth) { captureQueueDepth_.store(depth, std::memory_order_relaxed); }
+
+    // Reader side (UI/HUD) --------------------------------------------------
+    HudState Snapshot() const;
+
+private:
+    mutable std::mutex ringMtx_;
+    MetricRing srcArrivals_{ 240 }, presents_{ 240 }, latency_{ 240 };
+    std::atomic<float> srcFps_{ 0 }, outFps_{ 0 }, genFps_{ 0 };
+    std::atomic<float> consumedFps_{ 0 }, droppedFps_{ 0 };
+    std::atomic<float> repeatFps_{ 0 }, captureQueueDepth_{ 0 };
 };
 
 } // namespace fs
