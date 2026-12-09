@@ -76,15 +76,17 @@ void Hud::Draw(ID3D11Texture2D* target, const HudState& s) {
     ctx_->BeginDraw();
 
     // Translucent rounded pill, LS-style: two stat blocks (BASE / GENERATED)
-    // plus a small summary line. Drawn every frame onto the presented frame.
-    const D2D1_ROUNDED_RECT pill = { { 8.f, 8.f, 438.f, 106.f }, 12.f, 12.f };
+    // plus three compact diagnostic lines. Drawn onto the presented frame.
+    const D2D1_ROUNDED_RECT pill = { { 8.f, 8.f, 438.f, 136.f }, 12.f, 12.f };
     ctx_->FillRoundedRectangle(pill, brushBg_.Get());
 
     const D2D1_RECT_F rBaseLbl = { 26.f, 20.f, 160.f, 36.f };
     const D2D1_RECT_F rBaseVal = { 26.f, 36.f, 170.f, 76.f };
     const D2D1_RECT_F rGenLbl  = { 190.f, 20.f, 420.f, 36.f };
     const D2D1_RECT_F rGenVal  = { 190.f, 36.f, 420.f, 76.f };
-    const D2D1_RECT_F rSub     = { 26.f, 76.f, 420.f, 96.f };
+    const D2D1_RECT_F rSub1 = { 26.f, 78.f, 420.f, 94.f };
+    const D2D1_RECT_F rSub2 = { 26.f, 94.f, 420.f, 110.f };
+    const D2D1_RECT_F rSub3 = { 26.f, 110.f, 420.f, 126.f };
 
     ctx_->DrawTextW(L"CAPTURE", 7, fmtTiny_.Get(), rBaseLbl, brushLabel_.Get());
     wchar_t num[32];
@@ -99,15 +101,17 @@ void Hud::Draw(ID3D11Texture2D* target, const HudState& s) {
         ctx_->DrawTextW(L"OFF", 3, fmtBig_.Get(), rGenVal, brushLabel_.Get());
     }
 
-    wchar_t sub1[160], sub2[192];
+    wchar_t sub1[128], sub2[128], sub3[96];
     const float newFps = std::max(0.0f, s.outFps - s.repeatFps);
     swprintf_s(sub1, L"used %.0f   qdrop %.0f/s   out %.0f/s",
                double(s.consumedFps), double(s.droppedFps), double(s.outFps));
-    swprintf_s(sub2, L"new %.0f/s   hold %.0f/s   capQ %.0f/2   outQ max %.0f   p95 %.1f ms",
-               double(newFps), double(s.repeatFps), double(s.captureQueueDepth),
+    swprintf_s(sub2, L"new %.0f/s   hold %.0f/s   capQ %.0f/2",
+               double(newFps), double(s.repeatFps), double(s.captureQueueDepth));
+    swprintf_s(sub3, L"outQ target %.0f   p95 %.1f ms",
                double(s.outputQueueTarget), double(s.latencyP95));
     ctx_->DrawTextW(sub1, UINT32(wcslen(sub1)), fmtSmall_.Get(), rSub1, brushLabel_.Get());
     ctx_->DrawTextW(sub2, UINT32(wcslen(sub2)), fmtSmall_.Get(), rSub2, brushLabel_.Get());
+    ctx_->DrawTextW(sub3, UINT32(wcslen(sub3)), fmtSmall_.Get(), rSub3, brushLabel_.Get());
 
     ctx_->EndDraw();
     ctx_->SetTarget(nullptr);
