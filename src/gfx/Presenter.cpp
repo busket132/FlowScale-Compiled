@@ -316,9 +316,9 @@ bool Presenter::Present(ID3D11Texture2D* frame, bool vsync, const HudState* hudS
     // This allows GPU to process while CPU waits for Present
     if (hud_ && hudState) hud_->Draw(backbuf_.Get(), *hudState);
 
-    // Flush commands before Present to avoid GPU stalls
-    // Use immediate context flush with minimal synchronization
-    ctx->Flush();
+    // NOTE: Do NOT flush here! Flush blocks CPU waiting for GPU.
+    // Let D3D11 manage the command queue internally.
+    // ctx->Flush();  ← REMOVED: was causing CPU stalls
 
     UINT syncInterval = vsync ? 1u : 0u;
     UINT presentFlags = 0;
