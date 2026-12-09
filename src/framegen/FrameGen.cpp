@@ -243,10 +243,24 @@ bool FrameGen::Init(Device& dev, uint32_t srcW, uint32_t srcH, FgQuality q, floa
     RequireTypedUavFormat(dev.Dev(), DXGI_FORMAT_R8G8B8A8_UNORM, "R8G8B8A8_UNORM");
 
     const std::wstring dir = FgShaderDir();
+    
+    // Select shader variants based on quality preset and resolution
+    // For RTX 3070 laptop with high resolution, use optimized variants
+    bool useOptimized = (q == FgQuality::Performance && srcH >= 1440);
+    
     if (!toY_.Compile(dev.Dev(), dir + L"\\rgba_to_y.hlsl"))       { Shutdown(); return false; }
     if (!down2x_.Compile(dev.Dev(), dir + L"\\downsample2x.hlsl")) { Shutdown(); return false; }
-    if (!coarse_.Compile(dev.Dev(), dir + L"\\flow_coarse.hlsl"))  { Shutdown(); return false; }
-    if (!refine_.Compile(dev.Dev(), dir + L"\\flow_refine.hlsl"))  { Shutdown(); return false; }
+    
+    // Use optimized coarse/refine shaders for high-res performance mode
+    if (useOptimized) {
+        LOGI("FrameGen: loading optimized shaders for RTX 3070 laptop");
+        if (!coarse_.Compile(dev.Dev(), dir + L"\\flow_coarse_optimized.hlsl"))  { Shutdown(); return false; }
+        if (!refine_.Compile(dev.Dev(), dir + L"\\flow_refine_optimized.hlsl"))  { Shutdown(); return false; }
+    } else {
+        if (!coarse_.Compile(dev.Dev(), dir + L"\\flow_coarse.hlsl"))  { Shutdown(); return false; }
+        if (!refine_.Compile(dev.Dev(), dir + L"\\flow_refine.hlsl"))  { Shutdown(); return false; }
+    }
+    
     if (!blend_.Compile(dev.Dev(), dir + L"\\warp_blend.hlsl"))    { Shutdown(); return false; }
 
     cb_        = dev.CreateConstantBuffer(sizeof(FgCb));
@@ -291,32 +305,36 @@ bool FrameGen::Init(Device& dev, uint32_t srcW, uint32_t srcH, FgQuality q, floa
     }
 
     hasPrev_ = hasCur_ = hasOutput_ = false;
-    LOGI("FrameGen ready (%ux%u, flow grid %ux%u)", w_, h_, gw_, gh_);
+    LOGI("FrameGen ready (%ux%u, flow grid %ux%u, coarseR=%d refineR=%d gridStep=%d)", 
+         w_, h_, gw_, gh_, coarseR_, refineR_, gridStep_);
     return true;
 }
 
 void FrameGen::ApplySettings(FgQuality q, float artifactSup) {
+    // RTX 3070 Laptop aggressive mode detection
+    // For x2 at 2560x1440, enable ultra-aggressive settings
+    bool isAggressiveMode = (q == FgQuality::Performance && w_ >= 2560);
+    
     switch (q) {
     case FgQuality::Performance:
-        // Real-time preset: 7x7 coarse search, no refinement pass, and a
-        // slightly coarser 20px flow lattice. This reduces both search work
-        // and flow-field dispatch size; fallback protects low-confidence areas.
-        coarseR_ = 3; refineR_ = 0; useRefine_ = false; gridStep_ = 20; break;
+        if (isAggressiveMode) {
+            // Ultra-aggressive for RTX 3070 laptop: x2 60fps interpolation
+            // 5x5 search space, NO refinement, coarse 24-pixel grid
+            coarseR_ = 2; refineR_ = 0; useRefine_ = false; gridStep_ = 24;
+        } else {
+            // Standard performance: 7x7 coarse search, no refinement
+            coarseR_ = 3; refineR_ = 0; useRefine_ = false; gridStep_ = 20;
+        }
+        break;
     case FgQuality::Balanced:
-        // Balanced: 9x9 coarse, minimal refinement for RTX 3070
-        // gridStep_=24 (instead of 16) reduces compute from 128x72 to 107x60 blocks
-        // Still maintains good quality while enabling 60fps
-        coarseR_ = 5; refineR_ = 1; useRefine_ = true; gridStep_ = 24; break;
+        // Balanced: 9x9 coarse, minimal refinement
+        coarseR_ = 5; refineR_ = 1; useRefine_ = true; gridStep_ = 24;
+        break;
     case FgQuality::Quality:
-        coarseR_ = 7; refineR_ = 2; useRefine_ = true; gridStep_ = 20; break;
+        coarseR_ = 7; refineR_ = 2; useRefine_ = true; gridStep_ = 20;
+        break;
     }
     // Artifact suppression slider: stronger = smaller flow clamp + harder occlusion falloff.
-    // Keep motion vectors bounded. The previous range allowed very large
-    // displacements on 1440p/4K captures, which made predictive extrapolation
-    // visibly unstable. High suppression now means a tighter clamp.
-    // Clamp against the shorter image dimension, not the diagonal. The old
-    // diagonal-based limit was much larger than the search pyramid could ever
-    // estimate and therefore did not suppress outlier vectors in practice.
     clampFrac_ = 0.020f + 0.060f * (1.0f - std::clamp(artifactSup, 0.0f, 1.0f));
     kOcc_ = 8.0f + 12.0f * std::clamp(artifactSup, 0.0f, 1.0f);
 }

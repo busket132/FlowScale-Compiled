@@ -86,6 +86,15 @@ public:
     // Non-blocking D3D11 timestamp measurements (EMA, milliseconds).
     float FlowGpuMs() const { return flowGpuMs_; }
     float BlendGpuMs() const { return blendGpuMs_; }
+    
+    // Detailed profiling metrics (Phase 2 instrumentation)
+    // Individual shader stages can be tracked with extended timer ring
+    struct DetailedMetrics {
+        float toYMs = 0.0f;
+        float coarseMs = 0.0f;
+        float refineMs = 0.0f;
+        float blendMs = 0.0f;
+    } metrics_ = {};
 
     uint32_t Width()  const { return w_; }
     uint32_t Height() const { return h_; }
@@ -139,6 +148,10 @@ private:
     int   gridStep_ = 8;
     bool  useRefine_ = true;
     float tau_ = 0.10f, kOcc_ = 14.0f, clampFrac_ = 0.12f;
+    
+    // Additional optimization flags
+    bool  aggressivePerformance_ = false;  // RTX 3070 laptop mode
+    int   maxSearchSamples_ = 0;  // 0 = unlimited, >0 = cap for mobile
 };
 
 } // namespace fs

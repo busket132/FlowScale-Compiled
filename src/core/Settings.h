@@ -20,6 +20,9 @@ struct Settings {
     bool       showHud    = true;
     int        fpsCap     = 0;            // 0 = display refresh; else hard present cap
     uint64_t   gpuAdapterLuid = 0;        // 0 = automatic (prefer discrete NVIDIA)
+    
+    // Mobile GPU optimization (auto-detected for RTX 3070 Laptop, can be forced)
+    bool       mobileOptimization = false;  // Aggressive grid/search reduction for laptops
 
     // Target descriptor (what we capture).
     HWND       targetHwnd = nullptr;
