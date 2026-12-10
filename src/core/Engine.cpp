@@ -227,6 +227,7 @@ void Engine::PresentLoop(std::stop_token st) {
 
     std::vector<OutputSlot> slots;
     std::deque<QueuedOutput> output;
+    std::deque<double> sourceIntervalSamples;
     double lastSourceTime = 0.0;
     double sourceIntervalEma = 1.0 / 60.0;
     bool haveSourceIntervalEstimate = false;
@@ -402,6 +403,7 @@ void Engine::PresentLoop(std::stop_token st) {
                 firstGeneratedLogged = false;
                 lastSourceTime = 0.0;
                 haveSourceIntervalEstimate = false;
+                sourceIntervalSamples.clear();
                 startupQueued = false;
                 lastOutputEndpointPts = 0.0;
                 havePlayoutDelayEstimate = false;
@@ -433,14 +435,21 @@ void Engine::PresentLoop(std::stop_token st) {
 
                 const bool validSourceDelta = delta > 0.001 && delta < 0.250;
                 if (validSourceDelta) {
+                    sourceIntervalSamples.push_back(delta);
+                    while (sourceIntervalSamples.size() > 3)
+                        sourceIntervalSamples.pop_front();
+                    std::vector<double> orderedIntervals(
+                        sourceIntervalSamples.begin(), sourceIntervalSamples.end());
+                    std::sort(orderedIntervals.begin(), orderedIntervals.end());
+                    const double robustDelta = orderedIntervals[orderedIntervals.size() / 2];
                     if (!haveSourceIntervalEstimate) {
-                        sourceIntervalEma = delta;
+                        sourceIntervalEma = robustDelta;
                         haveSourceIntervalEstimate = true;
                     } else {
-                        // Reject one-frame capture spikes, then let the output
-                        // clock follow sustained source-rate changes gradually.
+                        // Median-of-three rejects isolated capture jitter while
+                        // the EMA follows sustained source-rate changes quickly.
                         const double boundedDelta = std::clamp(
-                            delta, sourceIntervalEma * 0.50, sourceIntervalEma * 1.50);
+                            robustDelta, sourceIntervalEma * 0.50, sourceIntervalEma * 1.50);
                         sourceIntervalEma = sourceIntervalEma * 0.70 + boundedDelta * 0.30;
                     }
                 }
@@ -461,8 +470,11 @@ void Engine::PresentLoop(std::stop_token st) {
                         frameGen_.FlowGpuMs(), frameGen_.BlendGpuMs(),
                         presenter_.RefreshRateHz(),
                         kMinPlayoutDelay, kMaxPlayoutDelay);
+                    // Retain one output interval of pacing lead. This gives
+                    // capture jitter room without restoring the former two-
+                    // interval latency penalty.
                     const double targetDelay = std::clamp(
-                        requiredDelay,
+                        requiredDelay + outputInterval,
                         kMinPlayoutDelay, kMaxPlayoutDelay);
                     if (!havePlayoutDelayEstimate) {
                         playoutDelay = targetDelay;
@@ -476,6 +488,7 @@ void Engine::PresentLoop(std::stop_token st) {
                     frameGen_.ResetHistory();
                     flushOutput();
                     haveSourceIntervalEstimate = false;
+                    sourceIntervalSamples.clear();
                     startupQueued = false;
                     lastOutputEndpointPts = 0.0;
                     havePlayoutDelayEstimate = false;
@@ -520,7 +533,7 @@ void Engine::PresentLoop(std::stop_token st) {
                         const double phaseError = captureTime + playoutDelay - predictedEndpoint;
                         const double maxCorrection = sourceIntervalEma * 0.50;
                         endpointPts = predictedEndpoint + std::clamp(
-                            phaseError * 0.35, -maxCorrection, maxCorrection);
+                            phaseError * 0.15, -maxCorrection, maxCorrection);
                     }
                     queueOutput(currentEndpoint, endpointPts, captureTime, false);
                     lastOutputEndpointPts = endpointPts;
@@ -535,11 +548,11 @@ void Engine::PresentLoop(std::stop_token st) {
                         : previousSourceTime + playoutDelay;
                     const double predictedEndpoint = startPts + sourceIntervalEma;
                     const double phaseError = captureTime + playoutDelay - predictedEndpoint;
-                    const double maxCorrection = sourceIntervalEma * 0.35;
+                    const double maxCorrection = sourceIntervalEma * 0.50;
                     const double endpointPts = std::max(
                         startPts + outputInterval,
                         predictedEndpoint + std::clamp(
-                            phaseError * 0.35, -maxCorrection, maxCorrection));
+                            phaseError * 0.15, -maxCorrection, maxCorrection));
                     const double pacedInterval = (endpointPts - startPts) /
                         static_cast<double>(outputFactor);
                     for (int slot = 1; slot < outputFactor; ++slot) {
