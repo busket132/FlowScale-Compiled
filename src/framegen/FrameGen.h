@@ -33,7 +33,7 @@ struct FgCb {
     int32_t  searchR;
     int32_t  refineR;
     int32_t  gridStep;
-    float    sharpen;
+    float    artifactSuppression;
 };
 static_assert(sizeof(FgCb) == 48, "cbuffer layout drift");
 
@@ -148,6 +148,7 @@ private:
     int   gridStep_ = 8;
     bool  useRefine_ = true;
     float tau_ = 0.10f, kOcc_ = 14.0f, clampFrac_ = 0.12f;
+    float artifactSuppression_ = 0.50f;
     
     // Additional optimization flags
     bool  aggressivePerformance_ = false;  // RTX 3070 laptop mode

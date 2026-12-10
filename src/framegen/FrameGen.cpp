@@ -334,9 +334,12 @@ void FrameGen::ApplySettings(FgQuality q, float artifactSup) {
         coarseR_ = 7; refineR_ = 2; useRefine_ = true; gridStep_ = 20;
         break;
     }
-    // Artifact suppression slider: stronger = smaller flow clamp + harder occlusion falloff.
-    clampFrac_ = 0.020f + 0.060f * (1.0f - std::clamp(artifactSup, 0.0f, 1.0f));
-    kOcc_ = 8.0f + 12.0f * std::clamp(artifactSup, 0.0f, 1.0f);
+    // Stronger suppression limits extreme motion and tightens the photometric
+    // occlusion check. Uncertain pixels also move from a crossfade toward the
+    // nearest source sample in the blend shader, reducing double contours.
+    artifactSuppression_ = std::clamp(artifactSup, 0.0f, 1.0f);
+    clampFrac_ = 0.020f + 0.060f * (1.0f - artifactSuppression_);
+    kOcc_ = 8.0f + 12.0f * artifactSuppression_;
 }
 
 void FrameGen::ResetHistory() {
@@ -378,6 +381,7 @@ bool FrameGen::GenerateInto(double t, ID3D11UnorderedAccessView* destinationUav)
     p.tau = tau_;
     p.kOcc = kOcc_;
     p.flowClamp = FlowClampPx();
+    p.artifactSuppression = artifactSuppression_;
     p.gridStep = gridStep_;
     UploadCb(ctx, cb_.Get(), p);
 

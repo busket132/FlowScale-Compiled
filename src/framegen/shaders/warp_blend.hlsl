@@ -20,7 +20,7 @@ cbuffer FgParams : register(b0)
     int searchR;
     int refineR;
     int gridStep;
-    float sharpen;
+    float artifactSuppression;
 }
 
 float Luma(float3 c)
@@ -32,7 +32,10 @@ float3 TemporalFallback(uint2 pixel, float t)
 {
     const float3 a = texPrev.Load(int3(pixel, 0)).rgb;
     const float3 b = texCur.Load(int3(pixel, 0)).rgb;
-    return lerp(a, b, saturate(t));
+    const float3 crossfade = lerp(a, b, saturate(t));
+    const float3 nearest = t < 0.5 ? a : b;
+    const float sharpFallback = smoothstep(0.0, 1.0, saturate(artifactSuppression));
+    return lerp(crossfade, nearest, sharpFallback);
 }
 
 [numthreads(8, 8, 1)]
@@ -83,9 +86,11 @@ void main(uint3 dt : SV_DispatchThreadID)
     // Derive the photometric check from the already-sampled warped colours;
     // this removes two full-resolution luma texture reads per output pixel.
     const float photoScale = max(tau * 2.0, 0.045);
+    // Higher artifact suppression rejects photometrically inconsistent warps
+    // more aggressively. Keep the multiplier explicit to make the direction clear.
     const float occScale = lerp(0.85, 1.35, saturate((kOcc - 8.0) / 12.0));
-    const float photoConfidence = exp(-abs(Luma(cPrev) - Luma(cCur)) /
-                                      photoScale * occScale);
+    const float photoConfidence = exp(-abs(Luma(cPrev) - Luma(cCur)) * occScale /
+                                      photoScale);
     const float predictionConfidence = flowConfidence * photoConfidence;
 
     if (predictionConfidence < 0.20)
