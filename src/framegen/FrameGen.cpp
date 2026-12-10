@@ -542,9 +542,10 @@ void FrameGen::ApplySettings(FgQuality q, float artifactSup) {
         coarseR_ = 7; refineR_ = 2; useRefine_ = true; gridStep_ = 20;
         break;
     }
-    // Keep the cheaper one-way estimate in Performance mode. Balanced and
-    // Quality pay for a reverse field so the blend pass can reject bad matches.
-    const bool bidirectional = q != FgQuality::Performance;
+    // Reserve the reverse field for Quality. It doubles flow estimation work
+    // and adds a full-resolution texture sample to every generated pixel;
+    // Balanced still gets the multiscale forward search and photometric reject.
+    const bool bidirectional = q == FgQuality::Quality;
     if (bidirectional != useBidirectionalFlow_)
         hasReverseFlow_ = false;
     useBidirectionalFlow_ = bidirectional;
