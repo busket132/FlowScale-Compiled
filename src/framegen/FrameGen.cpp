@@ -471,8 +471,10 @@ bool FrameGen::Init(Device& dev, uint32_t srcW, uint32_t srcH, FgQuality q, floa
 
     const std::wstring dir = FgShaderDir();
     
-    // Select shader variants based on quality preset and resolution.
-    bool useOptimized = (q == FgQuality::Performance && srcH >= 1440);
+    // At 1440p, both Performance and Balanced need the cheaper flow shader
+    // path to leave GPU headroom for the captured application. Quality keeps
+    // the full-search shader for the larger motion range.
+    bool useOptimized = (q != FgQuality::Quality && srcH >= 1440);
     
     if (!toY_.Compile(dev.Dev(), dir + L"\\rgba_to_y.hlsl"))       { Shutdown(); return false; }
     if (!down2x_.Compile(dev.Dev(), dir + L"\\downsample2x.hlsl")) { Shutdown(); return false; }
@@ -519,24 +521,27 @@ bool FrameGen::Init(Device& dev, uint32_t srcW, uint32_t srcH, FgQuality q, floa
 void FrameGen::ApplySettings(FgQuality q, float artifactSup) {
     const int previousGridStep = gridStep_;
     const bool previouslyUsedPyramidFlow = usePyramidFlow_;
-    // RTX 3070 Laptop aggressive mode detection
-    // For x2 at 2560x1440, enable ultra-aggressive settings
-    bool isAggressiveMode = (q == FgQuality::Performance && w_ >= 2560);
+    // High-resolution tuning keeps extra motion range in Balanced while
+    // reducing the search cost compared with full-search Quality.
+    const bool isHighResolution = (w_ >= 2560 && h_ >= 1440);
+    const bool isAggressiveMode = (q == FgQuality::Performance && isHighResolution);
     
     switch (q) {
     case FgQuality::Performance:
         if (isAggressiveMode) {
             // High-resolution performance keeps enough motion range to make
             // generated frames visible while using a sparse flow grid.
-            coarseR_ = 4; refineR_ = 1; useRefine_ = true; gridStep_ = 24;
+            coarseR_ = 3; refineR_ = 1; useRefine_ = true; gridStep_ = 24;
         } else {
             // Standard performance: 7x7 coarse search, no refinement
             coarseR_ = 3; refineR_ = 0; useRefine_ = false; gridStep_ = 20;
         }
         break;
     case FgQuality::Balanced:
-        // Balanced: 9x9 coarse, minimal refinement
-        coarseR_ = 5; refineR_ = 1; useRefine_ = true; gridStep_ = 24;
+        // On 1440p, optimized flow searches a 9x9 area (radius 4), between
+        // Performance's 7x7 and full-search Balanced's former 11x11.
+        coarseR_ = isHighResolution ? 4 : 5;
+        refineR_ = 1; useRefine_ = true; gridStep_ = 24;
         break;
     case FgQuality::Quality:
         coarseR_ = 7; refineR_ = 2; useRefine_ = true; gridStep_ = 20;
@@ -559,9 +564,9 @@ void FrameGen::ApplySettings(FgQuality q, float artifactSup) {
         ComputeYChain(a_);
         ComputeYChain(b_);
     }
-    // Settings are applied live on the present thread. Switch shader variants
-    // only when the preset crosses the high-resolution Performance boundary.
-    const bool optimizedShaders = (q == FgQuality::Performance && h_ >= 1440);
+    // Settings are applied live on the present thread. Use the optimized
+    // shader for both non-Quality presets at 1440p and above.
+    const bool optimizedShaders = (q != FgQuality::Quality && h_ >= 1440);
     if (dev_ && flowShaderVariantSet_ && optimizedShaders != flowShadersOptimized_ &&
         !LoadFlowShaders(optimizedShaders)) {
         LOGW("FrameGen: keeping the previous flow shader variant after reload failure");

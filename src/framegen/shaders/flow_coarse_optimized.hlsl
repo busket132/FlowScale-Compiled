@@ -69,8 +69,8 @@ void main(uint3 dt : SV_DispatchThreadID)
 
     const int2 center = int2(dt.x, dt.y) * max(gridStep / 4, 1);
     
-    // Aggressive search limiting for performance mode
-    int activeSearchR = min(searchR, 3);  // Max 7x7 = 49 iterations
+    // Keep Performance at 7x7 and allow Balanced a 9x9 search.
+    int activeSearchR = min(searchR, 4);  // Max 9x9 = 81 iterations
     
     float best = 1e9;
     float second = 1e9;
