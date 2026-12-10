@@ -228,6 +228,8 @@ void Engine::PresentLoop(std::stop_token st) {
     std::vector<OutputSlot> slots;
     std::deque<QueuedOutput> output;
     std::deque<double> sourceIntervalSamples;
+    MetricRing sourceJitter{ 60 };
+    MetricRing presentLateness{ 60 };
     double lastSourceTime = 0.0;
     double sourceIntervalEma = 1.0 / 60.0;
     bool haveSourceIntervalEstimate = false;
@@ -404,6 +406,8 @@ void Engine::PresentLoop(std::stop_token st) {
                 lastSourceTime = 0.0;
                 haveSourceIntervalEstimate = false;
                 sourceIntervalSamples.clear();
+                sourceJitter.Clear();
+                presentLateness.Clear();
                 startupQueued = false;
                 lastOutputEndpointPts = 0.0;
                 havePlayoutDelayEstimate = false;
@@ -445,9 +449,11 @@ void Engine::PresentLoop(std::stop_token st) {
                     if (!haveSourceIntervalEstimate) {
                         sourceIntervalEma = robustDelta;
                         haveSourceIntervalEstimate = true;
+                        sourceJitter.Push(0.0);
                     } else {
                         // Median-of-three rejects isolated capture jitter while
                         // the EMA follows sustained source-rate changes quickly.
+                        sourceJitter.Push(std::abs(robustDelta - sourceIntervalEma));
                         const double boundedDelta = std::clamp(
                             robustDelta, sourceIntervalEma * 0.50, sourceIntervalEma * 1.50);
                         sourceIntervalEma = sourceIntervalEma * 0.70 + boundedDelta * 0.30;
@@ -470,17 +476,32 @@ void Engine::PresentLoop(std::stop_token st) {
                         frameGen_.FlowGpuMs(), frameGen_.BlendGpuMs(),
                         presenter_.RefreshRateHz(),
                         kMinPlayoutDelay, kMaxPlayoutDelay);
-                    // Retain one output interval of pacing lead. This gives
-                    // capture jitter room without restoring the former two-
-                    // interval latency penalty.
+                    // Keep a small pacing lead, then grow it only when recent
+                    // capture jitter or actual present lateness warrants it.
+                    // If the output queue is already full for the next segment,
+                    // extra delay cannot improve throughput and only adds lag.
+                    const bool queueHasHeadroom =
+                        output.size() + static_cast<size_t>(std::max(1, outputFactor))
+                            < outputQueueLimit;
+                    const double jitterP95 = sourceJitter.Count() >= 12
+                        ? sourceJitter.Percentile(0.95) : 0.0;
+                    const double lateP95 = presentLateness.Count() >= 12
+                        ? presentLateness.Percentile(0.95) : 0.0;
+                    const double minHeadroom = outputInterval * 0.75;
+                    const double maxHeadroom = outputInterval * 1.50;
+                    const double adaptiveHeadroom = queueHasHeadroom
+                        ? std::clamp(minHeadroom + std::max(jitterP95, lateP95),
+                                     minHeadroom, maxHeadroom)
+                        : minHeadroom;
                     const double targetDelay = std::clamp(
-                        requiredDelay + outputInterval,
+                        requiredDelay + adaptiveHeadroom,
                         kMinPlayoutDelay, kMaxPlayoutDelay);
                     if (!havePlayoutDelayEstimate) {
                         playoutDelay = targetDelay;
                         havePlayoutDelayEstimate = true;
                     } else {
-                        playoutDelay += (targetDelay - playoutDelay) * 0.10;
+                        const double response = targetDelay > playoutDelay ? 0.25 : 0.04;
+                        playoutDelay += (targetDelay - playoutDelay) * response;
                     }
                 }
 
@@ -489,6 +510,8 @@ void Engine::PresentLoop(std::stop_token st) {
                     flushOutput();
                     haveSourceIntervalEstimate = false;
                     sourceIntervalSamples.clear();
+                    sourceJitter.Clear();
+                    presentLateness.Clear();
                     startupQueued = false;
                     lastOutputEndpointPts = 0.0;
                     havePlayoutDelayEstimate = false;
@@ -624,6 +647,7 @@ void Engine::PresentLoop(std::stop_token st) {
                     if (presentTimes.size() > kPresentTimeWindow) {
                         presentTimes.pop_front();
                     }
+                    presentLateness.Push(std::max(0.0, presentedAt - item.pts));
                     stats.OnPresent(presentedAt);
                     stats.OnFrameLatency(std::max(0.0, presentedAt - item.sourceTime));
                     lastPresentTime = presentedAt;
