@@ -75,6 +75,12 @@ bool Engine::Start(HWND target, const Settings& s) {
     dev_.Shutdown();
     if (!dev_.Init(false, s.gpuAdapterLuid)) return false;
     settings_ = s;
+    settings_.targetHwnd = target;
+    const auto targetInfo = DescribeTarget(target);
+    if (targetInfo) {
+        settings_.targetTitle = targetInfo->title;
+        settings_.targetExe = targetInfo->exe;
+    }
     frameGen_.Shutdown();
     frameGenInitFailed_ = false;
 
@@ -123,9 +129,18 @@ bool Engine::Start(HWND target, const Settings& s) {
 
     // 5) Timestamp-driven bounded playout queue + present thread.
     stats.Reset();
+    currentActivationId_ = ++activationCount_;
+    const std::string targetTitle = targetInfo ? WideToUtf8(targetInfo->title) : "unknown";
+    const std::string targetExe = targetInfo ? WideToUtf8(targetInfo->exe) : "unknown";
+    LOGI("Activation #%llu started: target=\"%s\" exe=%s size=%ux%u FG=%ls quality=%ls pacing=%ls overlay=%ls",
+         static_cast<unsigned long long>(currentActivationId_), targetTitle.c_str(), targetExe.c_str(),
+         capW_, capH_, Settings::FgModeName(settings_.fgMode),
+         Settings::FgQualityName(settings_.fgQuality),
+         Settings::PacingPresetName(settings_.pacingPreset),
+         Settings::OverlayModeName(settings_.overlayMode));
+
     running_ = true;
     presentThread_ = std::jthread([this](std::stop_token st) { PresentLoop(st); });
-
     LOGI("Engine started: %ux%u -> %ux%u, FG=%d", capW_, capH_,
          presenter_.Width(), presenter_.Height(), int(settings_.fgMode != FgMode::Off));
     return true;
@@ -196,6 +211,8 @@ bool Engine::EnsureFrameGen(const Settings& s) {
 
 // ------------------------------------------------------------- present loop ----
 void Engine::PresentLoop(std::stop_token st) {
+    const uint64_t activationId = currentActivationId_;
+    const double activationStarted = Timer::Now();
     struct OutputSlot {
         CPtr<ID3D11Texture2D> texture;
         CPtr<ID3D11UnorderedAccessView> uav;
@@ -235,17 +252,29 @@ void Engine::PresentLoop(std::stop_token st) {
     uint32_t generatedPresented = 0;
     uint32_t outputDropped = 0;
     uint32_t generationFailures = 0;
+    uint64_t totalSourceFrames = 0;
+    uint64_t totalPresents = 0;
+    uint64_t totalGeneratedPresented = 0;
+    uint64_t totalOutputDropped = 0;
+    uint64_t totalGenerationFailures = 0;
     std::deque<double> presentTimes;  // Track actual Present() timings
     constexpr size_t kPresentTimeWindow = 300;
     auto* wgcStats = dynamic_cast<WGCCapture*>(capture_.get());
     uint64_t lastCaptureCount = wgcStats ? wgcStats->FramesArrived() : 0;
     uint64_t lastCaptureDropCount = wgcStats ? wgcStats->FramesDropped() : 0;
+    const uint64_t activationCaptureStart = lastCaptureCount;
+    const uint64_t activationCaptureDropStart = lastCaptureDropCount;
     FgMode activeFgMode = CurrentSettings().fgMode;
     bool fgReadyLogged = false;
     bool firstGeneratedLogged = false;
     bool startupQueued = false;
     bool frameGenActive = false;
     size_t outputQueueLimit = 2;
+
+    auto countOutputDrop = [&]() {
+        ++outputDropped;
+        ++totalOutputDropped;
+    };
 
     auto releaseOutput = [&](const QueuedOutput& item) {
         if (item.slot < slots.size()) slots[item.slot].busy = false;
@@ -255,7 +284,7 @@ void Engine::PresentLoop(std::stop_token st) {
         if (output.empty()) return;
         releaseOutput(output.front());
         output.pop_front();
-        ++outputDropped;
+        countOutputDrop();
     };
 
     auto flushOutput = [&]() {
@@ -323,7 +352,7 @@ void Engine::PresentLoop(std::stop_token st) {
 
     auto enqueueSlot = [&](size_t slotIndex, double pts, double sourceTime,
                            bool generated) -> bool {
-        if (slotIndex >= slots.size()) { ++outputDropped; return false; }
+        if (slotIndex >= slots.size()) { countOutputDrop(); return false; }
         while (!output.empty() && output.size() >= outputQueueLimit)
             dropOldestOutput();
         slots[slotIndex].busy = true;
@@ -337,12 +366,12 @@ void Engine::PresentLoop(std::stop_token st) {
 
     auto queueOutput = [&](ID3D11Texture2D* source, double pts,
                            double sourceTime, bool generated) -> bool {
-        if (!source) { ++outputDropped; return false; }
+        if (!source) { countOutputDrop(); return false; }
         makeQueueRoom();
         D3D11_TEXTURE2D_DESC sourceDesc{};
         source->GetDesc(&sourceDesc);
         const size_t slotIndex = acquireOutputSlot(sourceDesc, false);
-        if (slotIndex >= slots.size()) { ++outputDropped; return false; }
+        if (slotIndex >= slots.size()) { countOutputDrop(); return false; }
         dev_.Ctx()->CopyResource(slots[slotIndex].texture.Get(), source);
         return enqueueSlot(slotIndex, pts, sourceTime, generated);
     };
@@ -360,10 +389,11 @@ void Engine::PresentLoop(std::stop_token st) {
         desc.Usage = D3D11_USAGE_DEFAULT;
         desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
         const size_t slotIndex = acquireOutputSlot(desc, true);
-        if (slotIndex >= slots.size()) { ++outputDropped; return false; }
+        if (slotIndex >= slots.size()) { countOutputDrop(); return false; }
         if (!frameGen_.GenerateInto(t, slots[slotIndex].uav.Get())) {
-            ++outputDropped;
+            countOutputDrop();
             ++generationFailures;
+            ++totalGenerationFailures;
             return false;
         }
         return enqueueSlot(slotIndex, pts, sourceTime, true);
@@ -421,6 +451,7 @@ void Engine::PresentLoop(std::stop_token st) {
                     captureTime = Timer::Now();
 
                 ++sourceFrames;
+                ++totalSourceFrames;
                 stats.OnSourceFrame(captureTime);
 
                 const double previousSourceTime = lastSourceTime;
@@ -617,6 +648,10 @@ void Engine::PresentLoop(std::stop_token st) {
                 ID3D11Texture2D* frame = slots[item.slot].texture.Get();
 
                 HudState hud = stats.Snapshot();
+                hud.extendedOverlay = s.overlayMode == OverlayMode::Extended;
+                hud.sessionSeconds = static_cast<float>(std::max(0.0, now - activationStarted));
+                hud.qualityLabel = Settings::FgQualityName(s.fgQuality);
+                hud.generationFailures = static_cast<float>(generationFailures);
                 if (s.fgMode == FgMode::Off) {
                     hud.fgLabel = L"OFF";
                 } else {
@@ -641,7 +676,11 @@ void Engine::PresentLoop(std::stop_token st) {
 
                 if (accepted) {
                     ++presents;
-                    if (item.generated) ++generatedPresented;
+                    ++totalPresents;
+                    if (item.generated) {
+                        ++generatedPresented;
+                        ++totalGeneratedPresented;
+                    }
                     const double presentedAt = Timer::Now();
                     presentTimes.push_back(presentedAt);
                     if (presentTimes.size() > kPresentTimeWindow) {
@@ -738,6 +777,33 @@ void Engine::PresentLoop(std::stop_token st) {
     }
     output.clear();
     slots.clear();
+
+    const double activationSeconds = std::max(1e-3, Timer::Now() - activationStarted);
+    const uint64_t capturedFrames = wgcStats
+        ? wgcStats->FramesArrived() - activationCaptureStart : totalSourceFrames;
+    const uint64_t captureDropped = wgcStats
+        ? wgcStats->FramesDropped() - activationCaptureDropStart : 0;
+    const ActivationStatsSummary summary = stats.ActivationSummary();
+    LOGI("Activation #%llu summary: %.1f s; capture=%llu (%.1f fps, dropped=%llu), consumed=%llu (%.1f fps, intervals=%llu, 1%% low=%.1f); output=%llu (%.1f fps, intervals=%llu, 1%% low=%.1f), generated=%llu (%.1f fps); FT output avg/p50/p95/p99=%.2f/%.2f/%.2f/%.2f ms; source avg/p95/p99=%.2f/%.2f/%.2f ms; latency samples=%llu p50/p95=%.2f/%.2f ms; output shed=%llu, generation failures=%llu",
+         static_cast<unsigned long long>(activationId), activationSeconds,
+         static_cast<unsigned long long>(capturedFrames), capturedFrames / activationSeconds,
+         static_cast<unsigned long long>(captureDropped),
+         static_cast<unsigned long long>(totalSourceFrames), totalSourceFrames / activationSeconds,
+         static_cast<unsigned long long>(summary.sourceFrameTime.samples),
+         summary.sourceFrameTime.onePercentLowFps,
+         static_cast<unsigned long long>(totalPresents), totalPresents / activationSeconds,
+         static_cast<unsigned long long>(summary.outputFrameTime.samples),
+         summary.outputFrameTime.onePercentLowFps,
+         static_cast<unsigned long long>(totalGeneratedPresented),
+         totalGeneratedPresented / activationSeconds,
+         summary.outputFrameTime.averageMs, summary.outputFrameTime.p50Ms,
+         summary.outputFrameTime.p95Ms, summary.outputFrameTime.p99Ms,
+         summary.sourceFrameTime.averageMs, summary.sourceFrameTime.p95Ms,
+         summary.sourceFrameTime.p99Ms,
+         static_cast<unsigned long long>(summary.captureToPresentLatency.samples),
+         summary.captureToPresentLatency.p50Ms, summary.captureToPresentLatency.p95Ms,
+         static_cast<unsigned long long>(totalOutputDropped),
+         static_cast<unsigned long long>(totalGenerationFailures));
 }
 
 } // namespace fs

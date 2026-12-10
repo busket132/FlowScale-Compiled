@@ -75,19 +75,16 @@ void Hud::Draw(ID3D11Texture2D* target, const HudState& s) {
     ctx_->SetTarget(bitmap_.Get());
     ctx_->BeginDraw();
 
-    // Translucent rounded pill, LS-style: two stat blocks (BASE / GENERATED)
-    // plus three compact diagnostic lines. Drawn onto the presented frame.
-    const D2D1_ROUNDED_RECT pill = { { 8.f, 8.f, 438.f, 152.f }, 12.f, 12.f };
-    ctx_->FillRoundedRectangle(pill, brushBg_.Get());
+    const bool extended = s.extendedOverlay;
+    const float cardRight = extended ? 748.f : 438.f;
+    const float cardBottom = extended ? 204.f : 170.f;
+    ctx_->FillRoundedRectangle({ { 8.f, 8.f, cardRight, cardBottom }, 12.f, 12.f }, brushBg_.Get());
 
-    const D2D1_RECT_F rBaseLbl = { 26.f, 20.f, 160.f, 36.f };
-    const D2D1_RECT_F rBaseVal = { 26.f, 36.f, 170.f, 76.f };
-    const D2D1_RECT_F rGenLbl  = { 190.f, 20.f, 420.f, 36.f };
-    const D2D1_RECT_F rGenVal  = { 190.f, 36.f, 420.f, 76.f };
-    const D2D1_RECT_F rSub1 = { 26.f, 78.f, 420.f, 94.f };
-    const D2D1_RECT_F rSub2 = { 26.f, 94.f, 420.f, 110.f };
-    const D2D1_RECT_F rSub3 = { 26.f, 110.f, 420.f, 126.f };
-    const D2D1_RECT_F rSub4 = { 26.f, 126.f, 420.f, 142.f };
+    const D2D1_RECT_F rBaseLbl = { 26.f, 20.f, 170.f, 36.f };
+    const D2D1_RECT_F rBaseVal = { 26.f, 36.f, 180.f, 76.f };
+    const float genLeft = extended ? 250.f : 190.f;
+    const D2D1_RECT_F rGenLbl = { genLeft, 20.f, cardRight - 18.f, 36.f };
+    const D2D1_RECT_F rGenVal = { genLeft, 36.f, cardRight - 18.f, 76.f };
 
     ctx_->DrawTextW(L"CAPTURE", 7, fmtTiny_.Get(), rBaseLbl, brushLabel_.Get());
     wchar_t num[32];
@@ -96,8 +93,7 @@ void Hud::Draw(ID3D11Texture2D* target, const HudState& s) {
 
     const std::wstring genLabel = s.fgLabel.empty()
         ? L"GENERATED" : L"GENERATED " + s.fgLabel;
-    ctx_->DrawTextW(genLabel.c_str(), UINT32(genLabel.size()),
-                    fmtTiny_.Get(), rGenLbl, brushLabel_.Get());
+    ctx_->DrawTextW(genLabel.c_str(), UINT32(genLabel.size()), fmtTiny_.Get(), rGenLbl, brushLabel_.Get());
     if (s.genFps > 0.5f) {
         swprintf_s(num, L"+%.0f", double(s.genFps));
         ctx_->DrawTextW(num, UINT32(wcslen(num)), fmtBig_.Get(), rGenVal, brushAccent_.Get());
@@ -105,21 +101,44 @@ void Hud::Draw(ID3D11Texture2D* target, const HudState& s) {
         ctx_->DrawTextW(L"OFF", 3, fmtBig_.Get(), rGenVal, brushLabel_.Get());
     }
 
-    wchar_t sub1[128], sub2[128], sub3[96], sub4[96];
-    const float newFps = std::max(0.0f, s.outFps - s.repeatFps);
-    swprintf_s(sub1, L"used %.0f   qdrop %.0f/s   submit %.0f/s",
-               double(s.consumedFps), double(s.droppedFps), double(s.outFps));
-    swprintf_s(sub2, L"new %.0f/s   hold %.0f/s   capQ %.0f/2",
-               double(newFps), double(s.repeatFps), double(s.captureQueueDepth));
-    swprintf_s(sub3, L"outQ %.0f/%.0f drop %.0f/s p95 %.1f ms",
-               double(s.outputQueueDepth), double(s.outputQueueTarget),
-               double(s.outputQueueDroppedFps), double(s.latencyP95));
-    swprintf_s(sub4, L"GPU flow %.1f ms  blend %.1f ms",
-               double(s.flowGpuMs), double(s.blendGpuMs));
-    ctx_->DrawTextW(sub1, UINT32(wcslen(sub1)), fmtSmall_.Get(), rSub1, brushLabel_.Get());
-    ctx_->DrawTextW(sub2, UINT32(wcslen(sub2)), fmtSmall_.Get(), rSub2, brushLabel_.Get());
-    ctx_->DrawTextW(sub3, UINT32(wcslen(sub3)), fmtSmall_.Get(), rSub3, brushLabel_.Get());
-    ctx_->DrawTextW(sub4, UINT32(wcslen(sub4)), fmtSmall_.Get(), rSub4, brushLabel_.Get());
+    wchar_t lines[7][192]{};
+    if (!extended) {
+        swprintf_s(lines[0], L"PRESENT %.0f/s  \x00B7  1%% low %.0f fps  \x00B7  FT p99 %.1f ms",
+                   double(s.outFps), double(s.output1LowFps), double(s.outputFrameP99Ms));
+        swprintf_s(lines[1], L"SOURCE used %.0f/s  \x00B7  1%% low %.0f fps",
+                   double(s.consumedFps), double(s.source1LowFps));
+        swprintf_s(lines[2], L"GEN +%.0f/s  \x00B7  cap drop %.0f/s  \x00B7  out drop %.0f/s",
+                   double(s.genFps), double(s.droppedFps), double(s.outputQueueDroppedFps));
+        swprintf_s(lines[3], L"LATENCY p50/p95 %.1f/%.1f ms  \x00B7  outQ %.0f/%.0f",
+                   double(s.latencyP50), double(s.latencyP95),
+                   double(s.outputQueueDepth), double(s.outputQueueTarget));
+        swprintf_s(lines[4], L"GPU flow %.1f ms  \x00B7  blend %.1f ms",
+                   double(s.flowGpuMs), double(s.blendGpuMs));
+    } else {
+        swprintf_s(lines[0], L"SOURCE used %.0f/s  \x00B7  1%% low %.0f fps  \x00B7  frame avg/p95/p99 %.2f/%.2f/%.2f ms",
+                   double(s.consumedFps), double(s.source1LowFps), double(s.sourceFrameAvgMs),
+                   double(s.sourceFrameP95Ms), double(s.sourceFrameP99Ms));
+        swprintf_s(lines[1], L"PRESENT %.0f/s  \x00B7  1%% low %.0f fps  \x00B7  frame avg/p50/p95/p99 %.2f/%.2f/%.2f/%.2f ms",
+                   double(s.outFps), double(s.output1LowFps), double(s.outputFrameAvgMs),
+                   double(s.outputFrameP50Ms), double(s.outputFrameP95Ms), double(s.outputFrameP99Ms));
+        swprintf_s(lines[2], L"CAPTURE delivered %.0f/s  \x00B7  dropped %.0f/s  \x00B7  queue %.0f/2",
+                   double(s.srcFps), double(s.droppedFps), double(s.captureQueueDepth));
+        swprintf_s(lines[3], L"FRAME GEN +%.0f/s  \x00B7  %ls  \x00B7  quality %ls  \x00B7  failures %.0f",
+                   double(s.genFps), s.fgLabel.c_str(), s.qualityLabel.c_str(), double(s.generationFailures));
+        swprintf_s(lines[4], L"LATENCY capture-to-present p50/p95 %.2f/%.2f ms",
+                   double(s.latencyP50), double(s.latencyP95));
+        swprintf_s(lines[5], L"QUEUES output %.0f/%.0f  \x00B7  shed %.0f/s",
+                   double(s.outputQueueDepth), double(s.outputQueueTarget), double(s.outputQueueDroppedFps));
+        swprintf_s(lines[6], L"GPU flow %.2f ms  \x00B7  blend %.2f ms  \x00B7  activation %.0f s",
+                   double(s.flowGpuMs), double(s.blendGpuMs), double(s.sessionSeconds));
+    }
+
+    const int lineCount = extended ? 7 : 5;
+    for (int i = 0; i < lineCount; ++i) {
+        const float y = 78.f + 16.f * static_cast<float>(i);
+        const D2D1_RECT_F rect = { 26.f, y, cardRight - 18.f, y + 16.f };
+        ctx_->DrawTextW(lines[i], UINT32(wcslen(lines[i])), fmtTiny_.Get(), rect, brushLabel_.Get());
+    }
 
     ctx_->EndDraw();
     ctx_->SetTarget(nullptr);

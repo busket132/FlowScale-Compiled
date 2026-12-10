@@ -51,7 +51,7 @@ namespace lay {
     constexpr int TargetH  = 84;
     constexpr int OutputH  = 132;
     constexpr int FgH      = 176;
-    constexpr int OverlayH = 110;
+    constexpr int OverlayH = 150;
     constexpr int Gap      = 10;
 }
 
@@ -174,7 +174,7 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         D2DCreateDpiResources();
 
         // Existing native controls keep the old HFONT until explicitly updated.
-        const int controlIds[] = { IDC_GPU, IDC_FGMODE, IDC_QUAL, IDC_FPS_CAP, IDC_PRESENT_MODE, IDC_PACING };
+        const int controlIds[] = { IDC_GPU, IDC_FGMODE, IDC_QUAL, IDC_FPS_CAP, IDC_PRESENT_MODE, IDC_PACING, IDC_OVERLAY_MODE };
         for (int id : controlIds) {
             if (HWND control = GetDlgItem(h, id))
                 SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(gfont_), TRUE);
@@ -260,7 +260,8 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (!Engine::I().Running()) statusText_ = L"GPU selection saved for next start";
             InvalidateRect(hwnd_, nullptr, FALSE);
         } else if (code == CBN_SELCHANGE &&
-                   (id == IDC_FGMODE || id == IDC_QUAL || id == IDC_PACING || id == IDC_PRESENT_MODE)) {
+                   (id == IDC_FGMODE || id == IDC_QUAL || id == IDC_PACING ||
+                    id == IDC_OVERLAY_MODE || id == IDC_PRESENT_MODE)) {
             if (id == IDC_PRESENT_MODE) {
                 const int selected = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_PRESENT_MODE));
                 if (selected >= 0)
@@ -541,7 +542,9 @@ void MainWindow::Layout() {
         const int p = y;
         geo_.swHud = { mx + mw - Dp(lay::PanelPad) - sw, p + Dp(36),
                        mx + mw - Dp(lay::PanelPad),      p + Dp(36) + Dp(20) };
-        MoveChild(IDC_FPS_CAP, mx + mw - Dp(lay::PanelPad) - Dp(70), p + Dp(68), Dp(70), Dp(22));
+        MoveChild(IDC_OVERLAY_MODE, mx + Dp(lay::PanelPad) + Dp(122), p + Dp(68),
+                  mw - 2 * Dp(lay::PanelPad) - Dp(122), Dp(26));
+        MoveChild(IDC_FPS_CAP, mx + mw - Dp(lay::PanelPad) - Dp(70), p + Dp(112), Dp(70), Dp(22));
         y += Dp(lay::OverlayH + lay::Gap);
     }
 
@@ -573,6 +576,7 @@ void MainWindow::BuildChildren() {
     mk(L"COMBOBOX", combo, IDC_FGMODE);
     mk(L"COMBOBOX", combo, IDC_QUAL);
     mk(L"COMBOBOX", combo, IDC_PACING);
+    mk(L"COMBOBOX", combo, IDC_OVERLAY_MODE);
     mk(L"EDIT", DWORD(WS_BORDER) | DWORD(ES_CENTER) | DWORD(ES_NUMBER), IDC_FPS_CAP);
     SetDlgItemTextW(hwnd_, IDC_FPS_CAP, L"0");
 
@@ -582,6 +586,8 @@ void MainWindow::BuildChildren() {
         ComboBox_AddString(GetDlgItem(hwnd_, IDC_QUAL), Settings::FgQualityName(FgQuality(q)));
     for (int p = 0; p <= 2; ++p)
         ComboBox_AddString(GetDlgItem(hwnd_, IDC_PACING), Settings::PacingPresetName(PacingPreset(p)));
+    for (int m = 0; m <= 1; ++m)
+        ComboBox_AddString(GetDlgItem(hwnd_, IDC_OVERLAY_MODE), Settings::OverlayModeName(OverlayMode(m)));
     ComboBox_AddString(GetDlgItem(hwnd_, IDC_PRESENT_MODE), L"VSync (wait for vertical refresh)");
     ComboBox_AddString(GetDlgItem(hwnd_, IDC_PRESENT_MODE), L"Immediate (tearing / VRR)");
     ComboBox_AddString(GetDlgItem(hwnd_, IDC_PRESENT_MODE), L"Default (no VSync, no tearing)");
@@ -729,7 +735,8 @@ void MainWindow::PaintMain() {
         Txt({ mx + Dp(lay::PanelPad), p + Dp(34), geo_.swHud.left - Dp(10), p + Dp(58) },
             L"Show FPS overlay \x00B7 BASE + GENERATED", fLabel_, pal::Text2);
         DrawSwitch(geo_.swHud, ui_.showHud, hover_ == HIT_SW_HUD);
-        caption(mx + Dp(lay::PanelPad), p + Dp(70), mw - Dp(120), L"FPS cap (0 = display refresh)");
+        caption(mx + Dp(lay::PanelPad), p + Dp(73), Dp(110), L"Overlay detail");
+        caption(mx + Dp(lay::PanelPad), p + Dp(112), mw - Dp(120), L"FPS cap (0 = display refresh)");
     }
 }
 
@@ -780,6 +787,7 @@ void MainWindow::SyncComboSelections() {
     ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_FGMODE), int(ui_.fgMode));
     ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_QUAL), int(ui_.fgQuality));
     ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_PACING), int(ui_.pacingPreset));
+    ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_OVERLAY_MODE), int(ui_.overlayMode));
     SetDlgItemInt(hwnd_, IDC_FPS_CAP, UINT(std::max(0, ui_.fpsCap)), FALSE);
 }
 
@@ -789,12 +797,14 @@ void MainWindow::CollectSettings(Settings& s) const {
     const int m = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_FGMODE));
     const int q = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_QUAL));
     const int pacing = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_PACING));
+    const int overlay = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_OVERLAY_MODE));
     const int pm = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_PRESENT_MODE));
     s.gpuAdapterLuid = (gpu > 0 && static_cast<size_t>(gpu - 1) < gpuAdapters_.size())
         ? gpuAdapters_[static_cast<size_t>(gpu - 1)].luid : 0;
     if (m >= 0) s.fgMode = FgMode(m);
     if (q >= 0) s.fgQuality = FgQuality(q);
     if (pacing >= 0) s.pacingPreset = static_cast<PacingPreset>(std::clamp(pacing, 0, 2));
+    if (overlay >= 0) s.overlayMode = static_cast<OverlayMode>(std::clamp(overlay, 0, 1));
     if (pm >= 0) s.presentMode = static_cast<PresentMode>(std::clamp(pm, 0, 2));
     s.fpsCap = int(GetDlgItemInt(hwnd_, IDC_FPS_CAP, nullptr, FALSE));
     s.targetHwnd = nullptr;

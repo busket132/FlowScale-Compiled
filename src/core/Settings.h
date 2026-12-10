@@ -9,6 +9,7 @@ enum class FgMode    { Off, X2, X3, X4 };
 enum class FgQuality { Performance, Balanced, Quality };
 enum class PresentMode { VSync, ImmediateTearing, Default };
 enum class PacingPreset { Responsive, Balanced, Smooth };
+enum class OverlayMode { Basic, Extended };
 
 struct Settings {
     FgMode     fgMode     = FgMode::X2;   // FG is the primary feature; x2 is the default
@@ -17,6 +18,7 @@ struct Settings {
     // ImmediateTearing remains a separate explicit opt-in.
     PresentMode presentMode = PresentMode::Default;
     PacingPreset pacingPreset = PacingPreset::Balanced;
+    OverlayMode overlayMode = OverlayMode::Basic;
     bool       predictive = false;        // adds one evenly spaced generated frame per source interval
     float      artifactSuppression = 0.50f; // 0..1: clamps flow + occlusion strength
     bool       showHud    = true;
@@ -39,6 +41,7 @@ struct Settings {
     static const wchar_t* FgModeName(FgMode m);
     static const wchar_t* FgQualityName(FgQuality q);
     static const wchar_t* PacingPresetName(PacingPreset p);
+    static const wchar_t* OverlayModeName(OverlayMode m);
 };
 
 } // namespace fs

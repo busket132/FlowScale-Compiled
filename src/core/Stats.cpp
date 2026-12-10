@@ -24,6 +24,25 @@ double MetricRing::Mean() const {
     return sum / static_cast<double>(count_);
 }
 
+void Stats::OnSourceFrame(double arrivalTime) {
+    std::lock_guard<std::mutex> g(ringMtx_);
+    if (lastSourceTime_ > 0.0 && arrivalTime > lastSourceTime_)
+        sourceFrameTimes_.Push(arrivalTime - lastSourceTime_);
+    lastSourceTime_ = arrivalTime;
+}
+
+void Stats::OnPresent(double submitTime) {
+    std::lock_guard<std::mutex> g(ringMtx_);
+    if (lastPresentTime_ > 0.0 && submitTime > lastPresentTime_)
+        outputFrameTimes_.Push(submitTime - lastPresentTime_);
+    lastPresentTime_ = submitTime;
+}
+
+void Stats::OnFrameLatency(double seconds) {
+    std::lock_guard<std::mutex> g(ringMtx_);
+    captureToPresentLatencies_.Push(seconds);
+}
+
 HudState Stats::Snapshot() const {
     HudState h;
     h.srcFps = srcFps_.load(std::memory_order_relaxed);
@@ -39,10 +58,38 @@ HudState Stats::Snapshot() const {
     h.blendGpuMs = blendGpuMs_.load(std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> g(ringMtx_);
-        h.latencyP50 = static_cast<float>(latency_.Percentile(0.50) * 1000.0);
-        h.latencyP95 = static_cast<float>(latency_.Percentile(0.95) * 1000.0);
+        constexpr uint64_t kHudSummaryRefreshSamples = 30;
+        if (sourceFrameTimes_.Samples() - cachedSourceSamples_ >= kHudSummaryRefreshSamples ||
+            outputFrameTimes_.Samples() - cachedOutputSamples_ >= kHudSummaryRefreshSamples ||
+            captureToPresentLatencies_.Samples() - cachedLatencySamples_ >= kHudSummaryRefreshSamples) {
+            cachedHudSummary_ = { sourceFrameTimes_.Summary(), outputFrameTimes_.Summary(),
+                                  captureToPresentLatencies_.Summary() };
+            cachedSourceSamples_ = sourceFrameTimes_.Samples();
+            cachedOutputSamples_ = outputFrameTimes_.Samples();
+            cachedLatencySamples_ = captureToPresentLatencies_.Samples();
+        }
+        const DurationSummary& source = cachedHudSummary_.sourceFrameTime;
+        const DurationSummary& output = cachedHudSummary_.outputFrameTime;
+        const DurationSummary& latency = cachedHudSummary_.captureToPresentLatency;
+        h.source1LowFps = static_cast<float>(source.onePercentLowFps);
+        h.output1LowFps = static_cast<float>(output.onePercentLowFps);
+        h.sourceFrameAvgMs = static_cast<float>(source.averageMs);
+        h.sourceFrameP95Ms = static_cast<float>(source.p95Ms);
+        h.sourceFrameP99Ms = static_cast<float>(source.p99Ms);
+        h.outputFrameAvgMs = static_cast<float>(output.averageMs);
+        h.outputFrameP50Ms = static_cast<float>(output.p50Ms);
+        h.outputFrameP95Ms = static_cast<float>(output.p95Ms);
+        h.outputFrameP99Ms = static_cast<float>(output.p99Ms);
+        h.latencyP50 = static_cast<float>(latency.p50Ms);
+        h.latencyP95 = static_cast<float>(latency.p95Ms);
     }
     return h;
+}
+
+ActivationStatsSummary Stats::ActivationSummary() const {
+    std::lock_guard<std::mutex> g(ringMtx_);
+    return { sourceFrameTimes_.Summary(), outputFrameTimes_.Summary(),
+             captureToPresentLatencies_.Summary() };
 }
 
 } // namespace fs

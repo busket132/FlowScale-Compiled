@@ -9,14 +9,16 @@ using json = nlohmann::json;
 static const wchar_t* kFgNames[]    = { L"Off", L"x2", L"x3", L"x4" };
 static const wchar_t* kQualNames[]  = { L"Performance", L"Balanced", L"Quality" };
 static const wchar_t* kPacingNames[] = { L"Low latency", L"Balanced", L"Smooth" };
+static const wchar_t* kOverlayNames[] = { L"Basic", L"Extended" };
 
 std::string Settings::ToJson() const {
     json j;
-    j["settingsVersion"] = 9;
+    j["settingsVersion"] = 10;
     j["fgMode"]       = static_cast<int>(fgMode);
     j["fgQuality"]    = static_cast<int>(fgQuality);
     j["presentMode"]  = static_cast<int>(presentMode);
     j["pacingPreset"] = static_cast<int>(pacingPreset);
+    j["overlayMode"] = static_cast<int>(overlayMode);
     j["predictive"]   = predictive;
     j["artifactSup"]  = artifactSuppression;
     j["hud"]          = showHud;
@@ -49,6 +51,8 @@ void Settings::FromJson(const std::string& text) {
         presentMode = PresentMode::Default;
     if (auto v = get("pacingPreset"); v.is_number_integer())
         pacingPreset = static_cast<PacingPreset>(std::clamp(v.get<int>(), 0, 2));
+    if (auto v = get("overlayMode"); v.is_number_integer())
+        overlayMode = static_cast<OverlayMode>(std::clamp(v.get<int>(), 0, 1));
     if (auto v = get("predictive"); v.is_boolean())     predictive = v.get<bool>();
     if (auto v = get("artifactSup"); v.is_number())     artifactSuppression = std::clamp(v.get<float>(), 0.0f, 1.0f);
     if (auto v = get("hud");     v.is_boolean())        showHud    = v.get<bool>();
@@ -63,5 +67,6 @@ void Settings::FromJson(const std::string& text) {
 const wchar_t* Settings::FgModeName(FgMode m)       { return kFgNames[static_cast<int>(m)]; }
 const wchar_t* Settings::FgQualityName(FgQuality q) { return kQualNames[static_cast<int>(q)]; }
 const wchar_t* Settings::PacingPresetName(PacingPreset p) { return kPacingNames[static_cast<int>(p)]; }
+const wchar_t* Settings::OverlayModeName(OverlayMode m) { return kOverlayNames[static_cast<int>(m)]; }
 
 } // namespace fs

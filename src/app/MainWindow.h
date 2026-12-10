@@ -3,7 +3,7 @@
 // The UI is NOT native widgets: the window background, sidebar, section
 // panels, sliders, switches and the accent Scale button are all painted
 // every frame with D2D (anti-aliased rounded rects) and DWrite text.
-// Only the combos (GPU / FG mode / quality / pacing) and the FPS-cap
+// Only the combos (GPU / FG mode / quality / pacing / overlay detail) and the FPS-cap
 // edit remain native, restyled dark via owner-draw + DarkMode_Explorer.
 #pragma once
 #include "core/Engine.h"
@@ -83,7 +83,7 @@ private:
 
     static constexpr wchar_t kClass[] = L"FlowScaleMainWnd";
     // Logical (96 dpi) design size of the client area.
-    static constexpr int kClientW = 760, kClientH = 744, kSidebarW = 224;
+    static constexpr int kClientW = 760, kClientH = 784, kSidebarW = 224;
 
     // ---- window / DPI ----
     HWND     hwnd_ = nullptr;
@@ -93,7 +93,7 @@ private:
     float Dpf(float v) const { return v * float(dpi_) / 96.f; }
 
     // ---- native controls ----
-    enum { IDC_GPU = 101, IDC_FGMODE, IDC_QUAL, IDC_FPS_CAP, IDC_PRESENT_MODE, IDC_PACING };
+    enum { IDC_GPU = 101, IDC_FGMODE, IDC_QUAL, IDC_FPS_CAP, IDC_PRESENT_MODE, IDC_PACING, IDC_OVERLAY_MODE };
     std::optional<TargetWindow> activeTarget_;
     std::vector<GpuAdapterInfo> gpuAdapters_;
     ProfileStore profiles_;

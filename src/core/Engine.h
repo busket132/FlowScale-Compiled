@@ -64,6 +64,8 @@ private:
 
     std::jthread      presentThread_;
     std::atomic<bool> running_{ false };
+    uint64_t activationCount_ = 0;
+    uint64_t currentActivationId_ = 0;
     mutable std::mutex settingsMtx_;
     Settings          settings_;
 };

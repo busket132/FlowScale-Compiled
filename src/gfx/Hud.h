@@ -1,4 +1,4 @@
-// FlowScale — Direct2D HUD overlay (FPS, latency percentiles, mode labels).
+// FlowScale — Direct2D HUD overlay (frame-time, queue, latency, and mode metrics).
 #pragma once
 #include <d2d1_1.h>
 #include <dwrite.h>
