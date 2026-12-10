@@ -218,9 +218,9 @@ void Engine::PresentLoop(std::stop_token st) {
         bool generated = false;
     };
 
-    // Keep at most one source segment of generated outputs. A deeper software
-    // queue only turns a missed present slot into stale frames and input lag.
-    constexpr size_t kMaxOutputQueue = 5; // Largest supported effective factor.
+    // Keep at most two source segments of pending output. The second segment
+    // absorbs producer/consumer phase drift without allowing an unbounded backlog.
+    constexpr size_t kMaxOutputQueue = 10; // Two segments at the largest factor.
     constexpr size_t kMaxOutputSlots = 10;
     constexpr double kMinPlayoutDelay = 0.008;
     constexpr double kMaxPlayoutDelay = 0.120;
@@ -251,7 +251,7 @@ void Engine::PresentLoop(std::stop_token st) {
     bool firstGeneratedLogged = false;
     bool startupQueued = false;
     bool frameGenActive = false;
-    size_t outputQueueLimit = 1;
+    size_t outputQueueLimit = 2;
 
     auto releaseOutput = [&](const QueuedOutput& item) {
         if (item.slot < slots.size()) slots[item.slot].busy = false;
@@ -267,6 +267,11 @@ void Engine::PresentLoop(std::stop_token st) {
     auto flushOutput = [&]() {
         for (const auto& item : output) releaseOutput(item);
         output.clear();
+    };
+
+    auto makeQueueRoom = [&]() {
+        while (!output.empty() && output.size() >= outputQueueLimit)
+            dropOldestOutput();
     };
 
     auto acquireOutputSlot = [&](const D3D11_TEXTURE2D_DESC& sourceDesc,
@@ -339,6 +344,7 @@ void Engine::PresentLoop(std::stop_token st) {
     auto queueOutput = [&](ID3D11Texture2D* source, double pts,
                            double sourceTime, bool generated) -> bool {
         if (!source) { ++outputDropped; return false; }
+        makeQueueRoom();
         D3D11_TEXTURE2D_DESC sourceDesc{};
         source->GetDesc(&sourceDesc);
         const size_t slotIndex = acquireOutputSlot(sourceDesc, false);
@@ -351,6 +357,7 @@ void Engine::PresentLoop(std::stop_token st) {
         // FrameGen writes directly into a free queue-owned UAV. This removes
         // the extra full-resolution CopyResource from the old out_ texture
         // into the playout slot for every generated frame.
+        makeQueueRoom();
         D3D11_TEXTURE2D_DESC desc{};
         desc.Width = capW_; desc.Height = capH_;
         desc.MipLevels = 1; desc.ArraySize = 1;
@@ -369,7 +376,7 @@ void Engine::PresentLoop(std::stop_token st) {
     };
 
     try {
-        LOGI("Playout queue initialized: one source segment, max=%u outputs, monitor=%.2f Hz, mode=%s",
+        LOGI("Playout queue initialized: two source segments, max=%u outputs, monitor=%.2f Hz, mode=%s",
              static_cast<unsigned>(kMaxOutputQueue), presenter_.RefreshRateHz(),
              CurrentSettings().presentMode == PresentMode::VSync ? "VSync" :
              CurrentSettings().presentMode == PresentMode::Default ? "Default" : "Immediate/Tearing");
@@ -380,9 +387,9 @@ void Engine::PresentLoop(std::stop_token st) {
                 s.presentMode == PresentMode::VSync ||
                 (s.presentMode == PresentMode::ImmediateTearing &&
                  !presenter_.TearingSupported());
-            // A single in-flight DXGI frame minimizes the display-side queue.
-            // The software playout queue already absorbs the interpolation segment.
-            presenter_.SetFrameLatencyLimit(1u);
+            // Keep DXGI's normal low-latency queue in Default mode; the bounded
+            // software queue handles source timing and stale-frame recovery.
+            presenter_.SetFrameLatencyLimit(effectiveVSync ? 1u : 3u);
 
             // A mode switch invalidates the temporal pair. Discard its pending
             // output and rebuild history from the next captured source frame.
@@ -433,8 +440,8 @@ void Engine::PresentLoop(std::stop_token st) {
                         // Reject one-frame capture spikes, then let the output
                         // clock follow sustained source-rate changes gradually.
                         const double boundedDelta = std::clamp(
-                            delta, sourceIntervalEma * 0.70, sourceIntervalEma * 1.30);
-                        sourceIntervalEma = sourceIntervalEma * 0.85 + boundedDelta * 0.15;
+                            delta, sourceIntervalEma * 0.50, sourceIntervalEma * 1.50);
+                        sourceIntervalEma = sourceIntervalEma * 0.70 + boundedDelta * 0.30;
                     }
                 }
 
@@ -443,7 +450,7 @@ void Engine::PresentLoop(std::stop_token st) {
                 const int outputFactor = (s.fgMode != FgMode::Off && s.predictive)
                     ? factor + 1 : factor;
                 outputQueueLimit = static_cast<size_t>(std::clamp(
-                    outputFactor, 1, static_cast<int>(kMaxOutputQueue)));
+                    outputFactor * 2, 1, static_cast<int>(kMaxOutputQueue)));
                 while (output.size() > outputQueueLimit) dropOldestOutput();
                 const double outputInterval = sourceIntervalEma /
                     static_cast<double>(std::max(1, outputFactor));
@@ -508,21 +515,36 @@ void Engine::PresentLoop(std::stop_token st) {
                     double endpointPts = captureTime + playoutDelay;
                     if (validSourceDelta && startupQueued && !discontinuity &&
                         lastOutputEndpointPts > 0.0) {
-                        endpointPts = lastOutputEndpointPts + sourceIntervalEma;
+                        const double predictedEndpoint =
+                            lastOutputEndpointPts + sourceIntervalEma;
+                        const double phaseError = captureTime + playoutDelay - predictedEndpoint;
+                        const double maxCorrection = sourceIntervalEma * 0.50;
+                        endpointPts = predictedEndpoint + std::clamp(
+                            phaseError * 0.35, -maxCorrection, maxCorrection);
                     }
                     queueOutput(currentEndpoint, endpointPts, captureTime, false);
                     lastOutputEndpointPts = endpointPts;
                     startupQueued = true;
                 } else {
-                    // Advance a phase-smoothed output clock. Each source interval
-                    // contributes exactly outputFactor evenly spaced presents,
-                    // regardless of small WGC arrival-time jitter.
+                    // Keep the output cadence smooth while phase-locking its
+                    // endpoint to capture time. Without phase correction, a
+                    // sustained source-rate change makes queued PTS drift into
+                    // the future and looks like generation has frozen.
                     const double startPts = lastOutputEndpointPts > 0.0
                         ? lastOutputEndpointPts
                         : previousSourceTime + playoutDelay;
+                    const double predictedEndpoint = startPts + sourceIntervalEma;
+                    const double phaseError = captureTime + playoutDelay - predictedEndpoint;
+                    const double maxCorrection = sourceIntervalEma * 0.35;
+                    const double endpointPts = std::max(
+                        startPts + outputInterval,
+                        predictedEndpoint + std::clamp(
+                            phaseError * 0.35, -maxCorrection, maxCorrection));
+                    const double pacedInterval = (endpointPts - startPts) /
+                        static_cast<double>(outputFactor);
                     for (int slot = 1; slot < outputFactor; ++slot) {
                         const double t = double(slot) / double(outputFactor);
-                        const double pts = startPts + outputInterval * double(slot);
+                        const double pts = startPts + pacedInterval * double(slot);
                         if (queueGenerated(t, pts, captureTime) && !firstGeneratedLogged) {
                             LOGI("FrameGen generated first paced sample (factor=%d, t=%.3f)",
                                  outputFactor, t);
@@ -530,8 +552,6 @@ void Engine::PresentLoop(std::stop_token st) {
                         }
                     }
 
-                    const double endpointPts =
-                        startPts + outputInterval * double(outputFactor);
                     queueOutput(currentEndpoint, endpointPts, captureTime, false);
                     lastOutputEndpointPts = endpointPts;
                 }
@@ -640,7 +660,7 @@ void Engine::PresentLoop(std::stop_token st) {
                 stats.SetFlowGpuMs(frameGen_.FlowGpuMs());
                 stats.SetBlendGpuMs(frameGen_.BlendGpuMs());
 
-                if (outputDropped > 0) {
+                if (outputDropped >= 30) {
                     LOGW("Playout shed %u stale/late frames in %.1f s (queue=%zu/%zu, submit=%.1f fps)",
                          outputDropped, elapsed, output.size(), outputQueueLimit, outFps);
                 }
