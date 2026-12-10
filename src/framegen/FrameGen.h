@@ -2,10 +2,10 @@
 //
 // Pipeline on every new real frame (Flow-based mode):
 //   rgba_to_y_half -> yB (1/2) -> downsample2x -> yC (1/4)
-//   flow_coarse(Yc_prev, Yc_cur) -> flowA   (search, 1/4-res SAD, source-px vectors)
-//   flow_refine(Yb_prev, Yb_cur, flowA) -> flowB (+ parabola sub-pixel)
+//   flow_coarse/refine(current, previous) -> forward flow (source-px vectors)
+//   Balanced/Quality also estimate reverse flow for forward-backward checks.
 // On generated ticks:
-//   warp_blend(prev, cur, Yfull both, flowB, t) -> generated RGBA (source resolution)
+//   warp_blend(prev, cur, forward/reverse flow, t) -> generated RGBA
 //
 // Neural mode (if NeuralEngine compiled in):
 //   Interpolate(prev, cur, t) -> generated RGBA (source resolution)
@@ -108,6 +108,8 @@ private:
     };
     void BuildYChain(YChain& y);
     void ComputeYChain(YChain& y);          // rgba -> full -> half -> quart
+    void BuildFlowResources();
+    bool LoadFlowShaders(bool optimized);
     void RecomputeFlow();                   // coarse (+ refine) after each real frame
     struct GpuTimerSlot {
         CPtr<ID3D11Query> disjoint, begin, end;
@@ -127,10 +129,11 @@ private:
 
     YChain a_, b_;                          // a = previous real frame, b = latest
     bool hasPrev_ = false, hasCur_ = false, hasOutput_ = false;
+    bool hasReverseFlow_ = false;
 
-    CPtr<ID3D11Texture2D> flowA_, flowB_;
-    CPtr<ID3D11ShaderResourceView> flowASrv_, flowBSrv_;
-    CPtr<ID3D11UnorderedAccessView> flowAUav_, flowBUav_;
+    CPtr<ID3D11Texture2D> flowA_, flowB_, flowForward_;
+    CPtr<ID3D11ShaderResourceView> flowASrv_, flowBSrv_, flowForwardSrv_;
+    CPtr<ID3D11UnorderedAccessView> flowAUav_, flowBUav_, flowForwardUav_;
     CPtr<ID3D11Texture2D> out_;
     CPtr<ID3D11UnorderedAccessView> outUav_;
     CPtr<ID3D11Buffer> cb_;
@@ -147,6 +150,9 @@ private:
     int   coarseR_ = 12, refineR_ = 5;
     int   gridStep_ = 8;
     bool  useRefine_ = true;
+    bool  useBidirectionalFlow_ = true;
+    bool  flowShaderVariantSet_ = false;
+    bool  flowShadersOptimized_ = false;
     float tau_ = 0.10f, kOcc_ = 14.0f, clampFrac_ = 0.12f;
     float artifactSuppression_ = 0.50f;
     

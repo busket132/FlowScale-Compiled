@@ -3,6 +3,7 @@
 #include "util/Log.h"
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace fs {
 
@@ -167,6 +168,66 @@ void FrameGen::ComputeYChain(YChain& y) {
     dispatchLuma(down2x_, y.halfSrv.Get(), y.quartUav, halfW, halfH, quartW, quartH);
 }
 
+void FrameGen::BuildFlowResources() {
+    gw_ = std::max(1u, (w_ + gridStep_ - 1) / gridStep_);
+    gh_ = std::max(1u, (h_ + gridStep_ - 1) / gridStep_);
+    flowA_.Reset(); flowB_.Reset(); flowForward_.Reset();
+    flowASrv_.Reset(); flowBSrv_.Reset(); flowForwardSrv_.Reset();
+    flowAUav_.Reset(); flowBUav_.Reset(); flowForwardUav_.Reset();
+
+    auto mkFlow = [&](CPtr<ID3D11Texture2D>& tex, CPtr<ID3D11ShaderResourceView>& srv,
+                      CPtr<ID3D11UnorderedAccessView>& uav) {
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = gw_; td.Height = gh_; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; td.SampleDesc.Count = 1;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+        ThrowIfFailed(dev_->Dev()->CreateTexture2D(&td, nullptr, tex.GetAddressOf()), "flow tex");
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+        sd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        sd.Texture2D.MipLevels = 1;
+        ThrowIfFailed(dev_->Dev()->CreateShaderResourceView(tex.Get(), &sd, srv.GetAddressOf()),
+                      "flow srv");
+        D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
+        ud.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+        ThrowIfFailed(dev_->Dev()->CreateUnorderedAccessView(tex.Get(), &ud, uav.GetAddressOf()),
+                      "flow uav");
+    };
+    mkFlow(flowA_, flowASrv_, flowAUav_);
+    mkFlow(flowB_, flowBSrv_, flowBUav_);
+    mkFlow(flowForward_, flowForwardSrv_, flowForwardUav_);
+    hasReverseFlow_ = false;
+}
+
+bool FrameGen::LoadFlowShaders(bool optimized) {
+    const std::wstring dir = FgShaderDir();
+    CShader coarse;
+    CShader refine;
+    const std::wstring coarsePath = dir + (optimized
+        ? L"\\flow_coarse_optimized.hlsl" : L"\\flow_coarse.hlsl");
+    const std::wstring refinePath = dir + (optimized
+        ? L"\\flow_refine_optimized.hlsl" : L"\\flow_refine.hlsl");
+    if (!coarse.Compile(dev_->Dev(), coarsePath)) {
+        LOGE("FrameGen: failed to load coarse flow shader variant: %s",
+             coarse.LastError().c_str());
+        return false;
+    }
+    if (!refine.Compile(dev_->Dev(), refinePath)) {
+        LOGE("FrameGen: failed to load refine flow shader variant: %s",
+             refine.LastError().c_str());
+        return false;
+    }
+
+    coarse_ = std::move(coarse);
+    refine_ = std::move(refine);
+    flowShadersOptimized_ = optimized;
+    flowShaderVariantSet_ = true;
+    LOGI("FrameGen: loaded %s flow shader variant",
+         optimized ? "optimized" : "full-search");
+    return true;
+}
+
 void FrameGen::RecomputeFlow() {
     ID3D11DeviceContext* ctx = dev_->Ctx();
     ID3D11UnorderedAccessView* nullUav = nullptr;
@@ -181,10 +242,12 @@ void FrameGen::RecomputeFlow() {
         return p;
     };
 
-    // Coarse: quart prev/cur -> flowA (xy vector, z confidence, w SAD).
-    {
+    auto computeDirection = [&](const YChain& previous, const YChain& current) {
+        // Coarse: quarter-resolution luma -> flowA (xy vector, z confidence, w SAD).
         UploadCb(ctx, cb_.Get(), baseParams(coarseR_, refineR_));
-        ID3D11ShaderResourceView* srvs[3] = { a_.quartSrv.Get(), b_.quartSrv.Get(), nullptr };
+        ID3D11ShaderResourceView* srvs[3] = {
+            previous.quartSrv.Get(), current.quartSrv.Get(), nullptr
+        };
         ctx->CSSetConstantBuffers(0, 1, cb_.GetAddressOf());
         ctx->CSSetShaderResources(0, 2, srvs);
         ctx->CSSetUnorderedAccessViews(0, 1, flowAUav_.GetAddressOf(), nullptr);
@@ -192,22 +255,38 @@ void FrameGen::RecomputeFlow() {
         ctx->Dispatch((gw_ + 7) / 8, (gh_ + 7) / 8, 1);
         ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
         ctx->CSSetShaderResources(0, 2, nullSrv);
+
+        // Refine: half-resolution luma + coarse flow -> flowB.
+        if (useRefine_) {
+            UploadCb(ctx, cb_.Get(), baseParams(coarseR_, refineR_));
+            ID3D11ShaderResourceView* refineSrvs[3] = {
+                previous.halfSrv.Get(), current.halfSrv.Get(), flowASrv_.Get()
+            };
+            ctx->CSSetConstantBuffers(0, 1, cb_.GetAddressOf());
+            ctx->CSSetShaderResources(0, 3, refineSrvs);
+            ctx->CSSetUnorderedAccessViews(0, 1, flowBUav_.GetAddressOf(), nullptr);
+            ctx->CSSetShader(refine_.Get(), nullptr, 0);
+            ctx->Dispatch((gw_ + 7) / 8, (gh_ + 7) / 8, 1);
+            ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+            ctx->CSSetShaderResources(0, 3, nullSrv);
+        } else {
+            ctx->CopyResource(flowB_.Get(), flowA_.Get());
+        }
+    };
+
+    // Flow is anchored at the current image and points to the previous one.
+    hasReverseFlow_ = false;
+    computeDirection(a_, b_);
+    ctx->CopyResource(flowForward_.Get(), flowB_.Get());
+
+    // Higher quality presets also estimate the reverse field. The symmetric
+    // pair lets the blend pass reject vectors that fail forward/backward
+    // consistency at disocclusions and ambiguous repeated textures.
+    if (useBidirectionalFlow_) {
+        computeDirection(b_, a_);
+        hasReverseFlow_ = true;
     }
 
-    // Refine: half prev/cur + flowA -> flowB, retaining confidence.
-    if (useRefine_) {
-        UploadCb(ctx, cb_.Get(), baseParams(coarseR_, refineR_));
-        ID3D11ShaderResourceView* srvs[3] = { a_.halfSrv.Get(), b_.halfSrv.Get(), flowASrv_.Get() };
-        ctx->CSSetConstantBuffers(0, 1, cb_.GetAddressOf());
-        ctx->CSSetShaderResources(0, 3, srvs);
-        ctx->CSSetUnorderedAccessViews(0, 1, flowBUav_.GetAddressOf(), nullptr);
-        ctx->CSSetShader(refine_.Get(), nullptr, 0);
-        ctx->Dispatch((gw_ + 7) / 8, (gh_ + 7) / 8, 1);
-        ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
-        ctx->CSSetShaderResources(0, 3, nullSrv);
-    } else {
-        ctx->CopyResource(flowB_.Get(), flowA_.Get());
-    }
     ctx->CSSetShader(nullptr, nullptr, 0);
 }
 
@@ -233,9 +312,6 @@ bool FrameGen::Init(Device& dev, uint32_t srcW, uint32_t srcH, FgQuality q, floa
     const bool blendTiming = CreateGpuTimerRing(blendTimers_);
     if (!flowTiming || !blendTiming)
         LOGW("GPU timing is partially or fully unavailable; frame generation continues");
-    gw_ = std::max(1u, (w_ + gridStep_ - 1) / gridStep_);
-    gh_ = std::max(1u, (h_ + gridStep_ - 1) / gridStep_);
-
     // These formats are written by compute shaders. Query the actual adapter
     // before allocating resources so unsupported formats produce a useful log.
     RequireTypedUavFormat(dev.Dev(), DXGI_FORMAT_R8_UNORM, "R8_UNORM");
@@ -244,22 +320,13 @@ bool FrameGen::Init(Device& dev, uint32_t srcW, uint32_t srcH, FgQuality q, floa
 
     const std::wstring dir = FgShaderDir();
     
-    // Select shader variants based on quality preset and resolution
-    // For RTX 3070 laptop with high resolution, use optimized variants
+    // Select shader variants based on quality preset and resolution.
     bool useOptimized = (q == FgQuality::Performance && srcH >= 1440);
     
     if (!toY_.Compile(dev.Dev(), dir + L"\\rgba_to_y.hlsl"))       { Shutdown(); return false; }
     if (!down2x_.Compile(dev.Dev(), dir + L"\\downsample2x.hlsl")) { Shutdown(); return false; }
     
-    // Use optimized coarse/refine shaders for high-res performance mode
-    if (useOptimized) {
-        LOGI("FrameGen: loading optimized shaders for RTX 3070 laptop");
-        if (!coarse_.Compile(dev.Dev(), dir + L"\\flow_coarse_optimized.hlsl"))  { Shutdown(); return false; }
-        if (!refine_.Compile(dev.Dev(), dir + L"\\flow_refine_optimized.hlsl"))  { Shutdown(); return false; }
-    } else {
-        if (!coarse_.Compile(dev.Dev(), dir + L"\\flow_coarse.hlsl"))  { Shutdown(); return false; }
-        if (!refine_.Compile(dev.Dev(), dir + L"\\flow_refine.hlsl"))  { Shutdown(); return false; }
-    }
+    if (!LoadFlowShaders(useOptimized)) { Shutdown(); return false; }
     
     if (!blend_.Compile(dev.Dev(), dir + L"\\warp_blend.hlsl"))    { Shutdown(); return false; }
 
@@ -270,23 +337,7 @@ bool FrameGen::Init(Device& dev, uint32_t srcW, uint32_t srcH, FgQuality q, floa
     BuildYChain(a_);
     BuildYChain(b_);
 
-    auto mkFlow = [&](CPtr<ID3D11Texture2D>& tex, CPtr<ID3D11ShaderResourceView>& srv,
-                      CPtr<ID3D11UnorderedAccessView>& uav) {
-        D3D11_TEXTURE2D_DESC td{};
-        td.Width = gw_; td.Height = gh_; td.MipLevels = 1; td.ArraySize = 1;
-        td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; td.SampleDesc.Count = 1;
-        td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-        ThrowIfFailed(dev.Dev()->CreateTexture2D(&td, nullptr, tex.GetAddressOf()), "flow tex");
-        D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
-        sd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-        sd.Texture2D.MipLevels = 1;
-        D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
-        ud.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
-        ThrowIfFailed(dev.Dev()->CreateShaderResourceView(tex.Get(), &sd, srv.GetAddressOf()), "flow srv");
-        ThrowIfFailed(dev.Dev()->CreateUnorderedAccessView(tex.Get(), &ud, uav.GetAddressOf()), "flow uav");
-    };
-    mkFlow(flowA_, flowASrv_, flowAUav_);
-    mkFlow(flowB_, flowBSrv_, flowBUav_);
+    BuildFlowResources();
 
     // Generated output stays at capture resolution. Presenter performs the
     // optional aspect-preserving bilinear fit when the monitor size differs.
@@ -311,6 +362,7 @@ bool FrameGen::Init(Device& dev, uint32_t srcW, uint32_t srcH, FgQuality q, floa
 }
 
 void FrameGen::ApplySettings(FgQuality q, float artifactSup) {
+    const int previousGridStep = gridStep_;
     // RTX 3070 Laptop aggressive mode detection
     // For x2 at 2560x1440, enable ultra-aggressive settings
     bool isAggressiveMode = (q == FgQuality::Performance && w_ >= 2560);
@@ -333,6 +385,22 @@ void FrameGen::ApplySettings(FgQuality q, float artifactSup) {
     case FgQuality::Quality:
         coarseR_ = 7; refineR_ = 2; useRefine_ = true; gridStep_ = 20;
         break;
+    }
+    // Keep the cheaper one-way estimate in Performance mode. Balanced and
+    // Quality pay for a reverse field so the blend pass can reject bad matches.
+    const bool bidirectional = q != FgQuality::Performance;
+    if (bidirectional != useBidirectionalFlow_)
+        hasReverseFlow_ = false;
+    useBidirectionalFlow_ = bidirectional;
+    if (flowA_ && previousGridStep != gridStep_) {
+        BuildFlowResources();
+    }
+    // Settings are applied live on the present thread. Switch shader variants
+    // only when the preset crosses the high-resolution Performance boundary.
+    const bool optimizedShaders = (q == FgQuality::Performance && h_ >= 1440);
+    if (dev_ && flowShaderVariantSet_ && optimizedShaders != flowShadersOptimized_ &&
+        !LoadFlowShaders(optimizedShaders)) {
+        LOGW("FrameGen: keeping the previous flow shader variant after reload failure");
     }
     // Stronger suppression limits extreme motion and tightens the photometric
     // occlusion check. Uncertain pixels also move from a crossfade toward the
@@ -383,23 +451,24 @@ bool FrameGen::GenerateInto(double t, ID3D11UnorderedAccessView* destinationUav)
     p.flowClamp = FlowClampPx();
     p.artifactSuppression = artifactSuppression_;
     p.gridStep = gridStep_;
+    p.searchR = useBidirectionalFlow_ && hasReverseFlow_ ? 1 : 0;
     UploadCb(ctx, cb_.Get(), p);
 
-    ID3D11ShaderResourceView* srvs[3] = {
-        a_.rgbaSrv.Get(), b_.rgbaSrv.Get(), flowBSrv_.Get()
+    ID3D11ShaderResourceView* srvs[4] = {
+        a_.rgbaSrv.Get(), b_.rgbaSrv.Get(), flowForwardSrv_.Get(), flowBSrv_.Get()
     };
     ID3D11UnorderedAccessView* nullUav = nullptr;
     ID3D11SamplerState* sams[2] = { samPoint_.Get(), samLinear_.Get() };
 
     ctx->CSSetConstantBuffers(0, 1, cb_.GetAddressOf());
-    ctx->CSSetShaderResources(0, 3, srvs);
+    ctx->CSSetShaderResources(0, 4, srvs);
     ctx->CSSetSamplers(0, 2, sams);
     ctx->CSSetUnorderedAccessViews(0, 1, &destinationUav, nullptr);
     ctx->CSSetShader(blend_.Get(), nullptr, 0);
     ctx->Dispatch((w_ + 7) / 8, (h_ + 7) / 8, 1);
     ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
-    ID3D11ShaderResourceView* nullSrv[3] = {};
-    ctx->CSSetShaderResources(0, 3, nullSrv);
+    ID3D11ShaderResourceView* nullSrv[4] = {};
+    ctx->CSSetShaderResources(0, 4, nullSrv);
     ctx->CSSetShader(nullptr, nullptr, 0);
     EndGpuTimer(blendTimers_, timingSlot);
     return true;
@@ -409,15 +478,19 @@ bool FrameGen::GenerateInto(double t, ID3D11UnorderedAccessView* destinationUav)
 void FrameGen::Shutdown() {
     neural_.Shutdown();
     a_ = {}; b_ = {};
-    flowA_.Reset(); flowB_.Reset(); flowASrv_.Reset(); flowBSrv_.Reset();
-    flowAUav_.Reset(); flowBUav_.Reset();
+    flowA_.Reset(); flowB_.Reset(); flowForward_.Reset();
+    flowASrv_.Reset(); flowBSrv_.Reset(); flowForwardSrv_.Reset();
+    flowAUav_.Reset(); flowBUav_.Reset(); flowForwardUav_.Reset();
     out_.Reset(); outUav_.Reset(); cb_.Reset(); samPoint_.Reset(); samLinear_.Reset();
     flowTimers_ = {};
     blendTimers_ = {};
+    flowShaderVariantSet_ = false;
+    flowShadersOptimized_ = false;
     flowGpuMs_ = blendGpuMs_ = 0.0f;
     dev_ = nullptr;
     w_ = h_ = gw_ = gh_ = 0;
     hasPrev_ = hasCur_ = hasOutput_ = false;
+    hasReverseFlow_ = false;
 }
 
 } // namespace fs

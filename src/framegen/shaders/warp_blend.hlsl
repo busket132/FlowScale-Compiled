@@ -4,7 +4,8 @@
 // the previous 6-7 bilinear texture samples per output pixel.
 Texture2D<float4> texPrev : register(t0);
 Texture2D<float4> texCur  : register(t1);
-Texture2D<float4> flowTex : register(t2); // xy=flow, z=confidence, w=matching SAD
+Texture2D<float4> flowTex : register(t2); // current -> previous
+Texture2D<float4> reverseFlowTex : register(t3); // previous -> current
 SamplerState samPoint     : register(s0);
 SamplerState samLinear    : register(s1);
 RWTexture2D<float4> dst   : register(u0);
@@ -17,7 +18,7 @@ cbuffer FgParams : register(b0)
     float tau;
     float kOcc;
     float flowClamp;
-    int searchR;
+    int useBidirectionalFlow;
     int refineR;
     int gridStep;
     float artifactSuppression;
@@ -58,8 +59,10 @@ void main(uint3 dt : SV_DispatchThreadID)
         return;
     }
 
-    const float2 F = clamp(flowData.xy, -flowClamp, flowClamp);
+    const float2 rawFlow = flowData.xy;
+    const float2 F = clamp(rawFlow, -flowClamp, flowClamp);
     const float2 uvCur  = uv - F * (1.0 - t) * texel;
+    const float2 uvPrev = uv + F * t * texel;
 
     if (t > 1.0)
     {
@@ -79,7 +82,25 @@ void main(uint3 dt : SV_DispatchThreadID)
         return;
     }
 
-    const float2 uvPrev = uv + F * t * texel;
+    float motionConfidence = flowConfidence;
+    if (useBidirectionalFlow != 0)
+    {
+        const float2 rawUvPrev = uv + rawFlow * t * texel;
+        const float4 reverseData = reverseFlowTex.SampleLevel(samLinear, rawUvPrev, 0);
+        const float consistencyError = length(rawFlow + reverseData.xy);
+        const float consistencyTolerance = max(2.5, length(rawFlow) * 0.20);
+        const float consistencyConfidence = 1.0 - smoothstep(
+            consistencyTolerance * 0.5, consistencyTolerance * 1.5, consistencyError);
+        const float reverseMatchConfidence = sqrt(flowConfidence * saturate(reverseData.z));
+        motionConfidence = reverseMatchConfidence * consistencyConfidence;
+
+        if (motionConfidence < 0.12)
+        {
+            dst[pixel] = float4(max(TemporalFallback(pixel, t), 0.0), 1.0);
+            return;
+        }
+    }
+
     const float3 cPrev = texPrev.SampleLevel(samLinear, uvPrev, 0).rgb;
     const float3 cCur = texCur.SampleLevel(samLinear, uvCur, 0).rgb;
 
@@ -91,7 +112,7 @@ void main(uint3 dt : SV_DispatchThreadID)
     const float occScale = lerp(0.85, 1.35, saturate((kOcc - 8.0) / 12.0));
     const float photoConfidence = exp(-abs(Luma(cPrev) - Luma(cCur)) * occScale /
                                       photoScale);
-    const float predictionConfidence = flowConfidence * photoConfidence;
+    const float predictionConfidence = motionConfidence * photoConfidence;
 
     if (predictionConfidence < 0.20)
     {
