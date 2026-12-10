@@ -13,7 +13,7 @@ static const wchar_t* kOverlayNames[] = { L"Basic", L"Extended" };
 
 std::string Settings::ToJson() const {
     json j;
-    j["settingsVersion"] = 10;
+    j["settingsVersion"] = 11;
     j["fgMode"]       = static_cast<int>(fgMode);
     j["fgQuality"]    = static_cast<int>(fgQuality);
     j["presentMode"]  = static_cast<int>(presentMode);
@@ -45,10 +45,14 @@ void Settings::FromJson(const std::string& text) {
     if (auto v = get("fgQuality"); v.is_number_integer()) fgQuality = static_cast<FgQuality>(std::clamp(v.get<int>(), 0, 2));
     if (auto v = get("presentMode"); v.is_number_integer())
         presentMode = static_cast<PresentMode>(std::clamp(v.get<int>(), 0, 2));
-    // Move existing profiles to the newly added Lossless Scaling-style
-    // Default mode once; users can still select VSync or tearing explicitly.
+    // Older profiles defaulted to unsynchronized composition. Prefer a
+    // vblank-paced output now that PresentMon showed those presents were not
+    // arriving at the display at a stable cadence. Preserve explicit VSync or
+    // ImmediateTearing choices.
     if (settingsVersion < 8)
         presentMode = PresentMode::Default;
+    if (settingsVersion < 11 && presentMode == PresentMode::Default)
+        presentMode = PresentMode::VSync;
     if (auto v = get("pacingPreset"); v.is_number_integer())
         pacingPreset = static_cast<PacingPreset>(std::clamp(v.get<int>(), 0, 2));
     if (auto v = get("overlayMode"); v.is_number_integer())

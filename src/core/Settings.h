@@ -14,9 +14,9 @@ enum class OverlayMode { Basic, Extended };
 struct Settings {
     FgMode     fgMode     = FgMode::X2;   // FG is the primary feature; x2 is the default
     FgQuality  fgQuality  = FgQuality::Balanced;
-    // Default mode uses Present(0, 0), matching Lossless Scaling's sync default.
-    // ImmediateTearing remains a separate explicit opt-in.
-    PresentMode presentMode = PresentMode::Default;
+    // Pace the default output at vertical refresh. ImmediateTearing remains
+    // available for VRR displays; unsynchronized Default is an explicit opt-in.
+    PresentMode presentMode = PresentMode::VSync;
     PacingPreset pacingPreset = PacingPreset::Balanced;
     OverlayMode overlayMode = OverlayMode::Basic;
     bool       predictive = false;        // adds one evenly spaced generated frame per source interval
