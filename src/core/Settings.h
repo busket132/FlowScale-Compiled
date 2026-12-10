@@ -8,6 +8,7 @@ namespace fs {
 enum class FgMode    { Off, X2, X3, X4 };
 enum class FgQuality { Performance, Balanced, Quality };
 enum class PresentMode { VSync, ImmediateTearing, Default };
+enum class PacingPreset { Responsive, Balanced, Smooth };
 
 struct Settings {
     FgMode     fgMode     = FgMode::X2;   // FG is the primary feature; x2 is the default
@@ -15,6 +16,7 @@ struct Settings {
     // Default mode uses Present(0, 0), matching Lossless Scaling's sync default.
     // ImmediateTearing remains a separate explicit opt-in.
     PresentMode presentMode = PresentMode::Default;
+    PacingPreset pacingPreset = PacingPreset::Balanced;
     bool       predictive = false;        // adds one evenly spaced generated frame per source interval
     float      artifactSuppression = 0.50f; // 0..1: clamps flow + occlusion strength
     bool       showHud    = true;
@@ -36,6 +38,7 @@ struct Settings {
     // ---- conversions for the UI layer ----
     static const wchar_t* FgModeName(FgMode m);
     static const wchar_t* FgQualityName(FgQuality q);
+    static const wchar_t* PacingPresetName(PacingPreset p);
 };
 
 } // namespace fs

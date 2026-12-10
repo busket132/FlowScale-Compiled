@@ -46,31 +46,22 @@ static std::wstring ExeOfWindow(HWND hwnd) {
     return slash == std::wstring::npos ? full : full.substr(slash + 1);
 }
 
-std::vector<TargetWindow> Engine::EnumerateTargets() {
-    std::vector<TargetWindow> out;
-    EnumWindows([](HWND h, LPARAM lp) -> BOOL {
-        auto* list = reinterpret_cast<std::vector<TargetWindow>*>(lp);
-        if (!IsWindowVisible(h)) return TRUE;
-        // Never offer our own window as a scaling target.
-        DWORD pid = 0;
-        GetWindowThreadProcessId(h, &pid);
-        if (pid == GetCurrentProcessId()) return TRUE;
-        if (GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) return TRUE;
-        // Skip cloaked UWP ghosts.
-        BOOL cloaked = FALSE;
-        if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked)
-            return TRUE;
-        wchar_t title[256]{};
-        if (!GetWindowTextW(h, title, 256)) return TRUE;
-        if (wcslen(title) < 2) return TRUE;
-        list->push_back({ h, title, ExeOfWindow(h) });
-        return TRUE;
-    }, reinterpret_cast<LPARAM>(&out));
+static std::optional<TargetWindow> DescribeCaptureTarget(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd)) return std::nullopt;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (!pid || pid == GetCurrentProcessId()) return std::nullopt;
+    if (GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) return std::nullopt;
+    BOOL cloaked = FALSE;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked)
+        return std::nullopt;
+    wchar_t title[256]{};
+    if (!GetWindowTextW(hwnd, title, 256) || wcslen(title) < 2) return std::nullopt;
+    return TargetWindow{ hwnd, title, ExeOfWindow(hwnd) };
+}
 
-    std::sort(out.begin(), out.end(), [](const TargetWindow& a, const TargetWindow& b) {
-        return a.title < b.title;
-    });
-    return out;
+std::optional<TargetWindow> Engine::DescribeTarget(HWND hwnd) {
+    return DescribeCaptureTarget(hwnd);
 }
 
 // --------------------------------------------------------------- lifecycle ----
@@ -220,7 +211,7 @@ void Engine::PresentLoop(std::stop_token st) {
 
     // Keep at most two source segments of pending output. The second segment
     // absorbs producer/consumer phase drift without allowing an unbounded backlog.
-    constexpr size_t kMaxOutputQueue = 10; // Two segments at the largest factor.
+    constexpr size_t kMaxOutputQueue = 10; // Bounded queue; preset may use up to 2.5 source segments.
     constexpr size_t kMaxOutputSlots = 10;
     constexpr double kMinPlayoutDelay = 0.008;
     constexpr double kMaxPlayoutDelay = 0.120;
@@ -392,7 +383,8 @@ void Engine::PresentLoop(std::stop_token st) {
                  !presenter_.TearingSupported());
             // Keep DXGI's normal low-latency queue in Default mode; the bounded
             // software queue handles source timing and stale-frame recovery.
-            presenter_.SetFrameLatencyLimit(effectiveVSync ? 1u : 3u);
+            presenter_.SetFrameLatencyLimit(
+                (effectiveVSync || s.pacingPreset == PacingPreset::Responsive) ? 1u : 3u);
 
             // A mode switch invalidates the temporal pair. Discard its pending
             // output and rebuild history from the next captured source frame.
@@ -464,8 +456,11 @@ void Engine::PresentLoop(std::stop_token st) {
                 const int factor = configuredFactor;
                 const int outputFactor = (s.fgMode != FgMode::Off && s.predictive)
                     ? factor + 1 : factor;
+                const double queueSegments = s.pacingPreset == PacingPreset::Responsive ? 1.0
+                    : s.pacingPreset == PacingPreset::Smooth ? 2.5 : 2.0;
                 outputQueueLimit = static_cast<size_t>(std::clamp(
-                    outputFactor * 2, 1, static_cast<int>(kMaxOutputQueue)));
+                    static_cast<int>(std::ceil(outputFactor * queueSegments)), 1,
+                    static_cast<int>(kMaxOutputQueue)));
                 while (output.size() > outputQueueLimit) dropOldestOutput();
                 const double outputInterval = sourceIntervalEma /
                     static_cast<double>(std::max(1, outputFactor));
@@ -487,10 +482,15 @@ void Engine::PresentLoop(std::stop_token st) {
                         ? sourceJitter.Percentile(0.95) : 0.0;
                     const double lateP95 = presentLateness.Count() >= 12
                         ? presentLateness.Percentile(0.95) : 0.0;
-                    const double minHeadroom = outputInterval * 0.75;
-                    const double maxHeadroom = outputInterval * 1.50;
+                    const double minHeadroom = outputInterval *
+                        (s.pacingPreset == PacingPreset::Responsive ? 0.20
+                         : s.pacingPreset == PacingPreset::Smooth ? 1.25 : 0.75);
+                    const double maxHeadroom = outputInterval *
+                        (s.pacingPreset == PacingPreset::Responsive ? 0.75
+                         : s.pacingPreset == PacingPreset::Smooth ? 2.00 : 1.50);
+                    const double jitterScale = s.pacingPreset == PacingPreset::Responsive ? 0.5 : 1.0;
                     const double adaptiveHeadroom = queueHasHeadroom
-                        ? std::clamp(minHeadroom + std::max(jitterP95, lateP95),
+                        ? std::clamp(minHeadroom + std::max(jitterP95, lateP95) * jitterScale,
                                      minHeadroom, maxHeadroom)
                         : minHeadroom;
                     const double targetDelay = std::clamp(

@@ -1,8 +1,7 @@
 // FlowScale — per-game profiles (%APPDATA%\FlowScale\profiles.json).
 //
 // A profile snapshots a Settings struct plus a match rule (executable name and/or
-// window title substring). When the user picks a target window, the store returns
-// the first matching profile so settings snap back automatically per game.
+// window title substring) for the corresponding foreground application.
 #pragma once
 #include <optional>
 #include <string>

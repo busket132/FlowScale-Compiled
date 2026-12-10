@@ -2,8 +2,8 @@
 //
 // Painting model: WM_PAINT -> a D2D hwnd render target redraws the whole
 // window (background, sidebar, panels, sliders, switches, accent button).
-// Native widgets survive only where the OS is genuinely better: the target,
-// GPU, frame-gen, quality and presentation combo boxes plus the FPS-cap edit — both
+// Native widgets survive only where the OS is genuinely better: the GPU,
+// frame-gen, quality, pacing and presentation combo boxes plus the FPS-cap edit — both
 // restyled dark via owner-draw + the DarkMode_Explorer theme class.
 #include "app/MainWindow.h"
 #include "util/Common.h"
@@ -28,7 +28,7 @@ namespace pal {
     constexpr unsigned Sidebar = 0x212228;
     constexpr unsigned Panel   = 0x24252B;
     constexpr unsigned Hover   = 0x2D2E35;
-    constexpr unsigned PanelIn = 0x2A2B31;   // inset controls (refresh button)
+    constexpr unsigned PanelIn = 0x2A2B31;   // inset controls
     constexpr unsigned Border  = 0x2F3038;
     constexpr unsigned Accent  = 0x3B82F6;
     constexpr unsigned AccentH = 0x4C8DFF;
@@ -131,13 +131,14 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         BuildChildren();
         RefreshProfileRows();
         RefreshGpuList();
-        RefreshTargetList();
+        TrackActiveWindow();
         SyncComboSelections();
         // Global hotkeys (work while any app has focus):
         RegisterHotKey(h, 1, MOD_CONTROL | MOD_ALT, 'S');   // start / stop
         RegisterHotKey(h, 2, MOD_CONTROL | MOD_ALT, 'G');   // cycle frame-gen mode
         RegisterHotKey(h, 3, MOD_CONTROL | MOD_ALT, 'H');   // toggle FPS overlay
         SetTimer(h, kTimerStatus, 1000, nullptr);
+        SetTimer(h, kTimerTrack, 200, nullptr);
         UpdateStatus();
         return 0;
     }
@@ -173,7 +174,7 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         D2DCreateDpiResources();
 
         // Existing native controls keep the old HFONT until explicitly updated.
-        const int controlIds[] = { IDC_TARGET, IDC_GPU, IDC_FGMODE, IDC_QUAL, IDC_FPS_CAP, IDC_PRESENT_MODE };
+        const int controlIds[] = { IDC_GPU, IDC_FGMODE, IDC_QUAL, IDC_FPS_CAP, IDC_PRESENT_MODE, IDC_PACING };
         for (int id : controlIds) {
             if (HWND control = GetDlgItem(h, id))
                 SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(gfont_), TRUE);
@@ -229,6 +230,7 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == kTimerCount) CountTick();
         else if (wp == kTimerStatus) UpdateStatus();
+        else if (wp == kTimerTrack) TrackActiveWindow();
         return 0;
 
     case WM_HOTKEY: {
@@ -258,7 +260,7 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (!Engine::I().Running()) statusText_ = L"GPU selection saved for next start";
             InvalidateRect(hwnd_, nullptr, FALSE);
         } else if (code == CBN_SELCHANGE &&
-                   (id == IDC_FGMODE || id == IDC_QUAL || id == IDC_TARGET || id == IDC_PRESENT_MODE)) {
+                   (id == IDC_FGMODE || id == IDC_QUAL || id == IDC_PACING || id == IDC_PRESENT_MODE)) {
             if (id == IDC_PRESENT_MODE) {
                 const int selected = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_PRESENT_MODE));
                 if (selected >= 0)
@@ -313,8 +315,6 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (countdown_) CancelCountdown(L"Start cancelled");
             else if (running_) StopEngine();
             else BeginCountdown();
-        } else if (hit == HIT_REFRESH) {
-            RefreshTargetList();
         } else if (hit == HIT_PLUS) {
             SaveCurrentAsProfile();
         } else if (hit == HIT_MINUS) {
@@ -353,6 +353,7 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
         KillTimer(h, kTimerStatus);
         KillTimer(h, kTimerCount);
+        KillTimer(h, kTimerTrack);
         UnregisterHotKey(h, 1); UnregisterHotKey(h, 2); UnregisterHotKey(h, 3);
         Engine::I().Stop();
         if (gfont_) { DeleteObject(gfont_); gfont_ = nullptr; }
@@ -513,14 +514,7 @@ void MainWindow::Layout() {
     geo_.scaleBtn = { mx + mw - Dp(132), Dp(24), mx + mw, Dp(64) };
 
     int y = Dp(lay::FirstPanelY);
-    {   // TARGET
-        const int p = y;
-        geo_.refresh = { mx + mw - Dp(lay::PanelPad) - Dp(58), p + Dp(38),
-                         mx + mw - Dp(lay::PanelPad),          p + Dp(38) + Dp(26) };
-        MoveChild(IDC_TARGET, mx + Dp(lay::PanelPad), p + Dp(38),
-                  mw - 2 * Dp(lay::PanelPad) - Dp(58) - Dp(10), Dp(26));
-        y += Dp(lay::TargetH + lay::Gap);
-    }
+    y += Dp(lay::TargetH + lay::Gap); // Active-window status panel has no child controls.
     // OUTPUT / GPU selector. The selected adapter owns capture, FrameGen and
     // presentation; changing it rebuilds the D3D device on the next start.
     {
@@ -533,12 +527,14 @@ void MainWindow::Layout() {
     y += Dp(lay::OutputH + lay::Gap);
     {   // FRAME GENERATION
         const int p = y;
-        const int half = (mw - 2 * Dp(lay::PanelPad) - Dp(12)) / 2;
-        MoveChild(IDC_FGMODE, mx + Dp(lay::PanelPad), p + Dp(48), half, Dp(26));
-        MoveChild(IDC_QUAL, mx + Dp(lay::PanelPad) + half + Dp(12), p + Dp(48), half, Dp(26));
+        const int thirdGap = Dp(8);
+        const int third = (mw - 2 * Dp(lay::PanelPad) - 2 * thirdGap) / 3;
+        MoveChild(IDC_FGMODE, mx + Dp(lay::PanelPad), p + Dp(48), third, Dp(26));
+        MoveChild(IDC_QUAL, mx + Dp(lay::PanelPad) + third + thirdGap, p + Dp(48), third, Dp(26));
+        MoveChild(IDC_PACING, mx + Dp(lay::PanelPad) + 2 * (third + thirdGap), p + Dp(48), third, Dp(26));
         geo_.slArt  = { mx + Dp(lay::PanelPad), p + Dp(108), mx + mw - Dp(lay::PanelPad), p + Dp(128) };
-        geo_.swPred = { mx + Dp(lay::PanelPad) + half - sw, p + Dp(146),
-                        mx + Dp(lay::PanelPad) + half,      p + Dp(146) + Dp(20) };
+        geo_.swPred = { mx + mw - Dp(lay::PanelPad) - sw, p + Dp(146),
+                        mx + mw - Dp(lay::PanelPad),      p + Dp(146) + Dp(20) };
         y += Dp(lay::FgH + lay::Gap);
     }
     {   // OVERLAY
@@ -572,11 +568,11 @@ void MainWindow::BuildChildren() {
         }
     };
     const DWORD combo = DWORD(CBS_DROPDOWNLIST) | DWORD(CBS_OWNERDRAWFIXED) | DWORD(CBS_HASSTRINGS);
-    mk(L"COMBOBOX", combo | DWORD(WS_VSCROLL), IDC_TARGET);
     mk(L"COMBOBOX", combo | DWORD(WS_VSCROLL), IDC_GPU);
     mk(L"COMBOBOX", combo, IDC_PRESENT_MODE);
     mk(L"COMBOBOX", combo, IDC_FGMODE);
     mk(L"COMBOBOX", combo, IDC_QUAL);
+    mk(L"COMBOBOX", combo, IDC_PACING);
     mk(L"EDIT", DWORD(WS_BORDER) | DWORD(ES_CENTER) | DWORD(ES_NUMBER), IDC_FPS_CAP);
     SetDlgItemTextW(hwnd_, IDC_FPS_CAP, L"0");
 
@@ -584,6 +580,8 @@ void MainWindow::BuildChildren() {
         ComboBox_AddString(GetDlgItem(hwnd_, IDC_FGMODE), Settings::FgModeName(FgMode(m)));
     for (int q = 0; q <= 2; ++q)
         ComboBox_AddString(GetDlgItem(hwnd_, IDC_QUAL), Settings::FgQualityName(FgQuality(q)));
+    for (int p = 0; p <= 2; ++p)
+        ComboBox_AddString(GetDlgItem(hwnd_, IDC_PACING), Settings::PacingPresetName(PacingPreset(p)));
     ComboBox_AddString(GetDlgItem(hwnd_, IDC_PRESENT_MODE), L"VSync (wait for vertical refresh)");
     ComboBox_AddString(GetDlgItem(hwnd_, IDC_PRESENT_MODE), L"Immediate (tearing / VRR)");
     ComboBox_AddString(GetDlgItem(hwnd_, IDC_PRESENT_MODE), L"Default (no VSync, no tearing)");
@@ -681,12 +679,16 @@ void MainWindow::PaintMain() {
 
     int y = Dp(lay::FirstPanelY);
 
-    // ---- TARGET ----
-    panel(y, Dp(lay::TargetH), L"TARGET");
+    // ---- ACTIVE WINDOW ----
+    panel(y, Dp(lay::TargetH), running_ ? L"CAPTURE TARGET" : L"ACTIVE WINDOW");
     {
-        const bool hotR = hover_ == HIT_REFRESH;
-        FillRound(geo_.refresh, Dpf(6), hotR ? pal::Hover : pal::PanelIn);
-        Txt(geo_.refresh, L"REFRESH", fTiny_, hotR ? pal::Text : pal::Text2);
+        const wchar_t* title = activeTarget_ ? activeTarget_->title.c_str()
+            : L"Activate an app to track it automatically";
+        Txt({ mx + Dp(lay::PanelPad), y + Dp(35), mx + mw - Dp(lay::PanelPad), y + Dp(54) },
+            title, fLabel_, activeTarget_ ? pal::Text2 : pal::Text3);
+        if (activeTarget_ && !activeTarget_->exe.empty())
+            Txt({ mx + Dp(lay::PanelPad), y + Dp(56), mx + mw - Dp(lay::PanelPad), y + Dp(72) },
+                activeTarget_->exe.c_str(), fTiny_, pal::Text3);
     }
     y += Dp(lay::TargetH + lay::Gap);
 
@@ -702,9 +704,11 @@ void MainWindow::PaintMain() {
     panel(y, Dp(lay::FgH), L"FRAME GENERATION");
     {
         const int p = y;
-        const int half = (mw - 2 * Dp(lay::PanelPad) - Dp(12)) / 2;
-        caption(mx + Dp(lay::PanelPad), p + Dp(30), half, L"Mode");
-        caption(mx + Dp(lay::PanelPad) + half + Dp(12), p + Dp(30), half, L"Flow quality");
+        const int thirdGap = Dp(8);
+        const int third = (mw - 2 * Dp(lay::PanelPad) - 2 * thirdGap) / 3;
+        caption(mx + Dp(lay::PanelPad), p + Dp(30), third, L"Mode");
+        caption(mx + Dp(lay::PanelPad) + third + thirdGap, p + Dp(30), third, L"Flow quality");
+        caption(mx + Dp(lay::PanelPad) + 2 * (third + thirdGap), p + Dp(30), third, L"Pacing");
 
         wchar_t v[32];
         swprintf_s(v, L"%d%%", int(ui_.artifactSuppression * 100.f + 0.5f));
@@ -732,7 +736,6 @@ void MainWindow::PaintMain() {
 // ------------------------------------------------------------ interaction --
 int MainWindow::HitTest(int x, int y) const {
     if (InR(geo_.scaleBtn, x, y)) return HIT_SCALE;
-    if (InR(geo_.refresh, x, y))  return HIT_REFRESH;
     if (InR(geo_.plus, x, y))     return HIT_PLUS;
     if (InR(geo_.minus, x, y))    return HIT_MINUS;
     if (InR(geo_.slArt, x, y))    return HIT_SL_ART;
@@ -776,6 +779,7 @@ void MainWindow::SyncComboSelections() {
     ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_PRESENT_MODE), int(ui_.presentMode));
     ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_FGMODE), int(ui_.fgMode));
     ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_QUAL), int(ui_.fgQuality));
+    ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_PACING), int(ui_.pacingPreset));
     SetDlgItemInt(hwnd_, IDC_FPS_CAP, UINT(std::max(0, ui_.fpsCap)), FALSE);
 }
 
@@ -784,11 +788,13 @@ void MainWindow::CollectSettings(Settings& s) const {
     const int gpu = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_GPU));
     const int m = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_FGMODE));
     const int q = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_QUAL));
+    const int pacing = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_PACING));
     const int pm = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_PRESENT_MODE));
     s.gpuAdapterLuid = (gpu > 0 && static_cast<size_t>(gpu - 1) < gpuAdapters_.size())
         ? gpuAdapters_[static_cast<size_t>(gpu - 1)].luid : 0;
     if (m >= 0) s.fgMode = FgMode(m);
     if (q >= 0) s.fgQuality = FgQuality(q);
+    if (pacing >= 0) s.pacingPreset = static_cast<PacingPreset>(std::clamp(pacing, 0, 2));
     if (pm >= 0) s.presentMode = static_cast<PresentMode>(std::clamp(pm, 0, 2));
     s.fpsCap = int(GetDlgItemInt(hwnd_, IDC_FPS_CAP, nullptr, FALSE));
     s.targetHwnd = nullptr;
@@ -828,16 +834,30 @@ void MainWindow::RefreshGpuList() {
     }
 }
 
-void MainWindow::RefreshTargetList() {
-    building_ = true;
-    ComboBox_ResetContent(GetDlgItem(hwnd_, IDC_TARGET));
-    targets_ = Engine::EnumerateTargets();
-    for (const auto& t : targets_) {
-        const std::wstring entry = t.title + L"  [" + t.exe + L"]";
-        ComboBox_AddString(GetDlgItem(hwnd_, IDC_TARGET), entry.c_str());
+void MainWindow::TrackActiveWindow() {
+    if (Engine::I().Running() || !hwnd_) return;
+    HWND foreground = GetForegroundWindow();
+    if (!foreground) return;
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(foreground, &pid);
+    if (pid == GetCurrentProcessId()) {
+        if (activeTarget_ && !IsWindow(activeTarget_->hwnd)) {
+            activeTarget_.reset();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        return; // Keep the last external foreground window while using FlowScale.
     }
-    if (!targets_.empty()) ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_TARGET), 0);
-    building_ = false;
+
+    if (HWND root = GetAncestor(foreground, GA_ROOT)) foreground = root;
+    auto candidate = Engine::DescribeTarget(foreground);
+    const bool changed = candidate.has_value() != activeTarget_.has_value() ||
+        (candidate && activeTarget_ &&
+         (candidate->hwnd != activeTarget_->hwnd || candidate->title != activeTarget_->title ||
+          candidate->exe != activeTarget_->exe));
+    if (!changed) return;
+    activeTarget_ = std::move(candidate);
+    InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void MainWindow::RefreshProfileRows() {
@@ -860,11 +880,10 @@ void MainWindow::SelectProfile(int idx) {
 
 void MainWindow::SaveCurrentAsProfile() {
     Profile p;
-    const int sel = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_TARGET));
-    if (sel >= 0 && sel < int(targets_.size())) {
-        p.matchExe = targets_[sel].exe;
-        p.matchTitle = targets_[sel].title;
-        p.name = targets_[sel].exe;
+    if (activeTarget_) {
+        p.matchExe = activeTarget_->exe;
+        p.matchTitle = activeTarget_->title;
+        p.name = activeTarget_->exe.empty() ? activeTarget_->title : activeTarget_->exe;
     } else {
         p.name = L"Profile " + std::to_wstring(profiles_.All().size() + 1);
     }
@@ -898,14 +917,14 @@ void MainWindow::DeleteSelectedProfile() {
 
 // ------------------------------------------------------- start/stop + status --
 void MainWindow::BeginCountdown() {
-    const int sel = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_TARGET));
-    if (sel < 0 || sel >= int(targets_.size())) {
-        statusText_ = L"Pick a target window first";
+    TrackActiveWindow();
+    if (!activeTarget_ || !IsWindow(activeTarget_->hwnd)) {
+        statusText_ = L"Activate the app you want to capture first";
         InvalidateRect(hwnd_, nullptr, FALSE);
         return;
     }
     startFailed_ = false;
-    countdown_ = 5;                                      // 5 s to focus the game window
+    countdown_ = 2;                                      // 2 s to switch to the tracked app if needed
     SetTimer(hwnd_, kTimerCount, 1000, nullptr);
     UpdateStatus();
 }
@@ -918,6 +937,7 @@ void MainWindow::CancelCountdown(const wchar_t* why) {
 }
 
 void MainWindow::CountTick() {
+    TrackActiveWindow();
     --countdown_;
     if (countdown_ <= 0) {
         KillTimer(hwnd_, kTimerCount);
@@ -929,15 +949,15 @@ void MainWindow::CountTick() {
 }
 
 void MainWindow::StartEngine() {
-    const int sel = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_TARGET));
-    if (sel < 0 || sel >= int(targets_.size())) {
-        statusText_ = L"Pick a target window first";
+    TrackActiveWindow();
+    if (!activeTarget_ || !IsWindow(activeTarget_->hwnd)) {
+        statusText_ = L"No active app to capture — activate one and retry";
         InvalidateRect(hwnd_, nullptr, FALSE);
         return;
     }
     Settings s;
     CollectSettings(s);
-    if (!Engine::I().Start(targets_[sel].hwnd, s)) {
+    if (!Engine::I().Start(activeTarget_->hwnd, s)) {
         startFailed_ = true;
         statusText_ = L"Start failed \x2014 open %LOCALAPPDATA%\\FlowScale\\flowscale.log";
         UpdateStatus();
@@ -958,7 +978,7 @@ void MainWindow::UpdateStatus() {
     if (HWND gpu = GetDlgItem(hwnd_, IDC_GPU)) EnableWindow(gpu, running_ ? FALSE : TRUE);
     if (countdown_ > 0) {
         statusText_ = L"Starting in " + std::to_wstring(countdown_)
-                    + L" \x2014 focus the game window (click SCALE to cancel)";
+                    + L" \x2014 switch to the app to capture (click SCALE to cancel)";
     } else if (running_) {
         startFailed_ = false;
         const HudState h = Engine::I().stats.Snapshot();
@@ -967,7 +987,7 @@ void MainWindow::UpdateStatus() {
                    double(h.srcFps), double(h.genFps), double(h.latencyP50));
         statusText_ = buf;
     } else if (!startFailed_) {
-        statusText_ = L"Stopped \x00B7 pick a window, adjust, then SCALE (5 s head-start)";
+        statusText_ = L"Stopped \x00B7 activate an app, adjust, then SCALE (2 s head-start)";
     }
     InvalidateRect(hwnd_, nullptr, FALSE);
 }

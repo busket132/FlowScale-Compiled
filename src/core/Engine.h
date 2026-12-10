@@ -8,6 +8,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stop_token>
 #include <thread>
 #include <vector>
@@ -39,8 +40,8 @@ public:
     void ApplySettings(const Settings& s);
     Settings CurrentSettings() const;
 
-    // Window picker data.
-    static std::vector<TargetWindow> EnumerateTargets();
+    // Validate and describe a foreground window for automatic capture tracking.
+    static std::optional<TargetWindow> DescribeTarget(HWND hwnd);
 
     bool TargetClosed() const;
 
