@@ -1,8 +1,7 @@
 // FlowScale — frame generation: flow-based interpolation engine + optional neural modes.
 //
 // Pipeline on every new real frame (Flow-based mode):
-//   rgba_to_y_half -> yB (1/2) -> downsample2x -> yC (1/4)
-//   flow_coarse/refine(current, previous) -> forward flow (source-px vectors)
+//   rgba_to_y_half -> six-level luma pyramid -> coarse-to-fine block flow
 //   Balanced/Quality also estimate reverse flow for forward-backward checks.
 // On generated ticks:
 //   warp_blend(prev, cur, forward/reverse flow, t) -> generated RGBA
@@ -100,14 +99,22 @@ public:
     uint32_t Height() const { return h_; }
 
 private:
-    struct YChain {  // rgba + reduced luma pyramid (1/2 / 1/4)
+    static constexpr int kPyramidLevels = 6; // half-resolution through 1/64 input
+    struct YChain {  // rgba + half-resolution luma pyramid
         CPtr<ID3D11Texture2D> rgba;
         CPtr<ID3D11Texture2D> half, quart;
         CPtr<ID3D11ShaderResourceView> rgbaSrv, halfSrv, quartSrv;
         CPtr<ID3D11UnorderedAccessView> halfUav, quartUav;
+        std::array<CPtr<ID3D11Texture2D>, kPyramidLevels - 2> lower;
+        std::array<CPtr<ID3D11ShaderResourceView>, kPyramidLevels - 2> lowerSrv;
+        std::array<CPtr<ID3D11UnorderedAccessView>, kPyramidLevels - 2> lowerUav;
     };
     void BuildYChain(YChain& y);
     void ComputeYChain(YChain& y);          // rgba -> full -> half -> quart
+    ID3D11ShaderResourceView* LumaSrv(const YChain& y, int level) const;
+    ID3D11UnorderedAccessView* LumaUav(YChain& y, int level) const;
+    uint32_t LumaWidth(int level) const;
+    uint32_t LumaHeight(int level) const;
     void BuildFlowResources();
     bool LoadFlowShaders(bool optimized);
     void RecomputeFlow();                   // coarse (+ refine) after each real frame
@@ -120,7 +127,16 @@ private:
     void PollGpuTimerRing(GpuTimerRing& ring, float& emaMs);
     int BeginGpuTimer(GpuTimerRing& ring, float& emaMs);
     void EndGpuTimer(GpuTimerRing& ring, int slot);
-    float FlowClampPx() const { return clampFrac_ * float(std::min(w_, h_)); }
+    float FlowClampPx() const {
+        const float minDim = float(std::min(w_, h_));
+        const float configured = clampFrac_ * minDim;
+        if (!usePyramidFlow_) return configured;
+        // The hierarchical search is designed to follow larger screen motion;
+        // keep the clamp from discarding those vectors before the warp check.
+        const float opticalFlowLimit = std::min(128.0f * (1.0f - 0.35f * artifactSuppression_),
+                                                minDim * 0.45f);
+        return std::max(configured, opticalFlowLimit);
+    }
 
     Device* dev_ = nullptr;
     NeuralEngine neural_;
@@ -134,12 +150,15 @@ private:
     CPtr<ID3D11Texture2D> flowA_, flowB_, flowForward_;
     CPtr<ID3D11ShaderResourceView> flowASrv_, flowBSrv_, flowForwardSrv_;
     CPtr<ID3D11UnorderedAccessView> flowAUav_, flowBUav_, flowForwardUav_;
+    std::array<CPtr<ID3D11Texture2D>, kPyramidLevels> flowPyramid_;
+    std::array<CPtr<ID3D11ShaderResourceView>, kPyramidLevels> flowPyramidSrv_;
+    std::array<CPtr<ID3D11UnorderedAccessView>, kPyramidLevels> flowPyramidUav_;
     CPtr<ID3D11Texture2D> out_;
     CPtr<ID3D11UnorderedAccessView> outUav_;
     CPtr<ID3D11Buffer> cb_;
     CPtr<ID3D11SamplerState> samPoint_, samLinear_;
 
-    CShader toY_, down2x_, coarse_, refine_, blend_;
+    CShader toY_, down2x_, coarse_, refine_, pyramidFlow_, blend_;
 
     // Timestamp queries never stall the render thread: results are polled
     // several frames later and smoothed into per-stage GPU-time estimates.
@@ -150,6 +169,7 @@ private:
     int   coarseR_ = 12, refineR_ = 5;
     int   gridStep_ = 8;
     bool  useRefine_ = true;
+    bool  usePyramidFlow_ = false;
     bool  useBidirectionalFlow_ = true;
     bool  flowShaderVariantSet_ = false;
     bool  flowShadersOptimized_ = false;

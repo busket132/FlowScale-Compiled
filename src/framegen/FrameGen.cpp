@@ -18,6 +18,25 @@ static void RequireTypedUavFormat(ID3D11Device* device, DXGI_FORMAT format, cons
     }
 }
 
+struct FlowPyramidCb {
+    uint32_t lumaSize[2];
+    uint32_t flowSize[2];
+    int32_t gridStep;
+    int32_t levelScale;
+    int32_t searchRadius;
+    int32_t usePrior;
+};
+static_assert(sizeof(FlowPyramidCb) == 32, "flow pyramid cbuffer layout drift");
+
+static void UploadFlowPyramidCb(ID3D11DeviceContext* ctx, ID3D11Buffer* cb,
+                                const FlowPyramidCb& v) {
+    D3D11_MAPPED_SUBRESOURCE m{};
+    if (SUCCEEDED(ctx->Map(cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+        memcpy(m.pData, &v, sizeof(v));
+        ctx->Unmap(cb, 0);
+    }
+}
+
 
 
 bool FrameGen::CreateGpuTimerRing(GpuTimerRing& ring) {
@@ -134,6 +153,40 @@ void FrameGen::BuildYChain(YChain& y) {
     makeSrv(y.quart.Get(), DXGI_FORMAT_R8_UNORM, y.quartSrv);
     makeUav(y.half.Get(), DXGI_FORMAT_R8_UNORM, y.halfUav);
     makeUav(y.quart.Get(), DXGI_FORMAT_R8_UNORM, y.quartUav);
+
+    uint32_t levelW = quartW;
+    uint32_t levelH = quartH;
+    for (size_t i = 0; i < y.lower.size(); ++i) {
+        levelW = std::max(1u, levelW / 2);
+        levelH = std::max(1u, levelH / 2);
+        makeTex(levelW, levelH, DXGI_FORMAT_R8_UNORM, lumaBind, y.lower[i]);
+        makeSrv(y.lower[i].Get(), DXGI_FORMAT_R8_UNORM, y.lowerSrv[i]);
+        makeUav(y.lower[i].Get(), DXGI_FORMAT_R8_UNORM, y.lowerUav[i]);
+    }
+}
+
+ID3D11ShaderResourceView* FrameGen::LumaSrv(const YChain& y, int level) const {
+    if (level <= 0) return y.halfSrv.Get();
+    if (level == 1) return y.quartSrv.Get();
+    return y.lowerSrv[static_cast<size_t>(std::min(level - 2, kPyramidLevels - 3))].Get();
+}
+
+ID3D11UnorderedAccessView* FrameGen::LumaUav(YChain& y, int level) const {
+    if (level <= 0) return y.halfUav.Get();
+    if (level == 1) return y.quartUav.Get();
+    return y.lowerUav[static_cast<size_t>(std::min(level - 2, kPyramidLevels - 3))].Get();
+}
+
+uint32_t FrameGen::LumaWidth(int level) const {
+    uint32_t value = std::max(1u, w_ / 2);
+    for (int i = 0; i < level; ++i) value = std::max(1u, value / 2);
+    return value;
+}
+
+uint32_t FrameGen::LumaHeight(int level) const {
+    uint32_t value = std::max(1u, h_ / 2);
+    for (int i = 0; i < level; ++i) value = std::max(1u, value / 2);
+    return value;
 }
 
 void FrameGen::ComputeYChain(YChain& y) {
@@ -166,6 +219,29 @@ void FrameGen::ComputeYChain(YChain& y) {
     const uint32_t quartH = std::max(1u, halfH / 2);
     dispatchLuma(toY_, y.rgbaSrv.Get(), y.halfUav, w_, h_, halfW, halfH);
     dispatchLuma(down2x_, y.halfSrv.Get(), y.quartUav, halfW, halfH, quartW, quartH);
+    if (!usePyramidFlow_) return;
+    uint32_t srcW = quartW;
+    uint32_t srcH = quartH;
+    ID3D11ShaderResourceView* srcSrv = y.quartSrv.Get();
+    for (int level = 2; level < kPyramidLevels; ++level) {
+        const uint32_t dstW = LumaWidth(level);
+        const uint32_t dstH = LumaHeight(level);
+        ID3D11UnorderedAccessView* dstUav = LumaUav(y, level);
+        FgCb p{};
+        p.srcSize[0] = srcW; p.srcSize[1] = srcH;
+        p.dstSize[0] = dstW; p.dstSize[1] = dstH;
+        UploadCb(ctx, cb_.Get(), p);
+        ctx->CSSetConstantBuffers(0, 1, cb_.GetAddressOf());
+        ctx->CSSetShaderResources(0, 1, &srcSrv);
+        ctx->CSSetUnorderedAccessViews(0, 1, &dstUav, nullptr);
+        ctx->CSSetShader(down2x_.Get(), nullptr, 0);
+        ctx->Dispatch((dstW + 7) / 8, (dstH + 7) / 8, 1);
+        ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+        ctx->CSSetShaderResources(0, 1, nullSrv);
+        ctx->CSSetShader(nullptr, nullptr, 0);
+        srcW = dstW; srcH = dstH;
+        srcSrv = LumaSrv(y, level);
+    }
 }
 
 void FrameGen::BuildFlowResources() {
@@ -174,11 +250,15 @@ void FrameGen::BuildFlowResources() {
     flowA_.Reset(); flowB_.Reset(); flowForward_.Reset();
     flowASrv_.Reset(); flowBSrv_.Reset(); flowForwardSrv_.Reset();
     flowAUav_.Reset(); flowBUav_.Reset(); flowForwardUav_.Reset();
+    for (auto& tex : flowPyramid_) tex.Reset();
+    for (auto& srv : flowPyramidSrv_) srv.Reset();
+    for (auto& uav : flowPyramidUav_) uav.Reset();
 
-    auto mkFlow = [&](CPtr<ID3D11Texture2D>& tex, CPtr<ID3D11ShaderResourceView>& srv,
+    auto mkFlow = [&](uint32_t width, uint32_t height,
+                      CPtr<ID3D11Texture2D>& tex, CPtr<ID3D11ShaderResourceView>& srv,
                       CPtr<ID3D11UnorderedAccessView>& uav) {
         D3D11_TEXTURE2D_DESC td{};
-        td.Width = gw_; td.Height = gh_; td.MipLevels = 1; td.ArraySize = 1;
+        td.Width = width; td.Height = height; td.MipLevels = 1; td.ArraySize = 1;
         td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; td.SampleDesc.Count = 1;
         td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
         ThrowIfFailed(dev_->Dev()->CreateTexture2D(&td, nullptr, tex.GetAddressOf()), "flow tex");
@@ -194,9 +274,18 @@ void FrameGen::BuildFlowResources() {
         ThrowIfFailed(dev_->Dev()->CreateUnorderedAccessView(tex.Get(), &ud, uav.GetAddressOf()),
                       "flow uav");
     };
-    mkFlow(flowA_, flowASrv_, flowAUav_);
-    mkFlow(flowB_, flowBSrv_, flowBUav_);
-    mkFlow(flowForward_, flowForwardSrv_, flowForwardUav_);
+    mkFlow(gw_, gh_, flowA_, flowASrv_, flowAUav_);
+    mkFlow(gw_, gh_, flowB_, flowBSrv_, flowBUav_);
+    mkFlow(gw_, gh_, flowForward_, flowForwardSrv_, flowForwardUav_);
+    uint32_t levelW = gw_, levelH = gh_;
+    for (int level = 0; level < kPyramidLevels; ++level) {
+        if (level > 0) {
+            levelW = std::max(1u, (levelW + 1) / 2);
+            levelH = std::max(1u, (levelH + 1) / 2);
+        }
+        mkFlow(levelW, levelH, flowPyramid_[level], flowPyramidSrv_[level],
+               flowPyramidUav_[level]);
+    }
     hasReverseFlow_ = false;
 }
 
@@ -274,16 +363,78 @@ void FrameGen::RecomputeFlow() {
         }
     };
 
+    auto computePyramidDirection = [&](const YChain& previous, const YChain& current) {
+        // The flow grid is halved with each luma level. Coarse estimates remain
+        // in source-pixel units and seed a small residual search at the next level.
+        std::array<uint32_t, kPyramidLevels> flowWidths{};
+        std::array<uint32_t, kPyramidLevels> flowHeights{};
+        uint32_t flowW = gw_, flowH = gh_;
+        for (int level = 0; level < kPyramidLevels; ++level) {
+            if (level > 0) {
+                flowW = std::max(1u, (flowW + 1) / 2);
+                flowH = std::max(1u, (flowH + 1) / 2);
+            }
+            flowWidths[level] = flowW;
+            flowHeights[level] = flowH;
+        }
+        for (int level = kPyramidLevels - 1; level >= 0; --level) {
+            flowW = flowWidths[level];
+            flowH = flowHeights[level];
+            const bool usePrior = level + 1 < kPyramidLevels;
+            FlowPyramidCb p{};
+            p.lumaSize[0] = LumaWidth(level);
+            p.lumaSize[1] = LumaHeight(level);
+            p.flowSize[0] = flowW;
+            p.flowSize[1] = flowH;
+            p.gridStep = gridStep_;
+            p.levelScale = 2 << level;
+            p.searchRadius = usePrior ? std::max(1, refineR_) : coarseR_;
+            p.usePrior = usePrior ? 1 : 0;
+            UploadFlowPyramidCb(ctx, cb_.Get(), p);
+
+            ID3D11ShaderResourceView* srvs[3] = {
+                LumaSrv(previous, level), LumaSrv(current, level),
+                usePrior ? flowPyramidSrv_[level + 1].Get() : nullptr
+            };
+            ctx->CSSetConstantBuffers(0, 1, cb_.GetAddressOf());
+            ctx->CSSetShaderResources(0, 3, srvs);
+            ctx->CSSetUnorderedAccessViews(0, 1, flowPyramidUav_[level].GetAddressOf(), nullptr);
+            ctx->CSSetSamplers(0, 1, samLinear_.GetAddressOf());
+            ctx->CSSetShader(pyramidFlow_.Get(), nullptr, 0);
+            ctx->Dispatch((flowW + 7) / 8, (flowH + 7) / 8, 1);
+            ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+            ctx->CSSetShaderResources(0, 3, nullSrv);
+        }
+
+        // The half-resolution pass adds subpixel precision to the finest level.
+        UploadCb(ctx, cb_.Get(), baseParams(0, refineR_));
+        ID3D11ShaderResourceView* refineSrvs[3] = {
+            previous.halfSrv.Get(), current.halfSrv.Get(), flowPyramidSrv_[0].Get()
+        };
+        ctx->CSSetConstantBuffers(0, 1, cb_.GetAddressOf());
+        ctx->CSSetShaderResources(0, 3, refineSrvs);
+        ctx->CSSetUnorderedAccessViews(0, 1, flowBUav_.GetAddressOf(), nullptr);
+        ctx->CSSetShader(refine_.Get(), nullptr, 0);
+        ctx->Dispatch((gw_ + 7) / 8, (gh_ + 7) / 8, 1);
+        ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+        ctx->CSSetShaderResources(0, 3, nullSrv);
+    };
+
     // Flow is anchored at the current image and points to the previous one.
     hasReverseFlow_ = false;
-    computeDirection(a_, b_);
+    if (usePyramidFlow_) {
+        computePyramidDirection(a_, b_);
+    } else {
+        computeDirection(a_, b_);
+    }
     ctx->CopyResource(flowForward_.Get(), flowB_.Get());
 
-    // Higher quality presets also estimate the reverse field. The symmetric
-    // pair lets the blend pass reject vectors that fail forward/backward
-    // consistency at disocclusions and ambiguous repeated textures.
+    // Balanced/Quality also estimate reverse flow for occlusion rejection.
     if (useBidirectionalFlow_) {
-        computeDirection(b_, a_);
+        if (usePyramidFlow_)
+            computePyramidDirection(b_, a_);
+        else
+            computeDirection(b_, a_);
         hasReverseFlow_ = true;
     }
 
@@ -325,6 +476,7 @@ bool FrameGen::Init(Device& dev, uint32_t srcW, uint32_t srcH, FgQuality q, floa
     
     if (!toY_.Compile(dev.Dev(), dir + L"\\rgba_to_y.hlsl"))       { Shutdown(); return false; }
     if (!down2x_.Compile(dev.Dev(), dir + L"\\downsample2x.hlsl")) { Shutdown(); return false; }
+    if (!pyramidFlow_.Compile(dev.Dev(), dir + L"\\flow_pyramid.hlsl")) { Shutdown(); return false; }
     
     if (!LoadFlowShaders(useOptimized)) { Shutdown(); return false; }
     
@@ -356,13 +508,17 @@ bool FrameGen::Init(Device& dev, uint32_t srcW, uint32_t srcH, FgQuality q, floa
     }
 
     hasPrev_ = hasCur_ = hasOutput_ = false;
-    LOGI("FrameGen ready (%ux%u, flow grid %ux%u, coarseR=%d refineR=%d gridStep=%d)", 
-         w_, h_, gw_, gh_, coarseR_, refineR_, gridStep_);
+    LOGI("FrameGen ready (%ux%u, flow grid %ux%u, coarseR=%d refineR=%d gridStep=%d, "
+         "estimator=%s, bidirectional=%s)",
+         w_, h_, gw_, gh_, coarseR_, refineR_, gridStep_,
+         usePyramidFlow_ ? "coarse-to-fine" : "single-scale",
+         useBidirectionalFlow_ ? "yes" : "no");
     return true;
 }
 
 void FrameGen::ApplySettings(FgQuality q, float artifactSup) {
     const int previousGridStep = gridStep_;
+    const bool previouslyUsedPyramidFlow = usePyramidFlow_;
     // RTX 3070 Laptop aggressive mode detection
     // For x2 at 2560x1440, enable ultra-aggressive settings
     bool isAggressiveMode = (q == FgQuality::Performance && w_ >= 2560);
@@ -392,8 +548,15 @@ void FrameGen::ApplySettings(FgQuality q, float artifactSup) {
     if (bidirectional != useBidirectionalFlow_)
         hasReverseFlow_ = false;
     useBidirectionalFlow_ = bidirectional;
+    usePyramidFlow_ = bidirectional;
     if (flowA_ && previousGridStep != gridStep_) {
         BuildFlowResources();
+    }
+    if (!previouslyUsedPyramidFlow && usePyramidFlow_ && hasPrev_ && hasCur_) {
+        // Performance skips the lower luma levels; populate them when switching
+        // to the multi-scale estimator so the first new pair has valid history.
+        ComputeYChain(a_);
+        ComputeYChain(b_);
     }
     // Settings are applied live on the present thread. Switch shader variants
     // only when the preset crosses the high-resolution Performance boundary.
@@ -481,6 +644,9 @@ void FrameGen::Shutdown() {
     flowA_.Reset(); flowB_.Reset(); flowForward_.Reset();
     flowASrv_.Reset(); flowBSrv_.Reset(); flowForwardSrv_.Reset();
     flowAUav_.Reset(); flowBUav_.Reset(); flowForwardUav_.Reset();
+    for (auto& tex : flowPyramid_) tex.Reset();
+    for (auto& srv : flowPyramidSrv_) srv.Reset();
+    for (auto& uav : flowPyramidUav_) uav.Reset();
     out_.Reset(); outUav_.Reset(); cb_.Reset(); samPoint_.Reset(); samLinear_.Reset();
     flowTimers_ = {};
     blendTimers_ = {};
