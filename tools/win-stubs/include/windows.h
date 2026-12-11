@@ -212,6 +212,34 @@ struct DEVMODEW {
     WCHAR dmFormName[32]; WORD dmLogPixels; DWORD dmBitsPerPel; DWORD dmPelsWidth;
     DWORD dmPelsHeight; DWORD dmDisplayFlags; DWORD dmDisplayFrequency;
 };
+
+// DisplayConfig timing API subset used by the present scheduler.
+struct DISPLAYCONFIG_RATIONAL { UINT32 Numerator; UINT32 Denominator; };
+struct DISPLAYCONFIG_MODE_INFO {};
+struct DISPLAYCONFIG_DEVICE_INFO_HEADER { UINT32 type; UINT32 size; LUID adapterId; UINT32 id; };
+struct DISPLAYCONFIG_PATH_SOURCE_INFO { LUID adapterId; UINT32 id; UINT32 modeInfoIdx; UINT32 statusFlags; };
+struct DISPLAYCONFIG_PATH_TARGET_INFO {
+    LUID adapterId; UINT32 id; UINT32 modeInfoIdx; UINT32 outputTechnology;
+    UINT32 rotation; UINT32 scaling; DISPLAYCONFIG_RATIONAL refreshRate;
+    UINT32 scanLineOrdering; BOOL targetAvailable; UINT32 statusFlags;
+};
+struct DISPLAYCONFIG_PATH_INFO {
+    DISPLAYCONFIG_PATH_SOURCE_INFO sourceInfo;
+    DISPLAYCONFIG_PATH_TARGET_INFO targetInfo;
+    UINT32 flags;
+};
+struct DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+    DISPLAYCONFIG_DEVICE_INFO_HEADER header; WCHAR viewGdiDeviceName[32];
+};
+#ifndef QDC_ONLY_ACTIVE_PATHS
+#define QDC_ONLY_ACTIVE_PATHS 0x00000002
+#endif
+#ifndef DISPLAYCONFIG_PATH_ACTIVE
+#define DISPLAYCONFIG_PATH_ACTIVE 0x00000001
+#endif
+#ifndef DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME
+#define DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME 1
+#endif
 struct PAINTSTRUCT { HDC hdc; BOOL fErase; RECT rcPaint; BOOL fRestore; BOOL fIncUpdate; BYTE rgbReserved[32]; };
 struct INITCOMMONCONTROLSEX { DWORD dwSize; DWORD dwICC; };
 
@@ -237,7 +265,8 @@ enum : long {
     WS_OVERLAPPEDWINDOW = 0x00CF0000L, WS_CLIPCHILDREN = 0x02000000L,
     WS_CLIPSIBLINGS = 0x04000000L,
     WS_EX_TOPMOST = 0x00000008L, WS_EX_TOOLWINDOW = 0x00000080L, WS_EX_NOACTIVATE = (long)0x08000000L,
-    WS_EX_APPWINDOW = 0x00040000L,
+    WS_EX_APPWINDOW = 0x00040000L, WS_EX_LAYERED = 0x00080000L,
+    WS_EX_TRANSPARENT = 0x00000020L,
 };
 enum : int { SW_HIDE = 0, SW_SHOWNORMAL = 1, SW_SHOW = 5, SW_MINIMIZE = 6, SW_SHOWNOACTIVATE = 4, SIZE_MINIMIZED = 1 };
 enum : long { WS_VSCROLL = 0x00200000L, WS_BORDER = 0x00800000L, WS_TABSTOP = 0x00010000L };
@@ -257,7 +286,7 @@ struct MEASUREITEMSTRUCT {
 enum : UINT { BS_PUSHBUTTON = 0x0, BS_DEFPUSHBUTTON = 0x1, BS_AUTOCHECKBOX = 0x3 };
 enum : UINT { ES_LEFT = 0x0, ES_CENTER = 0x1, ES_AUTOHSCROLL = 0x80, ES_NUMBER = 0x2000 };
 enum : UINT { SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_NOACTIVATE = 0x0010, SWP_NOZORDER = 0x0004 };
-enum : int { HTCLIENT = 1, HTCAPTION = 2 };
+enum : int { HTCLIENT = 1, HTCAPTION = 2, HTTRANSPARENT = -1 };
 enum : int { TRANSPARENT = 1, OPAQUE = 2 };
 enum : int { GWL_STYLE = -16, GWL_EXSTYLE = -20, GWLP_USERDATA = -21, GWLP_WNDPROC = -4 };
 enum : UINT { VK_ESCAPE = 0x1B, VK_F5 = 0x74 };
@@ -274,6 +303,9 @@ enum : UINT { BN_CLICKED = 0, EN_CHANGE = 0x300, CBN_SELCHANGE = 1 };
 #define HWND_NOTOPMOST ((HWND)(ULONG_PTR)-2)
 #define WAIT_OBJECT_0 0u
 #define WAIT_TIMEOUT 258u
+#define WAIT_FAILED 0xFFFFFFFFu
+#define LWA_ALPHA 0x00000002u
+#define GA_ROOT 2u
 #define ENUM_CURRENT_SETTINGS ((DWORD)-1)
 #define INFINITE      0xFFFFFFFFu
 #define INVALID_HANDLE_VALUE ((HANDLE)(ULONG_PTR)-1)
@@ -333,6 +365,10 @@ inline LONG_PTR SetWindowLongPtrW(HWND, int, LONG_PTR) { return 0; }
 inline LONG GetWindowLongW(HWND, int) { return 0; }
 inline BOOL EnumWindows(WNDENUMPROC, LPARAM) { return TRUE; }
 inline BOOL IsWindowVisible(HWND) { return TRUE; }
+inline BOOL IsWindow(HWND) { return TRUE; }
+inline HWND GetForegroundWindow() { return nullptr; }
+inline HWND GetAncestor(HWND, UINT) { return nullptr; }
+inline BOOL SetLayeredWindowAttributes(HWND, COLORREF, BYTE, DWORD) { return TRUE; }
 inline int GetWindowTextW(HWND, LPWSTR, int) { return 0; }
 inline int GetClassNameW(HWND, LPWSTR, int) { return 0; }
 inline DWORD GetWindowThreadProcessId(HWND, DWORD*) { return 0; }
@@ -402,5 +438,11 @@ inline int DrawTextW(HDC, LPCWSTR, int, RECT*, UINT) { return 0; }
 
 inline BOOL GetMonitorInfoW(HMONITOR, MONITORINFOEXW*) { return TRUE; }
 inline BOOL EnumDisplaySettingsW(LPCWSTR, DWORD, DEVMODEW*) { return FALSE; }
+inline LONG GetDisplayConfigBufferSizes(UINT32, UINT32* paths, UINT32* modes) {
+    if (paths) *paths = 0; if (modes) *modes = 0; return 1;
+}
+inline LONG QueryDisplayConfig(UINT32, UINT32*, DISPLAYCONFIG_PATH_INFO*,
+                                UINT32*, DISPLAYCONFIG_MODE_INFO*, UINT32*) { return 1; }
+inline LONG DisplayConfigGetDeviceInfo(DISPLAYCONFIG_DEVICE_INFO_HEADER*) { return 1; }
 inline HDC BeginPaint(HWND, PAINTSTRUCT* ps) { (void)ps; return nullptr; }
 inline BOOL EndPaint(HWND, const PAINTSTRUCT* ps) { (void)ps; return TRUE; }

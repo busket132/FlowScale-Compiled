@@ -7,6 +7,8 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <array>
+#include <cstddef>
 
 namespace fs {
 
@@ -15,13 +17,58 @@ namespace fs {
 // ranges from 0 (left endpoint) through `factor` (right endpoint).
 inline double FrameSlotTimestamp(double leftSourceTime, double rightSourceTime,
                                  int slot, int factor, double playoutDelay) {
-    const int safeFactor = std::clamp(factor, 1, 4);
+    const int safeFactor = std::clamp(factor, 1, 5);
     const int safeSlot = std::clamp(slot, 0, safeFactor);
     const double span = std::max(0.0, rightSourceTime - leftSourceTime);
     return leftSourceTime + span * (double(safeSlot) / double(safeFactor))
            + std::max(0.0, playoutDelay);
 }
 
+
+
+// A single source segment is converted into an ordered, bounded playout plan.
+// The timestamps are derived from the corrected segment endpoints, not from
+// the time at which optical-flow computation happens to finish.
+struct ScheduledFrame {
+    double t = 1.0;       // interpolation position; 1.0 is the real endpoint
+    double pts = 0.0;     // monotonic presentation deadline (QPC seconds)
+    bool generated = false;
+};
+
+struct FrameSchedule {
+    std::array<ScheduledFrame, 5> frames{};
+    std::size_t count = 0;
+};
+
+class FramePacingScheduler {
+public:
+    // Supports x1 through x5 (x5 is the existing predictive x4 mode).
+    // Generated samples are always strictly between the real endpoints.
+    static FrameSchedule BuildSegment(double startPts, double endPts, int factor) {
+        FrameSchedule result{};
+        const int safeFactor = std::clamp(factor, 1, 5);
+        if (!std::isfinite(startPts) || !std::isfinite(endPts) ||
+            endPts <= startPts) return result;
+
+        for (int slot = 1; slot <= safeFactor; ++slot) {
+            const double t = double(slot) / double(safeFactor);
+            result.frames[result.count++] = {
+                t, FrameSlotTimestamp(startPts, endPts, slot, safeFactor, 0.0),
+                slot < safeFactor
+            };
+        }
+        return result;
+    }
+
+    // A bounded polling hint for the capture/present loop. Never sleep past
+    // the next deadline by more than maxSleep; the caller can still poll WGC.
+    static double SleepHint(double now, double nextDeadline,
+                            double maxSleep = 0.001) {
+        if (!std::isfinite(now) || !std::isfinite(nextDeadline) ||
+            !std::isfinite(maxSleep) || maxSleep <= 0.0) return 0.0;
+        return std::clamp(nextDeadline - now, 0.0, maxSleep);
+    }
+};
 
 inline double RecommendedPlayoutDelay(double sourceInterval, int factor,
                                       double flowGpuMs, double blendGpuMs,

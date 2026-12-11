@@ -31,6 +31,40 @@ static void TestFrameSlotTimestamps() {
     CHECK(Near(fs::FrameSlotTimestamp(a, b, 2, 2, delay), 10.070));
     CHECK(Near(fs::FrameSlotTimestamp(a, b, 1, 3, delay), 10.0566666667, 1e-8));
     CHECK(Near(fs::FrameSlotTimestamp(a, b, 2, 3, delay), 10.0633333333, 1e-8));
+    CHECK(Near(fs::FrameSlotTimestamp(a, b, 4, 5, delay), 10.066));
+    CHECK(Near(fs::FrameSlotTimestamp(a, b, 5, 5, delay), 10.070));
+}
+
+static void TestFramePacingSchedulerBuildsOrderedDeadlines() {
+    const auto schedule = FramePacingScheduler::BuildSegment(10.0, 10.033, 2);
+    CHECK(schedule.count == 2);
+    CHECK(schedule.frames[0].generated);
+    CHECK(Near(schedule.frames[0].t, 0.5));
+    CHECK(Near(schedule.frames[0].pts, 10.0165));
+    CHECK(!schedule.frames[1].generated);
+    CHECK(Near(schedule.frames[1].t, 1.0));
+    CHECK(Near(schedule.frames[1].pts, 10.033));
+
+    const auto x5 = FramePacingScheduler::BuildSegment(1.0, 1.050, 99);
+    CHECK(x5.count == 5); // factor is bounded to the supported x5 path
+    for (size_t i = 0; i < x5.count; ++i) {
+        CHECK(x5.frames[i].pts > 1.0);
+        CHECK(x5.frames[i].pts <= 1.050 + 1e-9);
+        CHECK(Near(x5.frames[i].t, double(i + 1) / 5.0));
+        CHECK(Near(x5.frames[i].pts, 1.0 + 0.010 * double(i + 1)));
+        if (i > 0) CHECK(x5.frames[i].pts > x5.frames[i - 1].pts);
+        CHECK(x5.frames[i].generated == (i + 1 < x5.count));
+    }
+
+    CHECK(FramePacingScheduler::BuildSegment(2.0, 2.0, 2).count == 0);
+    CHECK(FramePacingScheduler::BuildSegment(2.0, 1.0, 2).count == 0);
+}
+
+static void TestSchedulerSleepHintIsBounded() {
+    CHECK(Near(FramePacingScheduler::SleepHint(1.0, 1.010), 0.001));
+    CHECK(Near(FramePacingScheduler::SleepHint(1.0, 1.0002), 0.0002));
+    CHECK(Near(FramePacingScheduler::SleepHint(1.0, 0.9), 0.0));
+    CHECK(Near(FramePacingScheduler::SleepHint(1.0, 2.0, 0.0), 0.0));
 }
 
 static void TestRecommendedPlayoutDelay() {
@@ -289,6 +323,8 @@ static void TestOcclusionWeight() {
 
 int main() {
     TestFrameSlotTimestamps();
+    TestFramePacingSchedulerBuildsOrderedDeadlines();
+    TestSchedulerSleepHintIsBounded();
     TestRecommendedPlayoutDelay();
     TestPacerX2Schedule();
     TestPacerX3Schedule();

@@ -30,7 +30,7 @@ private:
         RECT scaleBtn{}, plus{}, minus{};
         RECT slArt{};                                   // artifact-suppression slider
         RECT swHud{}, swPred{};                           // switch rects
-        std::vector<RECT> profileRows;                   // [0] = "Default"
+        std::vector<RECT> profileRows;                   // built-in presets, then user presets
     } geo_;
 
     // Virtual (painted) hit ids.
@@ -66,8 +66,10 @@ private:
     void    TrackActiveWindow();
     void    RefreshGpuList();
     void    RefreshProfileRows();
-    void    SelectProfile(int idx);                      // 0 = Default
-    void    SaveCurrentAsProfile();
+    void    SelectProfile(int idx);
+    void    BeginSavePreset();
+    void    CommitSavePreset();
+    void    CancelSavePreset();
     void    DeleteSelectedProfile();
 
     void    BeginCountdown();                            // 2..1 then StartEngine
@@ -93,12 +95,14 @@ private:
     float Dpf(float v) const { return v * float(dpi_) / 96.f; }
 
     // ---- native controls ----
-    enum { IDC_GPU = 101, IDC_FGMODE, IDC_QUAL, IDC_FPS_CAP, IDC_PRESENT_MODE, IDC_PACING, IDC_OVERLAY_MODE };
+    enum { IDC_GPU = 101, IDC_FGMODE, IDC_QUAL, IDC_FPS_CAP, IDC_PRESENT_MODE, IDC_PACING, IDC_OVERLAY_MODE, IDC_PRESET_NAME };
     std::optional<TargetWindow> activeTarget_;
     std::vector<GpuAdapterInfo> gpuAdapters_;
     ProfileStore profiles_;
-    std::vector<std::wstring> profileNames_;             // [0] = L"Default"
+    std::vector<std::wstring> profileNames_;             // built-ins first, then saved user presets
     int  selProfile_ = 0;
+    int  profileScrollOffset_ = 0;
+    HWND presetNameEdit_ = nullptr;
     HFONT gfont_ = nullptr;                              // Segoe UI for native ctrls
     HBRUSH gdiPanelBrush_ = nullptr;                     // dark ctl background
 

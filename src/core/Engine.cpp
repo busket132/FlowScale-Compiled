@@ -9,10 +9,12 @@
 #include <cmath>
 #include <deque>
 #include <dwmapi.h>
+#include <mmsystem.h>
 #include <psapi.h>
 
 #pragma comment(lib, "psapi.lib")
 #pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "winmm.lib")
 
 namespace fs {
 
@@ -399,6 +401,13 @@ void Engine::PresentLoop(std::stop_token st) {
         return enqueueSlot(slotIndex, pts, sourceTime, true);
     };
 
+    // Sleep(1) is only a useful low-cost poll when the system timer resolution
+    // is at least 1 ms. Scope the request to the active FG session and release
+    // it on every normal/exceptional exit from this loop.
+    const MMRESULT timerResolution = timeBeginPeriod(1);
+    if (timerResolution != TIMERR_NOERROR)
+        LOGW("timeBeginPeriod(1) failed; idle polling may have coarser wakeups");
+
     try {
         LOGI("Playout queue initialized: two source segments, max=%u outputs, monitor=%.2f Hz, mode=%s",
              static_cast<unsigned>(kMaxOutputQueue), presenter_.RefreshRateHz(),
@@ -607,19 +616,21 @@ void Engine::PresentLoop(std::stop_token st) {
                         startPts + outputInterval,
                         predictedEndpoint + std::clamp(
                             phaseError * 0.15, -maxCorrection, maxCorrection));
-                    const double pacedInterval = (endpointPts - startPts) /
-                        static_cast<double>(outputFactor);
-                    for (int slot = 1; slot < outputFactor; ++slot) {
-                        const double t = double(slot) / double(outputFactor);
-                        const double pts = startPts + pacedInterval * double(slot);
-                        if (queueGenerated(t, pts, captureTime) && !firstGeneratedLogged) {
-                            LOGI("FrameGen generated first paced sample (factor=%d, t=%.3f)",
-                                 outputFactor, t);
-                            firstGeneratedLogged = true;
+                    const FrameSchedule schedule =
+                        FramePacingScheduler::BuildSegment(startPts, endpointPts, outputFactor);
+                    for (size_t i = 0; i < schedule.count; ++i) {
+                        const ScheduledFrame& scheduled = schedule.frames[i];
+                        if (scheduled.generated) {
+                            if (queueGenerated(scheduled.t, scheduled.pts, captureTime) &&
+                                !firstGeneratedLogged) {
+                                LOGI("FrameGen generated first scheduled sample (factor=%d, t=%.3f)",
+                                     outputFactor, scheduled.t);
+                                firstGeneratedLogged = true;
+                            }
+                        } else {
+                            queueOutput(currentEndpoint, scheduled.pts, captureTime, false);
                         }
                     }
-
-                    queueOutput(currentEndpoint, endpointPts, captureTime, false);
                     lastOutputEndpointPts = endpointPts;
                 }
 
@@ -758,9 +769,13 @@ void Engine::PresentLoop(std::stop_token st) {
                 }
             }
 
-            if (!newReal && !didPresent)
-                Sleep(0);  // Changed from Sleep(1) to Sleep(0) - yield but don't block
-                           // Prevents missing capture frames from WGC pool
+            if (!newReal && !didPresent) {
+                // Sleep(0) only yields to equal-priority threads and can leave
+                // this loop spinning at 100% CPU while waiting for the next
+                // source frame/deadline. WGC delivers frames asynchronously;
+                // a 1 ms bounded poll keeps capture latency low without busy-waiting.
+                Sleep(1);
+            }
         }
     } catch (const std::exception& e) {
         LOGE("Present loop aborted: %s", e.what());
@@ -775,6 +790,7 @@ void Engine::PresentLoop(std::stop_token st) {
         hud_.Shutdown();
         presenter_.Shutdown();
     }
+    if (timerResolution == TIMERR_NOERROR) timeEndPeriod(1);
     output.clear();
     slots.clear();
 
@@ -784,7 +800,7 @@ void Engine::PresentLoop(std::stop_token st) {
     const uint64_t captureDropped = wgcStats
         ? wgcStats->FramesDropped() - activationCaptureDropStart : 0;
     const ActivationStatsSummary summary = stats.ActivationSummary();
-    LOGI("Activation #%llu summary: %.1f s; capture=%llu (%.1f fps, dropped=%llu), consumed=%llu (%.1f fps, intervals=%llu, 1%% low=%.1f); output=%llu (%.1f fps, intervals=%llu, 1%% low=%.1f), generated=%llu (%.1f fps); FT output avg/p50/p95/p99=%.2f/%.2f/%.2f/%.2f ms; source avg/p95/p99=%.2f/%.2f/%.2f ms; latency samples=%llu p50/p95=%.2f/%.2f ms; output shed=%llu, generation failures=%llu",
+    LOGI("Activation #%llu summary: %.1f s; capture=%llu (%.1f fps, dropped=%llu), consumed=%llu (%.1f fps, intervals=%llu, 1%% low=%.1f); output=%llu (%.1f fps, intervals=%llu, 1%% low=%.1f), generated=%llu (%.1f fps); FT output avg/p50/p95/p99=%.2f/%.2f/%.2f/%.2f ms; source avg/p95/p99=%.2f/%.2f/%.2f ms; latency samples=%llu p50/p95=%.2f/%.2f ms; output shed=%llu, generation failures=%llu; GPU flow/blend EMA=%.2f/%.2f ms",
          static_cast<unsigned long long>(activationId), activationSeconds,
          static_cast<unsigned long long>(capturedFrames), capturedFrames / activationSeconds,
          static_cast<unsigned long long>(captureDropped),
@@ -803,7 +819,8 @@ void Engine::PresentLoop(std::stop_token st) {
          static_cast<unsigned long long>(summary.captureToPresentLatency.samples),
          summary.captureToPresentLatency.p50Ms, summary.captureToPresentLatency.p95Ms,
          static_cast<unsigned long long>(totalOutputDropped),
-         static_cast<unsigned long long>(totalGenerationFailures));
+           static_cast<unsigned long long>(totalGenerationFailures),
+           frameGen_.FlowGpuMs(), frameGen_.BlendGpuMs());
 }
 
 } // namespace fs

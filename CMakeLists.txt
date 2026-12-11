@@ -89,7 +89,7 @@ if (WIN32)
         d3d11 dxgi d3dcompiler d2d1 dwrite
         windowsapp runtimeobject
         user32 gdi32 shell32 advapi32 ole32
-        comctl32 dwmapi psapi shlwapi uxtheme
+        comctl32 dwmapi psapi shlwapi uxtheme winmm
     )
 
     find_package(nlohmann_json CONFIG REQUIRED)

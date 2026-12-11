@@ -5,12 +5,51 @@
 #include <dwmapi.h>
 #include <d3dcompiler.h>
 #include <algorithm>
+#include <cmath>
+#include <vector>
 
 #pragma comment(lib, "dwmapi.lib")
 
 namespace fs {
 
 static const wchar_t* kPresenterClass = L"FlowScalePresenterWnd";
+
+// EnumDisplaySettings reports an integer refresh rate on many drivers (for
+// example 59 instead of 59.94). QueryDisplayConfig exposes the active target
+// timing as a rational number, which is the better clock for pacing decisions.
+static double QueryPreciseRefreshRate(const wchar_t* gdiDeviceName, double fallback) {
+    if (!gdiDeviceName || !*gdiDeviceName) return fallback;
+
+    UINT32 pathCount = 0, modeCount = 0;
+    LONG status = GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount);
+    if (status != ERROR_SUCCESS || pathCount == 0) return fallback;
+
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
+    status = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(),
+                                &modeCount, modes.empty() ? nullptr : modes.data(), nullptr);
+    if (status != ERROR_SUCCESS) return fallback;
+
+    for (UINT32 i = 0; i < pathCount; ++i) {
+        const auto& path = paths[i];
+        if (!(path.flags & DISPLAYCONFIG_PATH_ACTIVE)) continue;
+
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
+        source.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        source.header.size = sizeof(source);
+        source.header.adapterId = path.sourceInfo.adapterId;
+        source.header.id = path.sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS) continue;
+        if (_wcsicmp(source.viewGdiDeviceName, gdiDeviceName) != 0) continue;
+
+        const auto rate = path.targetInfo.refreshRate;
+        if (rate.Numerator == 0 || rate.Denominator == 0) continue;
+        const double hz = static_cast<double>(rate.Numerator) /
+                          static_cast<double>(rate.Denominator);
+        if (std::isfinite(hz) && hz >= 10.0 && hz <= 1000.0) return hz;
+    }
+    return fallback;
+}
 
 Presenter::~Presenter() { Shutdown(); }
 
@@ -51,16 +90,19 @@ bool Presenter::Init(Device& dev, HMONITOR monitor, bool tryHdr) {
     width_  = static_cast<uint32_t>(mi.rcMonitor.right - mx);
     height_ = static_cast<uint32_t>(mi.rcMonitor.bottom - my);
 
-    // Query the mode of the actual target monitor, not the primary display.
+    // Query the active mode of the actual target monitor, not the primary
+    // display. Prefer QueryDisplayConfig's rational timing (e.g. 60000/1001)
+    // over DEVMODE's integer dmDisplayFrequency.
     DEVMODEW displayMode{};
     displayMode.dmSize = sizeof(displayMode);
+    double refreshFallback = 60.0;
     if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &displayMode) &&
         displayMode.dmDisplayFrequency >= 24 && displayMode.dmDisplayFrequency <= 1000) {
-        refreshRateHz_ = static_cast<double>(displayMode.dmDisplayFrequency);
+        refreshFallback = static_cast<double>(displayMode.dmDisplayFrequency);
     } else {
-        refreshRateHz_ = 60.0;
-        LOGW("Could not query target monitor refresh rate; assuming 60 Hz");
+        LOGW("Could not query integer target monitor refresh rate; assuming 60 Hz");
     }
+    refreshRateHz_ = QueryPreciseRefreshRate(mi.szDevice, refreshFallback);
 
     hwnd_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE |
                                 WS_EX_LAYERED | WS_EX_TRANSPARENT,
@@ -115,6 +157,17 @@ bool Presenter::CreateSwapchain(bool tryHdr) {
 
     CPtr<IDXGIFactory2> f = dev_->Factory();
     HRESULT hr = f->CreateSwapChainForHwnd(dev_->Dev(), hwnd_, &d, nullptr, nullptr, swap_.GetAddressOf());
+    if (FAILED(hr) && tearingSupported_) {
+        // Some older/quirky driver stacks advertise tearing support but reject
+        // the flag on swapchain creation. Retry a normal flip chain so the app
+        // still starts; VRR mode will then fall back to VSync.
+        LOGW("Swapchain creation with ALLOW_TEARING failed (0x%08lX); retrying without VRR flag",
+             (unsigned long)hr);
+        tearingSupported_ = false;
+        d.Flags &= ~DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+        swap_.Reset();
+        hr = f->CreateSwapChainForHwnd(dev_->Dev(), hwnd_, &d, nullptr, nullptr, swap_.GetAddressOf());
+    }
     if (FAILED(hr)) { LOGE("CreateSwapChainForHwnd failed 0x%08lX", (unsigned long)hr); return false; }
 
     ThrowIfFailed(f->MakeWindowAssociation(hwnd_, DXGI_MWA_NO_ALT_ENTER), "MakeWindowAssociation");
@@ -363,8 +416,20 @@ bool Presenter::Present(ID3D11Texture2D* frame, bool vsync, bool allowTearing,
 
     // Match the selected presentation mode. Tearing is only valid for an
     // unsynchronized Present on a swap chain created with ALLOW_TEARING.
-    const HRESULT hr = swap_->Present(syncInterval, presentFlags);
+    HRESULT hr = swap_->Present(syncInterval, presentFlags);
+    if (hr == DXGI_ERROR_INVALID_CALL && presentFlags != 0) {
+        // Runtime/driver validation is the final authority. If a tearing Present
+        // is rejected despite the feature query, permanently downgrade this
+        // session to VSync rather than getting stuck in an invalid-call loop.
+        if (!tearingFallbackLogged_) {
+            LOGW("DXGI rejected ALLOW_TEARING at Present; disabling VRR-compatible path and retrying VSync");
+            tearingFallbackLogged_ = true;
+        }
+        tearingSupported_ = false;
+        hr = swap_->Present(1, 0);
+    }
     if (FAILED(hr)) {
+        frameSlotReserved_ = false;
         LOGE("Swapchain Present failed 0x%08lX", (unsigned long)hr);
         return false;
     }

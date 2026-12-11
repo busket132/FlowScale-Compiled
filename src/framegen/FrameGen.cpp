@@ -529,9 +529,11 @@ void FrameGen::ApplySettings(FgQuality q, float artifactSup) {
     switch (q) {
     case FgQuality::Performance:
         if (isAggressiveMode) {
-            // High-resolution performance keeps enough motion range to make
-            // generated frames visible while using a sparse flow grid.
-            coarseR_ = 3; refineR_ = 1; useRefine_ = true; gridStep_ = 24;
+            // At 1440p, the half-resolution refinement pass was the largest
+            // avoidable part of this preset. A 32px flow grid also cuts the
+            // number of flow vectors by about 44% versus the 24px grid.
+            // Balanced and Quality retain the denser/refined paths.
+            coarseR_ = 3; refineR_ = 0; useRefine_ = false; gridStep_ = 32;
         } else {
             // Standard performance: 7x7 coarse search, no refinement
             coarseR_ = 3; refineR_ = 0; useRefine_ = false; gridStep_ = 20;

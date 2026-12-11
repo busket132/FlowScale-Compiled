@@ -12,6 +12,8 @@
 #include <windowsx.h>
 #include <uxtheme.h>
 #include <algorithm>
+#include <array>
+#include <cwctype>
 
 #pragma comment(lib, "uxtheme.lib")
 
@@ -60,6 +62,65 @@ static bool InR(const RECT& r, int x, int y) {
 }
 static D2D1_RECT_F RF(const RECT& r) {
     return { float(r.left), float(r.top), float(r.right), float(r.bottom) };
+}
+
+namespace {
+constexpr size_t kBuiltinPresetCount = 6;
+constexpr UINT kMsgPresetCommit = WM_APP + 31;
+constexpr UINT kMsgPresetCancel = WM_APP + 32;
+
+struct BuiltinPreset {
+    const wchar_t* name;
+    Settings settings;
+};
+
+Settings PresetSettings(FgMode mode, FgQuality quality, PacingPreset pacing,
+                        PresentMode present = PresentMode::VSync) {
+    Settings s;
+    s.fgMode = mode;
+    s.fgQuality = quality;
+    s.pacingPreset = pacing;
+    s.presentMode = present;
+    s.predictive = false;
+    s.gpuAdapterLuid = 0;
+    s.fpsCap = 0;
+    return s;
+}
+
+const std::array<BuiltinPreset, kBuiltinPresetCount>& BuiltinPresets() {
+    static const std::array<BuiltinPreset, kBuiltinPresetCount> presets{{
+        { L"Default", Settings{} },
+        { L"Gaming: x2 responsive", PresetSettings(FgMode::X2, FgQuality::Performance,
+            PacingPreset::Responsive, PresentMode::ImmediateTearing) },
+        { L"Gaming: x2 balanced", PresetSettings(FgMode::X2, FgQuality::Balanced, PacingPreset::Balanced) },
+        { L"Gaming: x2 smooth", PresetSettings(FgMode::X2, FgQuality::Balanced, PacingPreset::Smooth) },
+        { L"Video: x2 smooth", PresetSettings(FgMode::X2, FgQuality::Balanced, PacingPreset::Smooth) },
+        { L"Video: x3 smooth", PresetSettings(FgMode::X3, FgQuality::Balanced, PacingPreset::Smooth) },
+    }};
+    return presets;
+}
+
+LRESULT CALLBACK PresetNameEditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    const auto oldProc = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(h, GWLP_USERDATA));
+    if (msg == WM_KEYDOWN && wp == VK_RETURN) {
+        PostMessageW(GetParent(h), kMsgPresetCommit, 0, 0);
+        return 0;
+    }
+    if (msg == WM_KEYDOWN && wp == VK_ESCAPE) {
+        PostMessageW(GetParent(h), kMsgPresetCancel, 0, 0);
+        return 0;
+    }
+    return oldProc ? CallWindowProcW(oldProc, h, msg, wp, lp)
+                   : DefWindowProcW(h, msg, wp, lp);
+}
+
+std::wstring TrimPresetName(std::wstring name) {
+    const auto notSpace = [](wchar_t c) { return !std::iswspace(c); };
+    const auto first = std::find_if(name.begin(), name.end(), notSpace);
+    const auto last = std::find_if(name.rbegin(), name.rend(), notSpace).base();
+    if (first >= last) return {};
+    return std::wstring(first, last);
+}
 }
 
 // ---------------------------------------------------------------- lifecycle --
@@ -174,7 +235,8 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         D2DCreateDpiResources();
 
         // Existing native controls keep the old HFONT until explicitly updated.
-        const int controlIds[] = { IDC_GPU, IDC_FGMODE, IDC_QUAL, IDC_FPS_CAP, IDC_PRESENT_MODE, IDC_PACING, IDC_OVERLAY_MODE };
+        const int controlIds[] = { IDC_GPU, IDC_FGMODE, IDC_QUAL, IDC_FPS_CAP, IDC_PRESENT_MODE,
+                                   IDC_PACING, IDC_OVERLAY_MODE, IDC_PRESET_NAME };
         for (int id : controlIds) {
             if (HWND control = GetDlgItem(h, id))
                 SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(gfont_), TRUE);
@@ -233,6 +295,14 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         else if (wp == kTimerTrack) TrackActiveWindow();
         return 0;
 
+    case kMsgPresetCommit:
+        CommitSavePreset();
+        return 0;
+
+    case kMsgPresetCancel:
+        CancelSavePreset();
+        return 0;
+
     case WM_HOTKEY: {
         if (wp == 1) {                                     // start / stop (with countdown)
             if (countdown_) CancelCountdown(L"Start cancelled");
@@ -270,7 +340,7 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             ApplySettingsLive();
             if (id == IDC_PRESENT_MODE)
                 statusText_ = ui_.presentMode == PresentMode::ImmediateTearing
-                    ? L"Immediate presentation selected (tearing may be visible without VRR)"
+                    ? L"VRR-compatible Present selected; actual VRR depends on Windows, driver and display"
                     : ui_.presentMode == PresentMode::Default
                         ? L"Default presentation selected (no VSync or tearing flag)"
                         : L"VSync presentation selected";
@@ -317,7 +387,7 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             else if (running_) StopEngine();
             else BeginCountdown();
         } else if (hit == HIT_PLUS) {
-            SaveCurrentAsProfile();
+            BeginSavePreset();
         } else if (hit == HIT_MINUS) {
             DeleteSelectedProfile();
         } else if (hit == HIT_SW_HUD) {
@@ -336,6 +406,25 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONUP:
         if (drag_) { drag_ = 0; ReleaseCapture(); }
         return 0;
+
+    case WM_MOUSEWHEEL: {
+        POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        ScreenToClient(hwnd_, &pt);
+        RECT crc{};
+        GetClientRect(hwnd_, &crc);
+        const int listTop = Dp(120);
+        const int listBottom = crc.bottom - Dp(168);
+        if (pt.x < Dp(kSidebarW) && pt.y >= listTop && pt.y < listBottom &&
+            profileNames_.size() > geo_.profileRows.size()) {
+            const int direction = GET_WHEEL_DELTA_WPARAM(wp) > 0 ? -1 : 1;
+            const int maxOffset = std::max(0, int(profileNames_.size() - geo_.profileRows.size()));
+            profileScrollOffset_ = std::clamp(profileScrollOffset_ + direction, 0, maxOffset);
+            Layout();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
+        break;
+    }
 
     case WM_CAPTURECHANGED:
         drag_ = 0;
@@ -357,6 +446,7 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         KillTimer(h, kTimerTrack);
         UnregisterHotKey(h, 1); UnregisterHotKey(h, 2); UnregisterHotKey(h, 3);
         Engine::I().Stop();
+        presetNameEdit_ = nullptr; // child HWND is destroyed with its parent
         if (gfont_) { DeleteObject(gfont_); gfont_ = nullptr; }
         if (gdiPanelBrush_) { DeleteObject(gdiPanelBrush_); gdiPanelBrush_ = nullptr; }
         PostQuitMessage(0);
@@ -548,12 +638,28 @@ void MainWindow::Layout() {
         y += Dp(lay::OverlayH + lay::Gap);
     }
 
-    // sidebar profile rows
-    geo_.profileRows.assign(profileNames_.size(), RECT{});
-    int py = Dp(120);
-    for (auto& r : geo_.profileRows) {
-        r = { Dp(20), py, Dp(kSidebarW) - Dp(20), py + Dp(34) };
-        py += Dp(38);
+    // Sidebar preset list. It scrolls independently so custom presets remain
+    // reachable even after the list grows beyond the sidebar height.
+    const int listTop = Dp(120);
+    const int listBottom = crc.bottom - Dp(168);
+    const int rowHeight = Dp(34);
+    const int rowStep = Dp(38);
+    const int visibleRows = std::max(0, (listBottom - listTop - rowHeight) / rowStep + 1);
+    const int maxOffset = std::max(0, int(profileNames_.size()) - visibleRows);
+    profileScrollOffset_ = std::clamp(profileScrollOffset_, 0, maxOffset);
+    const int rowCount = std::min(visibleRows,
+        std::max(0, int(profileNames_.size()) - profileScrollOffset_));
+    geo_.profileRows.assign(static_cast<size_t>(rowCount), RECT{});
+    for (int i = 0; i < rowCount; ++i) {
+        const int py = listTop + i * rowStep;
+        geo_.profileRows[static_cast<size_t>(i)] = {
+            Dp(20), py, Dp(kSidebarW) - Dp(20), py + rowHeight
+        };
+    }
+    if (presetNameEdit_ && !geo_.profileRows.empty()) {
+        const RECT& r = geo_.profileRows.front();
+        SetWindowPos(presetNameEdit_, HWND_TOP, r.left, r.top,
+                     r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE);
     }
     // sidebar header buttons
     geo_.plus  = { Dp(kSidebarW) - Dp(20) - Dp(24), Dp(84), Dp(kSidebarW) - Dp(20), Dp(84) + Dp(24) };
@@ -589,7 +695,7 @@ void MainWindow::BuildChildren() {
     for (int m = 0; m <= 1; ++m)
         ComboBox_AddString(GetDlgItem(hwnd_, IDC_OVERLAY_MODE), Settings::OverlayModeName(OverlayMode(m)));
     ComboBox_AddString(GetDlgItem(hwnd_, IDC_PRESENT_MODE), L"VSync (wait for vertical refresh)");
-    ComboBox_AddString(GetDlgItem(hwnd_, IDC_PRESENT_MODE), L"Immediate (tearing / VRR)");
+    ComboBox_AddString(GetDlgItem(hwnd_, IDC_PRESENT_MODE), L"Adaptive VRR (immediate + tearing)");
     ComboBox_AddString(GetDlgItem(hwnd_, IDC_PRESENT_MODE), L"Default (no VSync, no tearing)");
 }
 
@@ -617,20 +723,22 @@ void MainWindow::PaintSidebar() {
     Txt({ Dp(24) + Dp(38), Dp(18), W - Dp(12), Dp(42) }, L"FlowScale", fTitle_, pal::Text);
     Txt({ Dp(24) + Dp(38), Dp(44), W - Dp(12), Dp(60) }, L"v" FS_VERSION, fTiny_, pal::Text3);
 
-    // profiles caption + add/delete
-    Txt({ Dp(24), Dp(88), geo_.minus.left, Dp(106) }, L"PROFILES", fTiny_, pal::Text3);
+    // Presets caption + add/delete
+    Txt({ Dp(24), Dp(88), geo_.minus.left, Dp(106) }, L"PRESETS", fTiny_, pal::Text3);
     HoverGlyphButton(geo_.plus, L"+", hover_ == HIT_PLUS);
     HoverGlyphButton(geo_.minus, L"\x2013", hover_ == HIT_MINUS);
 
-    // profile rows
+    // preset rows
     for (size_t i = 0; i < geo_.profileRows.size(); ++i) {
+        const size_t index = static_cast<size_t>(profileScrollOffset_) + i;
         const RECT& r = geo_.profileRows[i];
-        if (r.bottom > crc.bottom - Dp(168)) break;      // keep legend visible
-        const bool sel = int(i) == selProfile_;
-        if (sel)                         FillRound(r, Dpf(8), pal::Sel);
-        else if (hover_ == HIT_PROFILE + int(i)) FillRound(r, Dpf(8), pal::Hover);
+        const bool editingFirstRow = presetNameEdit_ && i == 0;
+        const bool sel = int(index) == selProfile_;
+        if (sel && !editingFirstRow) FillRound(r, Dpf(8), pal::Sel);
+        else if (hover_ == HIT_PROFILE + int(index)) FillRound(r, Dpf(8), pal::Hover);
+        if (editingFirstRow) continue;
         Txt({ r.left + Dp(12), r.top, r.right - Dp(8), r.bottom },
-            profileNames_[i].c_str(), fLabel_, sel ? pal::Text : pal::Text2);
+            profileNames_[index].c_str(), fLabel_, sel ? pal::Text : pal::Text2);
     }
 
     // hotkeys legend
@@ -751,8 +859,9 @@ int MainWindow::HitTest(int x, int y) const {
     RECT crc{};
     GetClientRect(hwnd_, &crc);                          // same cutoff as PaintSidebar
     for (size_t i = 0; i < geo_.profileRows.size(); ++i) {
-        if (geo_.profileRows[i].bottom > crc.bottom - Dp(168)) break;
-        if (InR(geo_.profileRows[i], x, y)) return HIT_PROFILE + int(i);
+        if (presetNameEdit_ && i == 0) continue;
+        if (InR(geo_.profileRows[i], x, y))
+            return HIT_PROFILE + profileScrollOffset_ + int(i);
     }
     return HIT_NONE;
 }
@@ -871,7 +980,8 @@ void MainWindow::TrackActiveWindow() {
 }
 
 void MainWindow::RefreshProfileRows() {
-    profileNames_.assign(1, L"Default");
+    profileNames_.clear();
+    for (const auto& preset : BuiltinPresets()) profileNames_.push_back(preset.name);
     for (const auto& p : profiles_.All()) profileNames_.push_back(p.name);
     if (selProfile_ >= int(profileNames_.size())) selProfile_ = 0;
     Layout();
@@ -880,48 +990,129 @@ void MainWindow::RefreshProfileRows() {
 void MainWindow::SelectProfile(int idx) {
     if (idx < 0 || idx >= int(profileNames_.size())) return;
     selProfile_ = idx;
-    ui_ = idx == 0 ? Settings{} : profiles_.All()[idx - 1].settings;
+    ui_ = idx < int(kBuiltinPresetCount)
+        ? BuiltinPresets()[static_cast<size_t>(idx)].settings
+        : profiles_.All()[static_cast<size_t>(idx) - kBuiltinPresetCount].settings;
+    ui_.targetHwnd = nullptr;
+    ui_.targetTitle.clear();
+    ui_.targetExe.clear();
+    const int visible = std::max(1, int(geo_.profileRows.size()));
+    if (selProfile_ < profileScrollOffset_) profileScrollOffset_ = selProfile_;
+    else if (selProfile_ >= profileScrollOffset_ + visible)
+        profileScrollOffset_ = selProfile_ - visible + 1;
+    Layout();
     building_ = true;
     SyncComboSelections();
     building_ = false;
     ApplySettingsLive();
+    statusText_ = L"Preset loaded: " + profileNames_[static_cast<size_t>(idx)];
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
-void MainWindow::SaveCurrentAsProfile() {
-    Profile p;
-    if (activeTarget_) {
-        p.matchExe = activeTarget_->exe;
-        p.matchTitle = activeTarget_->title;
-        p.name = activeTarget_->exe.empty() ? activeTarget_->title : activeTarget_->exe;
-    } else {
-        p.name = L"Profile " + std::to_wstring(profiles_.All().size() + 1);
+void MainWindow::BeginSavePreset() {
+    if (presetNameEdit_) {
+        SetFocus(presetNameEdit_);
+        return;
     }
+    if (geo_.profileRows.empty()) return;
+    const RECT& r = geo_.profileRows.front();
+    presetNameEdit_ = CreateWindowExW(0, L"EDIT", L"My preset",
+        WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
+        r.left, r.top, r.right - r.left, r.bottom - r.top, hwnd_,
+        reinterpret_cast<HMENU>(static_cast<intptr_t>(IDC_PRESET_NAME)), inst_, nullptr);
+    if (!presetNameEdit_) {
+        statusText_ = L"Could not open preset name field";
+        return;
+    }
+    SendMessageW(presetNameEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(gfont_), TRUE);
+    SetWindowTheme(presetNameEdit_, L"DarkMode_Explorer", nullptr);
+    SetWindowLongPtrW(presetNameEdit_, GWLP_USERDATA,
+        SetWindowLongPtrW(presetNameEdit_, GWLP_WNDPROC,
+                          reinterpret_cast<LONG_PTR>(PresetNameEditProc)));
+    SetFocus(presetNameEdit_);
+    SendMessageW(presetNameEdit_, EM_SETSEL, 0, -1);
+    statusText_ = L"Name the preset and press Enter (Esc cancels)";
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::CommitSavePreset() {
+    if (!presetNameEdit_) return;
+    const int length = GetWindowTextLengthW(presetNameEdit_);
+    std::wstring name(static_cast<size_t>(std::max(0, length)) + 1, L'\0');
+    if (length > 0) GetWindowTextW(presetNameEdit_, name.data(), length + 1);
+    name.resize(static_cast<size_t>(std::max(0, length)));
+    name = TrimPresetName(std::move(name));
+    if (name.empty()) {
+        statusText_ = L"Preset name cannot be empty";
+        SetFocus(presetNameEdit_);
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+
+    const std::wstring baseName = name;
+    auto nameTaken = [&](const std::wstring& candidate) {
+        for (const auto& preset : BuiltinPresets())
+            if (_wcsicmp(candidate.c_str(), preset.name) == 0) return true;
+        for (const auto& preset : profiles_.All())
+            if (_wcsicmp(candidate.c_str(), preset.name.c_str()) == 0) return true;
+        return false;
+    };
+    for (unsigned suffix = 2; nameTaken(name); ++suffix)
+        name = baseName + L" (" + std::to_wstring(suffix) + L")";
+
+    Profile p;
+    p.name = name;
     CollectSettings(p.settings);
+    p.settings.targetHwnd = nullptr;
+    p.settings.targetTitle.clear();
+    p.settings.targetExe.clear();
     profiles_.Upsert(p);
-    profiles_.Save();
+    DestroyWindow(presetNameEdit_);
+    presetNameEdit_ = nullptr;
+    if (!profiles_.Save()) {
+        profiles_.Erase(p.name);
+        statusText_ = L"Could not save preset";
+        RefreshProfileRows();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
     RefreshProfileRows();
-    for (size_t i = 1; i < profileNames_.size(); ++i)
-        if (profileNames_[i] == p.name) { selProfile_ = int(i); break; }
-    statusText_ = L"Profile saved: " + p.name;
+    selProfile_ = int(kBuiltinPresetCount + profiles_.All().size() - 1);
+    const int visible = std::max(1, int(geo_.profileRows.size()));
+    if (selProfile_ >= profileScrollOffset_ + visible)
+        profileScrollOffset_ = selProfile_ - visible + 1;
+    Layout();
+    statusText_ = L"Preset saved: " + p.name;
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::CancelSavePreset() {
+    if (presetNameEdit_) {
+        DestroyWindow(presetNameEdit_);
+        presetNameEdit_ = nullptr;
+    }
+    statusText_ = L"Preset save cancelled";
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void MainWindow::DeleteSelectedProfile() {
-    if (selProfile_ <= 0) {
-        statusText_ = L"Select a saved profile first, then \x2013";
+    if (selProfile_ < int(kBuiltinPresetCount)) {
+        statusText_ = L"Built-in presets cannot be deleted";
         InvalidateRect(hwnd_, nullptr, FALSE);
         return;
     }
-    profiles_.Erase(profileNames_[selProfile_]);
+    if (selProfile_ >= int(profileNames_.size())) return;
+    const std::wstring deletedName = profileNames_[static_cast<size_t>(selProfile_)];
+    profiles_.Erase(deletedName);
     profiles_.Save();
     selProfile_ = 0;
     ui_ = Settings{};
+    profileScrollOffset_ = 0;
     RefreshProfileRows();
     building_ = true;
     SyncComboSelections();
     building_ = false;
-    statusText_ = L"Profile deleted";
+    statusText_ = L"Preset deleted: " + deletedName;
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 

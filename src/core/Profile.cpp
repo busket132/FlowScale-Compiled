@@ -5,9 +5,6 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
-#include <shlwapi.h>
-
-#pragma comment(lib, "shlwapi.lib")
 
 namespace fs {
 
@@ -21,28 +18,39 @@ void ProfileStore::Load() {
     if (!f) return;
 
     json j = json::parse(f, nullptr, false);
-    if (j.is_discarded() || !j.is_array()) return;
+    if (j.is_discarded()) return;
+    // Read the previous array format too; legacy process-match keys are ignored.
+    const json* entries = j.is_array() ? &j :
+        (j.is_object() && j.contains("presets") && j["presets"].is_array()
+            ? &j["presets"] : nullptr);
+    if (!entries) return;
 
-    for (const auto& e : j) {
+    for (const auto& e : *entries) {
         Profile p;
-        if (!e.contains("name")) continue;
+        if (!e.is_object() || !e.contains("name") || !e["name"].is_string()) continue;
         p.name = Utf8ToWide(e["name"].get<std::string>());
-        if (e.contains("matchExe"))   p.matchExe   = Utf8ToWide(e["matchExe"].get<std::string>());
-        if (e.contains("matchTitle")) p.matchTitle = Utf8ToWide(e["matchTitle"].get<std::string>());
-        if (e.contains("settings"))   p.settings.FromJson(e["settings"].dump());
+        if (e.contains("settings") && e["settings"].is_object())
+            p.settings.FromJson(e["settings"].dump());
+        p.settings.targetHwnd = nullptr;
+        p.settings.targetTitle.clear();
+        p.settings.targetExe.clear();
         profiles_.push_back(std::move(p));
     }
-    LOGI("Loaded %zu profiles", profiles_.size());
+    LOGI("Loaded %zu user presets", profiles_.size());
 }
 
 bool ProfileStore::Save() const {
-    json j = json::array();
+    json j;
+    j["version"] = 2;
+    j["presets"] = json::array();
     for (const auto& p : profiles_) {
-        j.push_back({
+        Settings saved = p.settings;
+        saved.targetHwnd = nullptr;
+        saved.targetTitle.clear();
+        saved.targetExe.clear();
+        j["presets"].push_back({
             { "name",      WideToUtf8(p.name) },
-            { "matchExe",  WideToUtf8(p.matchExe) },
-            { "matchTitle",WideToUtf8(p.matchTitle) },
-            { "settings",  json::parse(p.settings.ToJson(), nullptr, false) },
+            { "settings",  json::parse(saved.ToJson(), nullptr, false) },
         });
     }
     std::ofstream f{ std::filesystem::path(FilePath()), std::ios::trunc };
@@ -63,21 +71,6 @@ bool ProfileStore::Erase(const std::wstring& name) {
     const bool removed = it != profiles_.end();
     profiles_.erase(it, profiles_.end());
     return removed;
-}
-
-static bool ContainsCI(const std::wstring& hay, const std::wstring& needle) {
-    if (needle.empty()) return false;
-    return StrStrIW(hay.c_str(), needle.c_str()) != nullptr;
-}
-
-std::optional<Profile> ProfileStore::Match(const std::wstring& exe, const std::wstring& title) const {
-    for (const auto& p : profiles_) {
-        if (!p.matchExe.empty() && !ContainsCI(exe, p.matchExe)) continue;
-        if (!p.matchTitle.empty() && !ContainsCI(title, p.matchTitle)) continue;
-        if (p.matchExe.empty() && p.matchTitle.empty()) continue;
-        return p;
-    }
-    return std::nullopt;
 }
 
 } // namespace fs
