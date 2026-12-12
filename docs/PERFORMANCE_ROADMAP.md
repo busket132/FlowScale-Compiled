@@ -94,3 +94,19 @@ independently from graphics/CUDA shader workloads. NVIDIA's FRUC guide describes
 the additional interpolation and hole-filling stages; its SDK/runtime and
 driver requirements still need to be verified for the target installation.
 See the [NVOFA SDK read-me](https://docs.nvidia.com/video-technologies/optical-flow-sdk/read-me/index.html).
+
+
+## Multi-scale optical-flow test iteration
+
+Balanced and Quality now use the six-level coarse-to-fine estimator and a
+reverse flow field for forward/backward consistency. Performance retains the
+single-scale one-direction path. The pyramid's coarse result is treated as a
+search prior rather than a hard confidence ceiling: finer levels can recover
+from a weak coarse score, while still applying a prior-confidence penalty.
+
+Frame diagnostics now export separate uniqueness, texture, match, and prior
+confidence maps and CSV columns. This is intended to show which matching term
+is responsible for rejecting a region; confidence remains a heuristic score,
+not a calibrated probability. The flow clamp is derived from the configured
+pyramid search radius so the warp stage does not silently truncate valid
+large-displacement vectors found by the estimator.

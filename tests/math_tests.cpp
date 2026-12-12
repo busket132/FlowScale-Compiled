@@ -262,6 +262,28 @@ static void TestMatchConfidenceRejectsAmbiguousPatches() {
     CHECK(Near(fs::flow::MatchConfidence(3.0f, 4.0f, 0.08f), 0.0f));
 }
 
+static void TestFlowConfidenceCanRecoverFromWeakCoarsePrior() {
+    // A low-confidence coarse estimate is only a search seed. A unique,
+    // textured fine-scale match can recover useful confidence, while still
+    // receiving a modest penalty for the weak prior.
+    const float recovered = fs::flow::CombineFlowConfidence(0.9f, 0.9f, 0.9f, 0.0f);
+    const float trusted = fs::flow::CombineFlowConfidence(0.9f, 0.9f, 0.9f, 1.0f);
+    CHECK(recovered > 0.40f);
+    CHECK(trusted > recovered);
+    CHECK(trusted <= 1.0f);
+    CHECK(Near(fs::flow::CombineFlowConfidence(0.0f, 1.0f, 1.0f, 1.0f), 0.0f));
+    CHECK(Near(fs::flow::CombineFlowConfidence(1.0f, 1.0f, 1.0f, 1.0f), 1.0f));
+}
+
+static void TestPyramidSearchRangeMatchesConfiguredHierarchy() {
+    // Balanced 1440p: 4 * 64px at the coarsest level, 1px residual
+    // searches at each finer level, plus the final half-resolution refinement.
+    CHECK(Near(fs::flow::PyramidSearchRangePixels(4, 1, 6), 321.0f));
+    // Quality has a wider coarsest search and two-pixel residual windows.
+    CHECK(Near(fs::flow::PyramidSearchRangePixels(7, 2, 6), 577.0f));
+    CHECK(Near(fs::flow::PyramidSearchRangePixels(4, 1, 0), 0.0f));
+}
+
 static void TestParabolaSubPixel() {
     CHECK(Near(fs::flow::ParabolaSubPixel(2.0f, 1.0f, 2.0f), 0.0f));
     // Parabola through (-1,3),(0,1),(1,2): vertex at x = 1/6 (slightly right).
@@ -355,6 +377,8 @@ int main() {
     TestPacerDoesNotDoublePresentSourceEndpoint();
     TestPacerMonotonicAndBounded();
     TestMatchConfidenceRejectsAmbiguousPatches();
+    TestFlowConfidenceCanRecoverFromWeakCoarsePrior();
+    TestPyramidSearchRangeMatchesConfiguredHierarchy();
     TestParabolaSubPixel();
     TestBilinearSample();
     TestSad();

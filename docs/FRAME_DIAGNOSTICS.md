@@ -36,12 +36,19 @@ The application log prints the full directory when the dump completes.
   over its `gridStep` source-pixel region.
 - `flow_confidence.bmp`: heatmap of the estimator confidence. Red is low,
   yellow is medium, and green is high confidence.
-- `flow_vectors.csv`: raw per-grid-cell `dx`, `dy` (source pixels), confidence
-  (`z` channel), and SAD (`w` channel).
+- `flow_vectors.csv`: forward per-grid-cell `dx`, `dy` (source pixels), final
+  confidence, SAD, and decomposed uniqueness, texture, match, and prior terms.
+- `confidence_uniqueness.bmp`, `confidence_texture.bmp`,
+  `confidence_match.bmp`, `confidence_prior.bmp`: forward confidence components
+  expanded to source resolution as grayscale maps.
+- When bidirectional flow is active, matching `reverse_flow_vectors.*`,
+  `reverse_flow_confidence.bmp`, and `reverse_confidence_*.bmp` files are also
+  written for the reverse field used by the forward/backward consistency test.
 - `frames.csv`: source capture timestamps, derived interpolation timestamps,
   playout deadlines, diagnostic render start/end timestamps, and output filenames.
-- `segment_info.txt`: source/flow dimensions, grid step, estimator mode, flow
-  direction and whether reverse flow is enabled.
+- `segment_info.txt`: source/flow dimensions, grid step, estimator mode, search
+  range, flow clamp, confidence policy, flow direction, and whether reverse
+  flow is enabled.
 
 Timestamps are QPC-relative seconds from the running process; differences are
 meaningful within the session, but values are not wall-clock timestamps.

@@ -3,6 +3,7 @@
 Texture2D<float> texPrev : register(t0);
 Texture2D<float> texCur  : register(t1);
 RWTexture2D<float4> dstF : register(u0);
+RWTexture2D<float4> dstConfidence : register(u1);
 
 cbuffer FgParams : register(b0)
 {
@@ -96,4 +97,6 @@ void main(uint3 dt : SV_DispatchThreadID)
     const float confidence = uniqueness * textureConfidence * matchConfidence;
 
     dstF[dt.xy] = float4(float2(bestD) * 4.0, confidence, best);
+    // RGBA = uniqueness, texture, match, prior-confidence (1 for this level).
+    dstConfidence[dt.xy] = float4(uniqueness, textureConfidence, matchConfidence, 1.0);
 }

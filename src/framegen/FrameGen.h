@@ -18,6 +18,7 @@
 #include "gfx/Device.h"
 #include "neural/NeuralEngine.h"
 #include "core/Settings.h"
+#include "core/FlowMath.h"
 
 namespace fs {
 
@@ -140,10 +141,11 @@ private:
         const float minDim = float(std::min(w_, h_));
         const float configured = clampFrac_ * minDim;
         if (!usePyramidFlow_) return configured;
-        // The hierarchical search is designed to follow larger screen motion;
-        // keep the clamp from discarding those vectors before the warp check.
-        const float opticalFlowLimit = std::min(128.0f * (1.0f - 0.35f * artifactSuppression_),
-                                                minDim * 0.45f);
+        // Do not clamp away vectors the configured pyramid search can actually
+        // recover. A separate geometric cap prevents extreme warps near borders.
+        const float searchableRange = flow::PyramidSearchRangePixels(
+            coarseR_, refineR_, kPyramidLevels);
+        const float opticalFlowLimit = std::min(searchableRange, minDim * 0.45f);
         return std::max(configured, opticalFlowLimit);
     }
 
@@ -162,6 +164,12 @@ private:
     std::array<CPtr<ID3D11Texture2D>, kPyramidLevels> flowPyramid_;
     std::array<CPtr<ID3D11ShaderResourceView>, kPyramidLevels> flowPyramidSrv_;
     std::array<CPtr<ID3D11UnorderedAccessView>, kPyramidLevels> flowPyramidUav_;
+    // Per-level confidence components: uniqueness, texture, match, prior confidence.
+    std::array<CPtr<ID3D11Texture2D>, kPyramidLevels> flowPyramidConfidence_;
+    std::array<CPtr<ID3D11UnorderedAccessView>, kPyramidLevels> flowPyramidConfidenceUav_;
+    // Final forward-flow confidence components are retained for one-shot diagnostics.
+    CPtr<ID3D11Texture2D> flowConfidenceDetails_, flowForwardConfidenceDetails_;
+    CPtr<ID3D11UnorderedAccessView> flowConfidenceDetailsUav_;
     CPtr<ID3D11Texture2D> out_;
     CPtr<ID3D11UnorderedAccessView> outUav_;
     CPtr<ID3D11Buffer> cb_;

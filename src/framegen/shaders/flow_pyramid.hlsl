@@ -7,6 +7,7 @@ Texture2D<float>  texPrev      : register(t0);
 Texture2D<float>  texCur       : register(t1);
 Texture2D<float4> texPriorFlow : register(t2);
 RWTexture2D<float4> dstFlow   : register(u0);
+RWTexture2D<float4> dstConfidence : register(u1);
 SamplerState samLinear        : register(s0);
 
 cbuffer FlowPyramidParams : register(b0)
@@ -102,8 +103,13 @@ void main(uint3 dispatchThread : SV_DispatchThreadID)
     const float textureConfidence = saturate(LocalTextureEnergy(center) * 24.0);
     const float matchConfidence = saturate(1.0 - bestSad / 0.18);
     const float localConfidence = uniqueness * textureConfidence * matchConfidence;
-    const float confidence = usePrior != 0
-        ? min(saturate(prior.z), localConfidence) : localConfidence;
+    // Coarse confidence is a prior, not a hard ceiling. At each finer level
+    // the local match is re-evaluated with more image detail and may recover.
+    const float priorConfidence = usePrior != 0 ? saturate(prior.z) : 1.0;
+    const float priorWeight = lerp(0.65, 1.0, priorConfidence);
+    const float confidence = localConfidence * priorWeight;
 
     dstFlow[block] = float4(float2(displacement), confidence, bestSad);
+    dstConfidence[block] = float4(uniqueness, textureConfidence,
+                                  matchConfidence, priorConfidence);
 }

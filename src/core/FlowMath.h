@@ -50,6 +50,35 @@ inline float MatchConfidence(float bestSad, float secondSad, float textureEnergy
     return uniqueness * texture * match;
 }
 
+
+// Confidence from a refined local match. A weak coarse prior should reduce trust,
+// but must not permanently veto a good fine-scale match: the coarser estimate
+// is a search seed, not a proof that the correspondence is invalid.
+inline float CombineFlowConfidence(float uniqueness, float texture, float match,
+                                   float priorConfidence) {
+    const float u = std::clamp(uniqueness, 0.0f, 1.0f);
+    const float t = std::clamp(texture, 0.0f, 1.0f);
+    const float m = std::clamp(match, 0.0f, 1.0f);
+    const float prior = std::clamp(priorConfidence, 0.0f, 1.0f);
+    const float priorWeight = 0.65f + 0.35f * prior;
+    return u * t * m * priorWeight;
+}
+
+// Maximum source-pixel displacement reachable by the coarse-to-fine search.
+// Each luma pyramid level represents 2^(level+1) source pixels per texel;
+// the final half-resolution refinement contributes one more local search.
+inline float PyramidSearchRangePixels(int coarseRadius, int refineRadius, int levels) {
+    if (levels <= 0 || coarseRadius < 0 || refineRadius < 0) return 0.0f;
+    const int safeCoarse = coarseRadius;
+    const int safeRefine = std::max(1, refineRadius);
+    float range = float(safeCoarse) * float(2 << (levels - 1));
+    for (int level = levels - 2; level >= 0; --level)
+        range += float(safeRefine) * float(2 << level);
+    range += float(safeRefine) * 2.0f; // final half-resolution integer refinement
+    range += 1.0f;                    // final sub-pixel fit can add one source pixel
+    return range;
+}
+
 // ------------------------------------------------------------ sub-pixel fit --
 // Vertex of the parabola through (-1,s1),(0,s0),(+1,s2): in [-0.5, +0.5] when the
 // center sample is the minimum. This is the exact formula used by flow_refine.hlsl.

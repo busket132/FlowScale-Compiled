@@ -8,6 +8,7 @@ Texture2D<float>  texPrev  : register(t0);
 Texture2D<float>  texCur   : register(t1);
 Texture2D<float4> texFlowA : register(t2);
 RWTexture2D<float4> dstF   : register(u0);
+RWTexture2D<float4> dstConfidence : register(u1);
 
 cbuffer FgParams : register(b0)
 {
@@ -66,14 +67,6 @@ void main(uint3 dt : SV_DispatchThreadID)
 
     const int2 center = int2(dt.x, dt.y) * max(gridStep / 2, 1);
     const float4 prior = texFlowA.Load(int3(dt.xy, 0));
-
-    // Early exit: unreliable coarse flow cannot be improved
-    // This optimization alone saves ~30% of refine shader work
-    if (prior.z < 0.030)
-    {
-        dstF[dt.xy] = float4(prior.xy, prior.z, prior.w);
-        return;
-    }
 
     const int2 priorD = int2(round(prior.xy * 0.5));
     float best = 1e9;
@@ -145,11 +138,15 @@ void main(uint3 dt : SV_DispatchThreadID)
         const float textureConfidence = saturate(PatchEnergyHalf(center) * 14.0);
         const float matchConfidence = saturate(1.0 - best / 2.1);
         const float refinedConfidence = uniqueness * textureConfidence * matchConfidence;
-        const float confidence = min(prior.z, refinedConfidence);
+        const float priorWeight = lerp(0.65, 1.0, saturate(prior.z));
+        const float confidence = refinedConfidence * priorWeight;
 
         dstF[dt.xy] = float4((float2(bestD) + float2(subX, subY)) * 2.0, confidence, best);
+        dstConfidence[dt.xy] = float4(uniqueness, textureConfidence,
+                                      matchConfidence, saturate(prior.z));
     } else {
-        // Fallback: keep prior
+        // Fallback: keep the prior vector and expose the failed local match.
         dstF[dt.xy] = float4(prior.xy, prior.z, prior.w);
+        dstConfidence[dt.xy] = float4(0.0, 0.0, 0.0, saturate(prior.z));
     }
 }

@@ -262,6 +262,11 @@ void FrameGen::BuildFlowResources() {
     for (auto& tex : flowPyramid_) tex.Reset();
     for (auto& srv : flowPyramidSrv_) srv.Reset();
     for (auto& uav : flowPyramidUav_) uav.Reset();
+    for (auto& tex : flowPyramidConfidence_) tex.Reset();
+    for (auto& uav : flowPyramidConfidenceUav_) uav.Reset();
+    flowConfidenceDetails_.Reset();
+    flowForwardConfidenceDetails_.Reset();
+    flowConfidenceDetailsUav_.Reset();
 
     auto mkFlow = [&](uint32_t width, uint32_t height,
                       CPtr<ID3D11Texture2D>& tex, CPtr<ID3D11ShaderResourceView>& srv,
@@ -286,6 +291,28 @@ void FrameGen::BuildFlowResources() {
     mkFlow(gw_, gh_, flowA_, flowASrv_, flowAUav_);
     mkFlow(gw_, gh_, flowB_, flowBSrv_, flowBUav_);
     mkFlow(gw_, gh_, flowForward_, flowForwardSrv_, flowForwardUav_);
+
+    auto mkConfidence = [&](uint32_t width, uint32_t height,
+                            CPtr<ID3D11Texture2D>& texture,
+                            CPtr<ID3D11UnorderedAccessView>* uav) {
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = width; td.Height = height; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; td.SampleDesc.Count = 1;
+        td.BindFlags = uav ? D3D11_BIND_UNORDERED_ACCESS : 0;
+        ThrowIfFailed(dev_->Dev()->CreateTexture2D(&td, nullptr, texture.GetAddressOf()),
+                      "flow confidence tex");
+        if (uav) {
+            D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
+            ud.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+            ThrowIfFailed(dev_->Dev()->CreateUnorderedAccessView(texture.Get(), &ud,
+                                                                  uav->GetAddressOf()),
+                          "flow confidence uav");
+        }
+    };
+    mkConfidence(gw_, gh_, flowConfidenceDetails_, &flowConfidenceDetailsUav_);
+    mkConfidence(gw_, gh_, flowForwardConfidenceDetails_, nullptr);
+
     uint32_t levelW = gw_, levelH = gh_;
     for (int level = 0; level < kPyramidLevels; ++level) {
         if (level > 0) {
@@ -294,6 +321,8 @@ void FrameGen::BuildFlowResources() {
         }
         mkFlow(levelW, levelH, flowPyramid_[level], flowPyramidSrv_[level],
                flowPyramidUav_[level]);
+        mkConfidence(levelW, levelH, flowPyramidConfidence_[level],
+                     &flowPyramidConfidenceUav_[level]);
     }
     hasReverseFlow_ = false;
 }
@@ -328,7 +357,6 @@ bool FrameGen::LoadFlowShaders(bool optimized) {
 
 void FrameGen::RecomputeFlow() {
     ID3D11DeviceContext* ctx = dev_->Ctx();
-    ID3D11UnorderedAccessView* nullUav = nullptr;
     ID3D11ShaderResourceView* nullSrv[3] = {};
 
     auto baseParams = [&](int searchR, int refineR) {
@@ -348,10 +376,14 @@ void FrameGen::RecomputeFlow() {
         };
         ctx->CSSetConstantBuffers(0, 1, cb_.GetAddressOf());
         ctx->CSSetShaderResources(0, 2, srvs);
-        ctx->CSSetUnorderedAccessViews(0, 1, flowAUav_.GetAddressOf(), nullptr);
+        ID3D11UnorderedAccessView* coarseUavs[2] = {
+            flowAUav_.Get(), flowConfidenceDetailsUav_.Get()
+        };
+        ctx->CSSetUnorderedAccessViews(0, 2, coarseUavs, nullptr);
         ctx->CSSetShader(coarse_.Get(), nullptr, 0);
         ctx->Dispatch((gw_ + 7) / 8, (gh_ + 7) / 8, 1);
-        ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+        ID3D11UnorderedAccessView* nullTwoUavs[2] = {};
+        ctx->CSSetUnorderedAccessViews(0, 2, nullTwoUavs, nullptr);
         ctx->CSSetShaderResources(0, 2, nullSrv);
 
         // Refine: half-resolution luma + coarse flow -> flowB.
@@ -362,10 +394,14 @@ void FrameGen::RecomputeFlow() {
             };
             ctx->CSSetConstantBuffers(0, 1, cb_.GetAddressOf());
             ctx->CSSetShaderResources(0, 3, refineSrvs);
-            ctx->CSSetUnorderedAccessViews(0, 1, flowBUav_.GetAddressOf(), nullptr);
+            ID3D11UnorderedAccessView* refineUavs[2] = {
+                flowBUav_.Get(), flowConfidenceDetailsUav_.Get()
+            };
+            ctx->CSSetUnorderedAccessViews(0, 2, refineUavs, nullptr);
             ctx->CSSetShader(refine_.Get(), nullptr, 0);
             ctx->Dispatch((gw_ + 7) / 8, (gh_ + 7) / 8, 1);
-            ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+            ID3D11UnorderedAccessView* nullTwoUavs[2] = {};
+            ctx->CSSetUnorderedAccessViews(0, 2, nullTwoUavs, nullptr);
             ctx->CSSetShaderResources(0, 3, nullSrv);
         } else {
             ctx->CopyResource(flowB_.Get(), flowA_.Get());
@@ -407,11 +443,15 @@ void FrameGen::RecomputeFlow() {
             };
             ctx->CSSetConstantBuffers(0, 1, cb_.GetAddressOf());
             ctx->CSSetShaderResources(0, 3, srvs);
-            ctx->CSSetUnorderedAccessViews(0, 1, flowPyramidUav_[level].GetAddressOf(), nullptr);
+            ID3D11UnorderedAccessView* pyramidUavs[2] = {
+                flowPyramidUav_[level].Get(), flowPyramidConfidenceUav_[level].Get()
+            };
+            ctx->CSSetUnorderedAccessViews(0, 2, pyramidUavs, nullptr);
             ctx->CSSetSamplers(0, 1, samLinear_.GetAddressOf());
             ctx->CSSetShader(pyramidFlow_.Get(), nullptr, 0);
             ctx->Dispatch((flowW + 7) / 8, (flowH + 7) / 8, 1);
-            ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+            ID3D11UnorderedAccessView* nullTwoUavs[2] = {};
+            ctx->CSSetUnorderedAccessViews(0, 2, nullTwoUavs, nullptr);
             ctx->CSSetShaderResources(0, 3, nullSrv);
         }
 
@@ -422,10 +462,14 @@ void FrameGen::RecomputeFlow() {
         };
         ctx->CSSetConstantBuffers(0, 1, cb_.GetAddressOf());
         ctx->CSSetShaderResources(0, 3, refineSrvs);
-        ctx->CSSetUnorderedAccessViews(0, 1, flowBUav_.GetAddressOf(), nullptr);
+        ID3D11UnorderedAccessView* refineUavs[2] = {
+            flowBUav_.Get(), flowConfidenceDetailsUav_.Get()
+        };
+        ctx->CSSetUnorderedAccessViews(0, 2, refineUavs, nullptr);
         ctx->CSSetShader(refine_.Get(), nullptr, 0);
         ctx->Dispatch((gw_ + 7) / 8, (gh_ + 7) / 8, 1);
-        ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+        ID3D11UnorderedAccessView* nullTwoUavs[2] = {};
+        ctx->CSSetUnorderedAccessViews(0, 2, nullTwoUavs, nullptr);
         ctx->CSSetShaderResources(0, 3, nullSrv);
     };
 
@@ -437,6 +481,7 @@ void FrameGen::RecomputeFlow() {
         computeDirection(a_, b_);
     }
     ctx->CopyResource(flowForward_.Get(), flowB_.Get());
+    ctx->CopyResource(flowForwardConfidenceDetails_.Get(), flowConfidenceDetails_.Get());
 
     // Balanced/Quality also estimate reverse flow for occlusion rejection.
     if (useBidirectionalFlow_) {
@@ -520,10 +565,10 @@ bool FrameGen::Init(Device& dev, uint32_t srcW, uint32_t srcH, FgQuality q, floa
 
     hasPrev_ = hasCur_ = hasOutput_ = false;
     LOGI("FrameGen ready (%ux%u, flow grid %ux%u, coarseR=%d refineR=%d gridStep=%d, "
-         "estimator=%s, bidirectional=%s)",
+         "estimator=%s, bidirectional=%s, flowClamp=%.1f px)",
          w_, h_, gw_, gh_, coarseR_, refineR_, gridStep_,
          usePyramidFlow_ ? "coarse-to-fine" : "single-scale",
-         useBidirectionalFlow_ ? "yes" : "no");
+         useBidirectionalFlow_ ? "yes" : "no", FlowClampPx());
     return true;
 }
 
@@ -558,14 +603,14 @@ void FrameGen::ApplySettings(FgQuality q, float artifactSup) {
         coarseR_ = 7; refineR_ = 2; useRefine_ = true; gridStep_ = 20;
         break;
     }
-    // Reserve the reverse field for Quality. It doubles flow estimation work
-    // and adds a full-resolution texture sample to every generated pixel;
-    // Balanced still gets the multiscale forward search and photometric reject.
-    const bool bidirectional = q == FgQuality::Quality;
-    if (bidirectional != useBidirectionalFlow_)
+    // Balanced and Quality use the existing coarse-to-fine pyramid and a
+    // reverse field for forward/backward consistency. Performance stays on
+    // the lower-cost single-scale, one-direction path.
+    const bool useRobustFlow = q != FgQuality::Performance;
+    if (useRobustFlow != useBidirectionalFlow_)
         hasReverseFlow_ = false;
-    useBidirectionalFlow_ = bidirectional;
-    usePyramidFlow_ = bidirectional;
+    useBidirectionalFlow_ = useRobustFlow;
+    usePyramidFlow_ = useRobustFlow;
     if (flowA_ && previousGridStep != gridStep_) {
         BuildFlowResources();
     }
@@ -765,11 +810,15 @@ void HsvToBgra(float hue, float saturation, float value, uint8_t* pixel) {
 }
 
 bool SaveFlowVisualizations(ID3D11Device* device, ID3D11DeviceContext* context,
-                            ID3D11Texture2D* flowTexture, uint32_t sourceWidth,
+                            ID3D11Texture2D* flowTexture,
+                            ID3D11Texture2D* confidenceDetailsTexture,
+                            uint32_t sourceWidth,
                             uint32_t sourceHeight, uint32_t gridWidth,
                             uint32_t gridHeight, uint32_t gridStep,
-                            const std::filesystem::path& directory) {
-    if (!device || !context || !flowTexture || !gridWidth || !gridHeight || !gridStep)
+                            const std::filesystem::path& directory,
+                            const std::string& filePrefix) {
+    if (!device || !context || !flowTexture || !confidenceDetailsTexture ||
+        !gridWidth || !gridHeight || !gridStep)
         return false;
     D3D11_TEXTURE2D_DESC desc{};
     flowTexture->GetDesc(&desc);
@@ -814,15 +863,54 @@ bool SaveFlowVisualizations(ID3D11Device* device, ID3D11DeviceContext* context,
     }
     context->Unmap(staging.Get(), 0);
 
-    std::ofstream flowCsv(directory / L"flow_vectors.csv", std::ios::trunc);
+    D3D11_TEXTURE2D_DESC confidenceDesc{};
+    confidenceDetailsTexture->GetDesc(&confidenceDesc);
+    if (confidenceDesc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT ||
+        confidenceDesc.Width != gridWidth || confidenceDesc.Height != gridHeight)
+        return false;
+    D3D11_TEXTURE2D_DESC confidenceStagingDesc = confidenceDesc;
+    confidenceStagingDesc.Usage = D3D11_USAGE_STAGING;
+    confidenceStagingDesc.BindFlags = 0;
+    confidenceStagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    confidenceStagingDesc.MiscFlags = 0;
+    CPtr<ID3D11Texture2D> confidenceStaging;
+    if (FAILED(device->CreateTexture2D(&confidenceStagingDesc, nullptr,
+                                       confidenceStaging.GetAddressOf())))
+        return false;
+    context->CopyResource(confidenceStaging.Get(), confidenceDetailsTexture);
+    D3D11_MAPPED_SUBRESOURCE confidenceMapped{};
+    if (FAILED(context->Map(confidenceStaging.Get(), 0, D3D11_MAP_READ, 0,
+                            &confidenceMapped)))
+        return false;
+    std::vector<std::array<float, 4>> confidenceParts(count);
+    for (uint32_t y = 0; y < gridHeight; ++y) {
+        const auto* row = static_cast<const uint8_t*>(confidenceMapped.pData) +
+                          size_t(y) * static_cast<size_t>(confidenceMapped.RowPitch);
+        for (uint32_t x = 0; x < gridWidth; ++x) {
+            const auto* values = reinterpret_cast<const uint16_t*>(row + size_t(x) * 8u);
+            auto& part = confidenceParts[size_t(y) * size_t(gridWidth) + size_t(x)];
+            for (size_t channel = 0; channel < 4; ++channel) {
+                const float value = HalfToFloat(values[channel]);
+                part[channel] = std::isfinite(value)
+                    ? std::clamp(value, 0.0f, 1.0f) : 0.0f;
+            }
+        }
+    }
+    context->Unmap(confidenceStaging.Get(), 0);
+
+    std::ofstream flowCsv(directory / (filePrefix + "flow_vectors.csv"), std::ios::trunc);
     if (!flowCsv) return false;
-    flowCsv << "grid_x,grid_y,dx_source_px,dy_source_px,confidence,sad\n"
+    flowCsv << "grid_x,grid_y,dx_source_px,dy_source_px,final_confidence,sad,"
+               "uniqueness,texture_confidence,match_confidence,prior_confidence\n"
             << std::fixed << std::setprecision(6);
     for (uint32_t y = 0; y < gridHeight; ++y) {
         for (uint32_t x = 0; x < gridWidth; ++x) {
             const size_t index = size_t(y) * size_t(gridWidth) + size_t(x);
+            const auto& parts = confidenceParts[index];
             flowCsv << x << ',' << y << ',' << dx[index] << ',' << dy[index] << ','
-                    << confidence[index] << ',' << sad[index] << '\n';
+                    << confidence[index] << ',' << sad[index] << ','
+                    << parts[0] << ',' << parts[1] << ',' << parts[2] << ','
+                    << parts[3] << '\n';
         }
     }
     if (!flowCsv.good()) return false;
@@ -832,6 +920,8 @@ bool SaveFlowVisualizations(ID3D11Device* device, ID3D11DeviceContext* context,
         return false;
     std::vector<uint8_t> vectorPixels(static_cast<size_t>(outputBytes));
     std::vector<uint8_t> confidencePixels(static_cast<size_t>(outputBytes));
+    std::array<std::vector<uint8_t>, 4> componentPixels;
+    for (auto& pixels : componentPixels) pixels.resize(static_cast<size_t>(outputBytes));
     const float magnitudeScale = std::max(8.0f, maxMagnitude * 0.85f);
 
     for (uint32_t y = 0; y < sourceHeight; ++y) {
@@ -857,12 +947,31 @@ bool SaveFlowVisualizations(ID3D11Device* device, ID3D11DeviceContext* context,
             confidencePixel[1] = static_cast<uint8_t>(green * 255.0f + 0.5f);
             confidencePixel[2] = static_cast<uint8_t>(red * 255.0f + 0.5f);
             confidencePixel[3] = 255;
+            for (size_t component = 0; component < componentPixels.size(); ++component) {
+                const uint8_t level = static_cast<uint8_t>(
+                    confidenceParts[flowIndex][component] * 255.0f + 0.5f);
+                auto* componentPixel = componentPixels[component].data() + pixelIndex;
+                componentPixel[0] = level;
+                componentPixel[1] = level;
+                componentPixel[2] = level;
+                componentPixel[3] = 255;
+            }
         }
     }
 
-    return WriteBmp32(directory / L"flow_vectors.bmp", sourceWidth, sourceHeight, vectorPixels) &&
-           WriteBmp32(directory / L"flow_confidence.bmp", sourceWidth, sourceHeight,
-                      confidencePixels);
+    bool saved = WriteBmp32(directory / (filePrefix + "flow_vectors.bmp"),
+                            sourceWidth, sourceHeight, vectorPixels);
+    saved = WriteBmp32(directory / (filePrefix + "flow_confidence.bmp"),
+                       sourceWidth, sourceHeight, confidencePixels) && saved;
+    static const std::array<const char*, 4> componentNames = {
+        "confidence_uniqueness.bmp", "confidence_texture.bmp",
+        "confidence_match.bmp", "confidence_prior.bmp"
+    };
+    for (size_t component = 0; component < componentNames.size(); ++component) {
+        saved = WriteBmp32(directory / (filePrefix + componentNames[component]),
+                           sourceWidth, sourceHeight, componentPixels[component]) && saved;
+    }
+    return saved;
 }
 
 
@@ -899,12 +1008,19 @@ bool FrameGen::DumpDiagnosticSegment(const std::wstring& directory,
     info << "source_resolution=" << w_ << 'x' << h_ << '\n'
          << "flow_grid=" << gw_ << 'x' << gh_ << '\n'
          << "flow_grid_step_source_px=" << gridStep_ << '\n'
+         << "flow_search_range_px=" << (usePyramidFlow_
+                ? flow::PyramidSearchRangePixels(coarseR_, refineR_, kPyramidLevels)
+                : float(coarseR_ * 4 + (useRefine_ ? refineR_ * 2 : 0))) << '\n'
+         << "flow_clamp_px=" << FlowClampPx() << '\n'
          << "factor=" << safeFactor << '\n'
          << "include_generated_endpoint=" << (includeGeneratedEndpoint ? "yes" : "no") << '\n'
          << "estimator=" << (usePyramidFlow_ ? "coarse-to-fine" : "single-scale") << '\n'
          << "bidirectional_flow=" << (useBidirectionalFlow_ ? "yes" : "no") << '\n'
-         << "flow_direction=current_B_to_previous_A\n"
-         << "flow_channels=R:dx_px,G:dy_px,B:confidence,A:SAD (RGBA16_FLOAT)\n"
+         << "flow_direction=forward_current_B_to_previous_A\n"
+         << "reverse_flow_direction=previous_A_to_current_B\n"
+         << "flow_channels=R:dx_px,G:dy_px,B:final_confidence,A:SAD (RGBA16_FLOAT)\n"
+         << "confidence_components=R:uniqueness,G:texture,B:match,A:prior_confidence (RGBA16_FLOAT)\n"
+         << "confidence_policy=fine_match_times_lerp(0.65,1.0,prior_confidence)\n"
          << "source_capture_A_qpc_seconds=" << std::setprecision(9) << sourceCaptureA << '\n'
          << "source_capture_B_qpc_seconds=" << sourceCaptureB << '\n'
          << "source_interval_ms=" << (sourceCaptureB - sourceCaptureA) * 1000.0 << '\n'
@@ -955,9 +1071,16 @@ bool FrameGen::DumpDiagnosticSegment(const std::wstring& directory,
                  << diagnosticRenderEnd << ',' << file << '\n';
     }
 
-    const bool flowOk = SaveFlowVisualizations(
-        dev_->Dev(), dev_->Ctx(), flowForward_.Get(), w_, h_, gw_, gh_,
-        static_cast<uint32_t>(std::max(1, gridStep_)), outputDirectory);
+    bool flowOk = SaveFlowVisualizations(
+        dev_->Dev(), dev_->Ctx(), flowForward_.Get(), flowForwardConfidenceDetails_.Get(),
+        w_, h_, gw_, gh_, static_cast<uint32_t>(std::max(1, gridStep_)),
+        outputDirectory, "");
+    if (flowOk && hasReverseFlow_) {
+        flowOk = SaveFlowVisualizations(
+            dev_->Dev(), dev_->Ctx(), flowB_.Get(), flowConfidenceDetails_.Get(),
+            w_, h_, gw_, gh_, static_cast<uint32_t>(std::max(1, gridStep_)),
+            outputDirectory, "reverse_") && flowOk;
+    }
     if (!flowOk) LOGW("Frame diagnostics: failed to export optical-flow maps");
     metadata.flush();
     info.flush();
@@ -1011,6 +1134,11 @@ void FrameGen::Shutdown() {
     for (auto& tex : flowPyramid_) tex.Reset();
     for (auto& srv : flowPyramidSrv_) srv.Reset();
     for (auto& uav : flowPyramidUav_) uav.Reset();
+    for (auto& tex : flowPyramidConfidence_) tex.Reset();
+    for (auto& uav : flowPyramidConfidenceUav_) uav.Reset();
+    flowConfidenceDetails_.Reset();
+    flowForwardConfidenceDetails_.Reset();
+    flowConfidenceDetailsUav_.Reset();
     out_.Reset(); outUav_.Reset(); cb_.Reset(); samPoint_.Reset(); samLinear_.Reset();
     flowTimers_ = {};
     blendTimers_ = {};
