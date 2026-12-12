@@ -92,6 +92,16 @@ if (WIN32)
         comctl32 dwmapi psapi shlwapi uxtheme winmm
     )
 
+    # Compile all runtime HLSL with the actual D3DCompiler SM5 profile during
+    # CI. This catches shader syntax/resource-binding regressions without
+    # requiring a physical GPU or launching the application.
+    if (FLOWSCALE_BUILD_TESTS)
+        add_executable(fs_shader_compile_tests tests/shader_compile_tests.cpp)
+        target_compile_features(fs_shader_compile_tests PRIVATE cxx_std_20)
+        target_compile_options(fs_shader_compile_tests PRIVATE /W4 /EHsc)
+        target_link_libraries(fs_shader_compile_tests PRIVATE d3dcompiler)
+    endif()
+
     find_package(nlohmann_json CONFIG REQUIRED)
     target_link_libraries(FlowScale PRIVATE nlohmann_json::nlohmann_json)
 
@@ -118,6 +128,10 @@ if (FLOWSCALE_BUILD_TESTS)
     endif()
     enable_testing()
     add_test(NAME math_tests COMMAND fs_math_tests)
+    if (WIN32)
+        add_test(NAME shader_compile_tests
+            COMMAND fs_shader_compile_tests "${CMAKE_CURRENT_SOURCE_DIR}/src/framegen/shaders")
+    endif()
 endif()
 
 if (TARGET FlowScale)

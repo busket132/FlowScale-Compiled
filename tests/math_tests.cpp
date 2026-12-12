@@ -11,6 +11,8 @@
 #include <cmath>
 #include <cstdio>
 #include <random>
+#include <array>
+#include <utility>
 
 using namespace fs;
 
@@ -262,17 +264,83 @@ static void TestMatchConfidenceRejectsAmbiguousPatches() {
     CHECK(Near(fs::flow::MatchConfidence(3.0f, 4.0f, 0.08f), 0.0f));
 }
 
-static void TestFlowConfidenceCanRecoverFromWeakCoarsePrior() {
-    // A low-confidence coarse estimate is only a search seed. A unique,
-    // textured fine-scale match can recover useful confidence, while still
-    // receiving a modest penalty for the weak prior.
+static void TestFlowConfidenceDoesNotDecayAcrossPyramidLevels() {
+    // A coarse vector is a search seed. Fine-level evidence must not be
+    // multiplied by the same weak prior repeatedly at every pyramid level.
     const float recovered = fs::flow::CombineFlowConfidence(0.9f, 0.9f, 0.9f, 0.0f);
     const float trusted = fs::flow::CombineFlowConfidence(0.9f, 0.9f, 0.9f, 1.0f);
-    CHECK(recovered > 0.40f);
-    CHECK(trusted > recovered);
+    CHECK(recovered > 0.70f);
+    CHECK(Near(recovered, trusted));
     CHECK(trusted <= 1.0f);
     CHECK(Near(fs::flow::CombineFlowConfidence(0.0f, 1.0f, 1.0f, 1.0f), 0.0f));
-    CHECK(Near(fs::flow::CombineFlowConfidence(1.0f, 1.0f, 1.0f, 1.0f), 1.0f));
+    CHECK(Near(fs::flow::CombineFlowConfidence(1.0f, 1.0f, 1.0f, 0.0f), 1.0f));
+}
+
+static void TestFlowGridSamplesAreCellCentered() {
+    // 2560/24 produces a 107-cell grid. Every level must use the centre of
+    // its normalized texture cell, not block*step (a half-cell offset).
+    CHECK(Near(fs::flow::GridCellCenterIndex(0, 640, 107), 2.4906542f, 1e-5f));
+    CHECK(Near(fs::flow::GridCellCenterIndex(53, 640, 107), 319.5f, 1e-5f));
+    CHECK(Near(fs::flow::GridCellCenterIndex(106, 640, 107), 636.50934f, 1e-4f));
+    CHECK(Near(fs::flow::GridCellCenterIndex(0, 40, 4), 4.5f));
+    CHECK(Near(fs::flow::GridCellCenterIndex(3, 40, 4), 34.5f));
+    CHECK(Near(fs::flow::GridCellCenterIndex(0, 640, 0), 0.0f));
+}
+
+static void TestNormalizedUniquenessAndStructureTensor() {
+    CHECK(Near(fs::flow::NormalizedPeakUniqueness(0.1f, 0.1f), 0.0f));
+    CHECK(fs::flow::NormalizedPeakUniqueness(0.05f, 0.055f) > 0.20f);
+    CHECK(fs::flow::NormalizedPeakUniqueness(0.05f, 0.20f) > 0.90f);
+    CHECK(Near(fs::flow::StructureTensorMinEigenvalue(0.04f, 0.0f, 0.0f), 0.0f));
+    CHECK(fs::flow::StructureTensorMinEigenvalue(0.04f, 0.0f, 0.04f) > 0.039f);
+    CHECK(fs::flow::StructureTensorConfidence(0.04f, 0.0f, 0.0f) < 1e-6f);
+    CHECK(fs::flow::StructureTensorConfidence(0.04f, 0.0f, 0.04f) > 0.99f);
+}
+
+static void TestDistinctPeakUniquenessIgnoresSameBasinNeighbors() {
+    // The adjacent 0.11 costs belong to the same broad minimum as the 0.10
+    // winner. The true competing peak is 0.15, outside the 3x3 suppression
+    // window. Measuring against 0.11 would artificially collapse uniqueness.
+    std::vector<float> costs(25, 0.90f);
+    costs[2 * 5 + 2] = 0.10f;
+    costs[2 * 5 + 1] = 0.11f;
+    costs[2 * 5 + 3] = 0.11f;
+    costs[1 * 5 + 2] = 0.11f;
+    costs[3 * 5 + 2] = 0.11f;
+    costs[0 * 5 + 0] = 0.15f;
+
+    const float distinct = fs::flow::DistinctPeakUniqueness(costs, 5, 5, 2, 2, 1);
+    CHECK(Near(distinct, (0.15f - 0.10f) / 0.15f * 2.5f, 1e-5f));
+    CHECK(distinct > 0.80f);
+
+    // If no spatially distinct candidate exists, do not claim a unique match.
+    std::vector<float> localOnly(9, 0.10f);
+    CHECK(Near(fs::flow::DistinctPeakUniqueness(localOnly, 3, 3, 1, 1, 1), 0.0f));
+    CHECK(Near(fs::flow::DistinctPeakUniqueness({}, 0, 0, 0, 0, 1), 0.0f));
+}
+
+static void TestPyramidConfidenceUsesGlobalUniquenessAndLocalEvidence() {
+    const float globalUnique = 0.85f;
+    const float texture = 0.75f;
+    const float match = 0.90f;
+    const float combined = fs::flow::CombinePyramidConfidence(globalUnique, texture, match);
+    CHECK(Near(combined, globalUnique * texture * match));
+
+    // Several refinement levels re-evaluate local evidence but do not replace
+    // the coarsest level's uniqueness with a second-best adjacent 3x3 sample.
+    float confidence = combined;
+    for (int level = 0; level < 5; ++level)
+        confidence = fs::flow::CombinePyramidConfidence(globalUnique, texture, match);
+    CHECK(Near(confidence, combined));
+    CHECK(confidence > 0.57f);
+}
+
+static void TestForwardBackwardConfidence() {
+    CHECK(Near(fs::flow::ForwardBackwardConfidence(0.0f, 2.5f), 1.0f));
+    CHECK(Near(fs::flow::ForwardBackwardConfidence(1.25f, 2.5f), 1.0f));
+    CHECK(Near(fs::flow::ForwardBackwardConfidence(3.75f, 2.5f), 0.0f));
+    CHECK(fs::flow::ForwardBackwardConfidence(2.5f, 2.5f) > 0.0f);
+    CHECK(fs::flow::ForwardBackwardConfidence(2.5f, 2.5f) < 1.0f);
 }
 
 static void TestPyramidSearchRangeMatchesConfiguredHierarchy() {
@@ -347,6 +415,42 @@ static void TestFlowEstimateRecover() {
     CHECK(ok == total);
 }
 
+static void TestFlowEstimateRecoverLargeTranslations() {
+    // Synthetic ground-truth translations across several displacement sizes.
+    // The test validates the direction convention and the search primitive
+    // independently of the D3D11 pyramid dispatch.
+    constexpr int W = 128, H = 128, Step = 16;
+    std::mt19937 rng(20261212);
+    std::uniform_real_distribution<float> val(0.0f, 1.0f);
+    std::vector<float> prev(size_t(W * H)), cur(size_t(W * H));
+    for (auto [dx, dy] : std::array<std::pair<int, int>, 4>{
+             std::pair<int, int>{1, 1}, {6, -4}, {12, 8}, {-20, 16}}) {
+        for (auto& pixel : prev) pixel = val(rng);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const int sx = std::clamp(x - dx, 0, W - 1);
+                const int sy = std::clamp(y - dy, 0, H - 1);
+                cur[size_t(y) * W + x] = prev[size_t(sy) * W + sx];
+            }
+        }
+
+        const int radius = std::max(std::abs(dx), std::abs(dy)) + 2;
+        const auto field = fs::flow::EstimateFlow(prev, cur, W, H, Step, radius);
+        int checked = 0;
+        int exact = 0;
+        for (int gy = 1; gy < field.gh - 1; ++gy) {
+            for (int gx = 1; gx < field.gw - 1; ++gx) {
+                const size_t index = size_t(gy) * field.gw + gx;
+                ++checked;
+                if (Near(field.u[index], float(-dx), 1e-3f) &&
+                    Near(field.v[index], float(-dy), 1e-3f)) ++exact;
+            }
+        }
+        CHECK(checked > 0);
+        CHECK(exact == checked);
+    }
+}
+
 static void TestLanczosNormalization() {
     // Discrete kernel over the 6-tap support must sum ~1 at integer offsets.
     float sum = 0;
@@ -377,12 +481,18 @@ int main() {
     TestPacerDoesNotDoublePresentSourceEndpoint();
     TestPacerMonotonicAndBounded();
     TestMatchConfidenceRejectsAmbiguousPatches();
-    TestFlowConfidenceCanRecoverFromWeakCoarsePrior();
+    TestFlowConfidenceDoesNotDecayAcrossPyramidLevels();
+    TestFlowGridSamplesAreCellCentered();
+    TestNormalizedUniquenessAndStructureTensor();
+    TestDistinctPeakUniquenessIgnoresSameBasinNeighbors();
+    TestPyramidConfidenceUsesGlobalUniquenessAndLocalEvidence();
+    TestForwardBackwardConfidence();
     TestPyramidSearchRangeMatchesConfiguredHierarchy();
     TestParabolaSubPixel();
     TestBilinearSample();
     TestSad();
     TestFlowEstimateRecover();
+    TestFlowEstimateRecoverLargeTranslations();
     TestLanczosNormalization();
     TestOcclusionWeight();
 

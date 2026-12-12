@@ -64,7 +64,9 @@ The application log prints the full directory when the dump completes.
   playout deadlines, diagnostic render start/end timestamps, and output filenames.
 - `segment_info.txt`: source/flow dimensions, grid step, estimator mode, search
   range, flow clamp, confidence policy, flow direction, and whether reverse
-  flow is enabled.
+  flow is enabled. Current flow-calibration builds also record the grid-centre
+  mapping, relative uniqueness scale, structure-tensor texture scale, prior
+  vector filter and fixed-point warp sampling policy.
 
 The per-pixel decision maps are captured for the generated sample nearest
 `t=0.5`; this keeps export size bounded while exposing the central interpolation
@@ -86,3 +88,32 @@ pair is dumped. It does not run on every frame. BMP files are uncompressed and
 can consume additional disk space for one 1440p segment. Disable the switch after
 capturing the sample. The flow confidence is the current estimator's internal
 matching confidence, not a calibrated probability that a pixel is correct.
+
+## Interpreting flow-calibration exports
+
+The coarse-to-fine implementation uses each level's actual texture dimensions
+when placing flow samples. A flow vector is evaluated at the centre of its
+normalized grid cell, matching the coordinates used by `Texture2D.SampleLevel`
+in the warp pass. This matters when dimensions are repeatedly ceil/floor
+halved; a nominal `block * gridStep` coordinate is not equivalent to the
+sampled cell centre.
+
+Confidence components are diagnostics, not calibrated probabilities:
+
+- uniqueness is measured once at the coarsest search as a relative SAD margin
+  against a *spatially distinct* candidate. The same 3x3 neighborhood around
+  the winning basin is suppressed so adjacent samples of one broad minimum do
+  not masquerade as competing correspondences;
+- this global uniqueness value is carried unchanged through finer levels;
+- texture confidence uses the smaller eigenvalue of a local 2-D structure
+  tensor, suppressing the aperture problem on one-dimensional edges;
+- match confidence is refreshed from the local photometric SAD at every level;
+- prior confidence records the carried global uniqueness and is not repeatedly
+  multiplied/attenuated as the vector moves down the pyramid.
+
+The coarser flow seed is selected from a five-sample cross vector medoid to
+reduce the influence of isolated coarse-level outliers. The warp samples the
+forward field once at the output coordinate, estimates the corresponding
+current-frame source coordinate, then samples the field again at that source
+coordinate. Reverse flow is checked at the corresponding previous-frame
+source coordinate.

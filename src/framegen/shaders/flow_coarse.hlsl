@@ -21,12 +21,15 @@ cbuffer FgParams : register(b0)
 
 // Five-sample cross SAD. The old 3x3 patch loaded nine pairs for every
 // candidate displacement; this preserves a center + cardinal structure with
-// substantially fewer texture reads. PatchEnergy still rejects flat regions.
+// substantially fewer texture reads. The structure tensor below also rejects
+// patches that contain only one edge orientation (aperture ambiguity).
 float SadBlock(int2 curC, int2 prevC)
 {
     const int2 hi = int2(srcSize) / 4 - 1;
-    const int2 c0 = clamp(curC, int2(0, 0), hi);
-    const int2 p0 = clamp(prevC, int2(0, 0), hi);
+    if (any(curC < int2(1, 1)) || any(curC >= hi) ||
+        any(prevC < int2(1, 1)) || any(prevC >= hi)) return 10000.0;
+    const int2 c0 = curC;
+    const int2 p0 = prevC;
     const int2 left = int2(-1, 0);
     const int2 right = int2(1, 0);
     const int2 up = int2(0, -1);
@@ -44,19 +47,43 @@ float SadBlock(int2 curC, int2 prevC)
     return sad;
 }
 
-float PatchEnergy(int2 c)
+float StructureTextureConfidenceQuarter(int2 center)
 {
-    // Five-sample local gradient is a cheaper texture-confidence measure than
-    // the previous 3x3 mean + 3x3 deviation (18 additional texture loads).
     const int2 hi = int2(srcSize) / 4 - 1;
-    const int2 p = clamp(c, int2(0, 0), hi);
-    const float center = texCur.Load(int3(p, 0));
-    const float l = texCur.Load(int3(clamp(p + int2(-1, 0), int2(0, 0), hi), 0));
-    const float r = texCur.Load(int3(clamp(p + int2( 1, 0), int2(0, 0), hi), 0));
-    const float u = texCur.Load(int3(clamp(p + int2(0, -1), int2(0, 0), hi), 0));
-    const float d = texCur.Load(int3(clamp(p + int2(0,  1), int2(0, 0), hi), 0));
-    return (abs(l - center) + abs(r - center) +
-            abs(u - center) + abs(d - center)) * 0.25;
+    float jxx = 0.0;
+    float jxy = 0.0;
+    float jyy = 0.0;
+    [unroll]
+    for (int y = -1; y <= 1; ++y)
+    {
+        [unroll]
+        for (int x = -1; x <= 1; ++x)
+        {
+            const int2 p = clamp(center + int2(x, y), int2(0, 0), hi);
+            const float gx = 0.5 * (
+                texCur.Load(int3(clamp(p + int2(1, 0), int2(0, 0), hi), 0)) -
+                texCur.Load(int3(clamp(p - int2(1, 0), int2(0, 0), hi), 0)));
+            const float gy = 0.5 * (
+                texCur.Load(int3(clamp(p + int2(0, 1), int2(0, 0), hi), 0)) -
+                texCur.Load(int3(clamp(p - int2(0, 1), int2(0, 0), hi), 0)));
+            jxx += gx * gx;
+            jxy += gx * gy;
+            jyy += gy * gy;
+        }
+    }
+    jxx *= (1.0 / 9.0);
+    jxy *= (1.0 / 9.0);
+    jyy *= (1.0 / 9.0);
+    const float trace = jxx + jyy;
+    const float disc = sqrt(max((jxx - jyy) * (jxx - jyy) + 4.0 * jxy * jxy, 0.0));
+    const float lambdaMin = max(0.0, 0.5 * (trace - disc));
+    return saturate(sqrt(lambdaMin) / 0.05);
+}
+float PeakUniqueness(float bestSad, float secondSad)
+{
+    if (secondSad >= 9999.0 || secondSad <= bestSad + 1e-6) return 0.0;
+    const float relativeMargin = (secondSad - bestSad) / max(abs(secondSad), 0.02);
+    return saturate(relativeMargin * 2.5);
 }
 
 [numthreads(8, 8, 1)]
@@ -64,9 +91,12 @@ void main(uint3 dt : SV_DispatchThreadID)
 {
     if (dt.x >= dstSize.x || dt.y >= dstSize.y) return;
 
-    const int2 center = int2(dt.x, dt.y) * max(gridStep / 4, 1);
-    float best = 1e9;
-    float second = 1e9;
+    const float2 quarterSize = float2(int2(srcSize) / 4);
+    const float2 centerF = (float2(dt.xy) + 0.5) *
+                           (quarterSize / float2(dstSize)) - 0.5;
+    const int2 center = clamp(int2(round(centerF)), int2(0, 0), int2(quarterSize) - 1);
+    float best = 10000.0;
+    float second = 10000.0;
     int2 bestD = int2(0, 0);
     [loop]
     for (int dy = -searchR; dy <= searchR; ++dy)
@@ -91,8 +121,8 @@ void main(uint3 dt : SV_DispatchThreadID)
         }
     }
 
-    const float uniqueness = saturate((second - best) * 12.0);
-    const float textureConfidence = saturate(PatchEnergy(center) * 18.0);
+    const float uniqueness = PeakUniqueness(best, second);
+    const float textureConfidence = StructureTextureConfidenceQuarter(center);
     const float matchConfidence = saturate(1.0 - best / 1.65);
     const float confidence = uniqueness * textureConfidence * matchConfidence;
 

@@ -74,7 +74,15 @@ void main(uint3 dt : SV_DispatchThreadID)
     const float2 texel = 1.0 / float2(srcSize);
     const float t = clamp(tParam, 0.0, 1.04);
 
-    const float4 flowData = flowTex.SampleLevel(samLinear, uv, 0);
+    // The forward field is defined on the current/source-B image, not on the
+    // interpolated output plane. Start with a field sample at uv, estimate the
+    // current-frame source coordinate, then resample once at that coordinate.
+    // This fixed-point refinement removes the half-motion positional bias that
+    // appears when a spatially varying field is sampled only at output uv.
+    const float4 initialFlowData = flowTex.SampleLevel(samLinear, uv, 0);
+    const float2 initialFlow = clamp(initialFlowData.xy, -flowClamp, flowClamp);
+    const float2 initialUvCur = saturate(uv - initialFlow * (1.0 - t) * texel);
+    const float4 flowData = flowTex.SampleLevel(samLinear, initialUvCur, 0);
     const float flowConfidence = saturate(flowData.z);
     const bool flowValid = flowConfidence >= kFlowConfidenceThreshold;
     bool consistencyValid = (useBidirectionalFlow == 0);
@@ -94,8 +102,8 @@ void main(uint3 dt : SV_DispatchThreadID)
 
     const float2 rawFlow = flowData.xy;
     const float2 F = clamp(rawFlow, -flowClamp, flowClamp);
-    const float2 uvCur  = uv - F * (1.0 - t) * texel;
-    const float2 uvPrev = uv + F * t * texel;
+    const float2 uvCur  = saturate(uv - F * (1.0 - t) * texel);
+    const float2 uvPrev = saturate(uv + F * t * texel);
 
     if (t > 1.0)
     {
@@ -122,8 +130,9 @@ void main(uint3 dt : SV_DispatchThreadID)
     float motionConfidence = flowConfidence;
     if (useBidirectionalFlow != 0)
     {
-        const float2 rawUvPrev = uv + rawFlow * t * texel;
-        const float4 reverseData = reverseFlowTex.SampleLevel(samLinear, rawUvPrev, 0);
+        // Reverse flow is anchored in previous image A, so test it at the
+        // previous-frame source coordinate corresponding to this output pixel.
+        const float4 reverseData = reverseFlowTex.SampleLevel(samLinear, uvPrev, 0);
         const float consistencyError = length(rawFlow + reverseData.xy);
         const float consistencyTolerance = max(2.5, length(rawFlow) * 0.20);
         consistencyConfidence = 1.0 - smoothstep(

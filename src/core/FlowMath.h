@@ -40,28 +40,113 @@ inline float Sad8x8(const std::vector<float>& a, const std::vector<float>& b,
 }
 
 
-// Confidence for a block-matching result. A flat patch has no unique motion
-// solution and must not be used to warp pixels, even if its minimum SAD is 0.
-// `textureEnergy` is mean absolute deviation of the current patch from its mean.
+// Texture-grid cell centres must line up with normalized Texture2D sampling.
+// Returns a texel-index coordinate (0 is the first texel centre). Using
+// block*step instead of this expression shifts the estimated field by half a
+// cell and causes the warp shader to sample vectors at the wrong positions.
+inline float GridCellCenterIndex(int cell, int extent, int gridExtent) {
+    if (extent <= 0 || gridExtent <= 0) return 0.0f;
+    return (static_cast<float>(cell) + 0.5f) *
+           static_cast<float>(extent) / static_cast<float>(gridExtent) - 0.5f;
+}
+
+inline float NormalizedPeakUniqueness(float bestSad, float secondSad,
+                                      float relativeScale = 2.5f) {
+    if (!std::isfinite(bestSad) || !std::isfinite(secondSad) ||
+        secondSad <= bestSad + 1e-6f) return 0.0f;
+    const float margin = secondSad - bestSad;
+    // Relative margin remains meaningful as SAD changes with pyramid scale,
+    // patch size, contrast and the number of samples in the matching kernel.
+    return std::clamp((margin / std::max(std::fabs(secondSad), 0.02f)) *
+                      relativeScale, 0.0f, 1.0f);
+}
+
+// Compute peak uniqueness only against a *distinct* local minimum. Adjacent
+// search offsets usually belong to the same smooth SAD basin; treating the
+// immediately neighboring sample as a competing match makes a good, broad
+// minimum look ambiguous. The HLSL coarse pass performs the same non-maximum
+// suppression window before evaluating its second-best cost.
+inline float DistinctPeakUniqueness(const std::vector<float>& costs,
+                                    int width, int height,
+                                    int bestX, int bestY,
+                                    int suppressionRadius,
+                                    float relativeScale = 2.5f) {
+    if (width <= 0 || height <= 0 ||
+        costs.size() != static_cast<size_t>(width) * static_cast<size_t>(height) ||
+        bestX < 0 || bestY < 0 || bestX >= width || bestY >= height) return 0.0f;
+    const float best = costs[static_cast<size_t>(bestY) * width + bestX];
+    if (!std::isfinite(best) || best >= 9999.0f) return 0.0f;
+    const int radius = std::max(0, suppressionRadius);
+    float secondDistinct = 1e30f;
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            if (std::abs(x - bestX) <= radius && std::abs(y - bestY) <= radius)
+                continue;
+            const float candidate = costs[static_cast<size_t>(y) * width + x];
+            if (std::isfinite(candidate)) secondDistinct = std::min(secondDistinct, candidate);
+        }
+    }
+    if (secondDistinct >= 9999.0f) return 0.0f;
+    return NormalizedPeakUniqueness(best, secondDistinct, relativeScale);
+}
+
+// Legacy scalar reference helper retained for tests and external callers. The
+// GPU path now uses a structure-tensor texture term instead of scalar gradient
+// energy, but this function follows the same relative-uniqueness calibration.
 inline float MatchConfidence(float bestSad, float secondSad, float textureEnergy) {
-    const float uniqueness = std::clamp((secondSad - bestSad) * 12.0f, 0.0f, 1.0f);
+    const float uniqueness = NormalizedPeakUniqueness(bestSad, secondSad);
     const float texture = std::clamp(textureEnergy * 24.0f, 0.0f, 1.0f);
     const float match = std::clamp(1.0f - bestSad / 2.25f, 0.0f, 1.0f);
     return uniqueness * texture * match;
 }
 
+inline float StructureTensorMinEigenvalue(float jxx, float jxy, float jyy) {
+    const float trace = std::max(jxx + jyy, 0.0f);
+    const float disc = std::sqrt(std::max((jxx - jyy) * (jxx - jyy) +
+                                          4.0f * jxy * jxy, 0.0f));
+    return std::max(0.0f, 0.5f * (trace - disc));
+}
 
-// Confidence from a refined local match. A weak coarse prior should reduce trust,
-// but must not permanently veto a good fine-scale match: the coarser estimate
-// is a search seed, not a proof that the correspondence is invalid.
+inline float StructureTensorConfidence(float jxx, float jxy, float jyy,
+                                       float eigenScale = 0.05f) {
+    const float lambdaMin = StructureTensorMinEigenvalue(jxx, jxy, jyy);
+    return std::clamp(std::sqrt(lambdaMin) / std::max(eigenScale, 1e-6f), 0.0f, 1.0f);
+}
+
+inline float SmoothStep(float edge0, float edge1, float value) {
+    if (edge1 <= edge0) return value >= edge1 ? 1.0f : 0.0f;
+    const float x = std::clamp((value - edge0) / (edge1 - edge0), 0.0f, 1.0f);
+    return x * x * (3.0f - 2.0f * x);
+}
+
+inline float ForwardBackwardConfidence(float errorPx, float tolerancePx) {
+    const float tolerance = std::max(tolerancePx, 1e-3f);
+    return 1.0f - SmoothStep(tolerance * 0.5f, tolerance * 1.5f,
+                             std::max(errorPx, 0.0f));
+}
+
+// Confidence is a measurement of the *current level's* image match. The coarse
+// vector is a search seed, not an independent observation of current image
+// evidence. Multiplying by the previous confidence at every pyramid level
+// repeatedly attenuates valid matches (e.g. 0.65^6) and is mathematically wrong.
+// Keep priorConfidence in diagnostics, but do not multiply it into this score.
 inline float CombineFlowConfidence(float uniqueness, float texture, float match,
-                                   float priorConfidence) {
+                                   float /*priorConfidence*/) {
     const float u = std::clamp(uniqueness, 0.0f, 1.0f);
     const float t = std::clamp(texture, 0.0f, 1.0f);
     const float m = std::clamp(match, 0.0f, 1.0f);
-    const float prior = std::clamp(priorConfidence, 0.0f, 1.0f);
-    const float priorWeight = 0.65f + 0.35f * prior;
-    return u * t * m * priorWeight;
+    return u * t * m;
+}
+
+// In a pyramid, global uniqueness is measured once at the coarsest search
+// (where alternatives are spatially distinct). Finer levels only refine the
+// same peak, so they refresh local texture/match evidence without recomputing
+// uniqueness from adjacent samples in a tiny 3x3 residual window.
+inline float CombinePyramidConfidence(float globalUniqueness, float texture,
+                                      float match) {
+    return std::clamp(globalUniqueness, 0.0f, 1.0f) *
+           std::clamp(texture, 0.0f, 1.0f) *
+           std::clamp(match, 0.0f, 1.0f);
 }
 
 // Maximum source-pixel displacement reachable by the coarse-to-fine search.
@@ -128,7 +213,8 @@ inline FlowField EstimateFlow(const std::vector<float>& prevY, const std::vector
 
     for (int gy = 0; gy < f.gh; ++gy) {
         for (int gx = 0; gx < f.gw; ++gx) {
-            const int cx = gx * step, cy = gy * step;
+            const int cx = static_cast<int>(std::lround(GridCellCenterIndex(gx, w, f.gw)));
+            const int cy = static_cast<int>(std::lround(GridCellCenterIndex(gy, h, f.gh)));
             float best = 1e30f; float bu = 0.0f, bv = 0.0f;
             for (int dy = -searchRadius; dy <= searchRadius; ++dy) {
                 for (int dx = -searchRadius; dx <= searchRadius; ++dx) {

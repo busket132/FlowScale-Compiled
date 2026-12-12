@@ -357,7 +357,7 @@ bool FrameGen::LoadFlowShaders(bool optimized) {
 
 void FrameGen::RecomputeFlow() {
     ID3D11DeviceContext* ctx = dev_->Ctx();
-    ID3D11ShaderResourceView* nullSrv[3] = {};
+    ID3D11ShaderResourceView* nullSrv[4] = {};
 
     auto baseParams = [&](int searchR, int refineR) {
         FgCb p{};
@@ -1243,7 +1243,15 @@ bool FrameGen::DumpDiagnosticSegment(const std::wstring& directory,
          << "reverse_flow_direction=previous_A_to_current_B\n"
          << "flow_channels=R:dx_px,G:dy_px,B:final_confidence,A:SAD (RGBA16_FLOAT)\n"
          << "confidence_components=R:uniqueness,G:texture,B:match,A:prior_confidence (RGBA16_FLOAT)\n"
-         << "confidence_policy=fine_match_times_lerp(0.65,1.0,prior_confidence)\n"
+         << "confidence_policy=global_distinct_peak_uniqueness_plus_local_texture_and_match\n"
+         << "confidence_uniqueness=coarsest_distinct_peak_relative_margin_scale_2.5\n"
+         << "confidence_peak_suppression_radius=max(1,coarse_search_radius/3)\n"
+         << "confidence_pyramid_policy=carry_global_uniqueness; refresh_local_texture_and_match\n"
+         << "confidence_texture=structure_tensor_min_eigenvalue_sqrt_scale_0.05\n"
+         << "prior_vector_filter=5_sample_cross_vector_medoid\n"
+         << "flow_grid_mapping=cell_centers_from_actual_level_dimensions\n"
+         << "warp_forward_sampling=one_fixed_point_resample_at_current_source_uv\n"
+         << "warp_reverse_sampling=at_previous_source_uv\n"
          << "decision_masks=R:flow_valid,G:bidirectional_gate_valid,B:combined_photometric_gate_valid,A:fallback_reason_code\n"
          << "decision_metrics=R:flow_confidence,G:forward_backward_consistency,B:photometric_confidence,A:combined_prediction_confidence\n"
          << "fallback_reason_codes=0:warp_used,1:flow_confidence,2:bidirectional_gate,3:combined_prediction_confidence,4:extrapolation_prediction_rejected\n"
