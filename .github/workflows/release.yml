@@ -7,7 +7,7 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -29,6 +29,8 @@ jobs:
       artifact_name: FlowScale-${{ github.ref_name }}-win64-neural
 
   publish:
+    permissions:
+      contents: write
     name: Publish GitHub Release
     needs: [windows, windows-neural]
     runs-on: ubuntu-latest
@@ -40,10 +42,17 @@ jobs:
           merge-multiple: true
 
       - name: List files
-        run: ls -lR release
+        run: |
+          cd release
+          test -f "FlowScale-${GITHUB_REF_NAME}-win64.zip"
+          test -f "FlowScale-${GITHUB_REF_NAME}-win64-neural.zip"
+          sha256sum *.zip > SHA256SUMS.txt
 
       - name: Create release
         uses: softprops/action-gh-release@v2
         with:
-          files: release/*.zip
+          fail_on_unmatched_files: true
+          files: |
+            release/*.zip
+            release/SHA256SUMS.txt
           generate_release_notes: true

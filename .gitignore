@@ -1,4 +1,13 @@
 build/
+build-neural/
+vcpkg-tool/
+__pycache__/
+*.pyc
+*.log
+*.pdb
+*.obj
+*.err
+/diagnostics/
 build-tests/
 out/
 dist/

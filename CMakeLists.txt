@@ -26,11 +26,8 @@ set(FS_APP_SRC
     src/capture/WGCCapture.cpp
     src/capture/DDACapture.cpp
     src/framegen/FrameGen.cpp
+    src/neural/NeuralEngine.cpp
 )
-
-if (FLOWSCALE_WITH_NEURAL)
-    list(APPEND FS_APP_SRC src/neural/NeuralEngine.cpp)
-endif()
 
 # ------------------------------------------------------------- main exe -----
 if (WIN32)
@@ -47,7 +44,7 @@ if (WIN32)
         NOMINMAX
         WIN32_LEAN_AND_MEAN
         UNICODE _UNICODE
-        FS_VERSION="0.1.0"
+        FS_VERSION="${PROJECT_VERSION}"
     )
     if (FLOWSCALE_WITH_NEURAL)
         target_compile_definitions(FlowScale PRIVATE FS_WITH_NEURAL=1)
@@ -87,24 +84,36 @@ if (WIN32)
         endif()
     endif()
 
-    target_compile_options(FlowScale PRIVATE /permissive- /W4 /MP /O2 /Zi /EHsc)
+    target_compile_options(FlowScale PRIVATE /permissive- /W4 /MP /utf-8 /EHsc)
     target_link_libraries(FlowScale PRIVATE
         d3d11 dxgi d3dcompiler d2d1 dwrite
         windowsapp runtimeobject
         user32 gdi32 shell32 advapi32 ole32
-        comctl32 dwmapi psapi shlwapi uxtheme
+        comctl32 dwmapi psapi shlwapi uxtheme winmm
     )
+
+    # Compile all runtime HLSL with the actual D3DCompiler SM5 profile during
+    # CI. This catches shader syntax/resource-binding regressions without
+    # requiring a physical GPU or launching the application.
+    if (FLOWSCALE_BUILD_TESTS)
+        add_executable(fs_shader_compile_tests tests/shader_compile_tests.cpp)
+        target_compile_features(fs_shader_compile_tests PRIVATE cxx_std_20)
+        target_compile_options(fs_shader_compile_tests PRIVATE /W4 /EHsc)
+        target_link_libraries(fs_shader_compile_tests PRIVATE d3dcompiler)
+    endif()
 
     find_package(nlohmann_json CONFIG REQUIRED)
     target_link_libraries(FlowScale PRIVATE nlohmann_json::nlohmann_json)
 
-    # Runtime frame-generation shader assets are copied next to the executable.
-    add_custom_command(TARGET FlowScale POST_BUILD
+    # Shader-only edits must also reach incremental builds.
+    add_custom_target(fs_runtime_assets
         COMMAND ${CMAKE_COMMAND} -E copy_directory
                 ${CMAKE_SOURCE_DIR}/src/framegen/shaders $<TARGET_FILE_DIR:FlowScale>/shaders/framegen
         COMMAND ${CMAKE_COMMAND} -E make_directory         $<TARGET_FILE_DIR:FlowScale>/models
         COMMENT "Copying HLSL sources next to the executable"
+        VERBATIM
     )
+    add_dependencies(FlowScale fs_runtime_assets)
 else()
     message(STATUS "Non-Windows host: only the pure-math tests will be built here; run the app build on Windows.")
 endif()
@@ -121,10 +130,21 @@ if (FLOWSCALE_BUILD_TESTS)
     endif()
     enable_testing()
     add_test(NAME math_tests COMMAND fs_math_tests)
+    if (WIN32)
+        add_test(NAME shader_compile_tests
+            COMMAND fs_shader_compile_tests "${CMAKE_CURRENT_SOURCE_DIR}/src/framegen/shaders")
+    endif()
 endif()
 
 if (TARGET FlowScale)
     install(TARGETS FlowScale RUNTIME DESTINATION .)
+    install(DIRECTORY src/framegen/shaders/ DESTINATION shaders/framegen)
+    install(FILES LICENSE THIRD_PARTY_NOTICES.md README.md DESTINATION .)
+    install(FILES docs/BUILDING.md docs/FRAME_DIAGNOSTICS.md docs/NEURAL_ENGINE.md DESTINATION docs)
+    if (FLOWSCALE_WITH_NEURAL)
+        install(FILES "$<TARGET_FILE_DIR:FlowScale>/onnxruntime.dll" DESTINATION .)
+        install(FILES "$<TARGET_FILE_DIR:FlowScale>/onnxruntime_providers_shared.dll" DESTINATION . OPTIONAL)
+    endif()
 endif()
 
 if(MSVC)

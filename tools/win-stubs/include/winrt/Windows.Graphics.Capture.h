@@ -1,6 +1,7 @@
 // winrt/Windows.Graphics.Capture.h stub
 #pragma once
 #include "Windows.Graphics.h"
+#include "Windows.Foundation.h"
 #include "Windows.Graphics.DirectX.Direct3D11.h"
 #include <functional>
 
@@ -57,6 +58,7 @@ struct Direct3D11CaptureFrame {
 
     Windows::Graphics::DirectX::Direct3D11::IDirect3DSurface Surface() const { return {}; }
     Windows::Graphics::SizeInt32 ContentSize() const { return {}; }
+    Windows::Foundation::TimeSpan SystemRelativeTime() const { return {}; }
 };
 
 // -- Direct3D11CaptureFramePool --

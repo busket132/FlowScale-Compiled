@@ -25,6 +25,10 @@
 #define WINAPI
 #define CALLBACK
 #define APIENTRY
+#define STDMETHODCALLTYPE
+#ifndef MIDL_INTERFACE
+#define MIDL_INTERFACE(uuid) struct
+#endif
 #ifndef __cdecl
 #define __cdecl   // no-op on x64 (matches MSVC)
 #endif
@@ -44,6 +48,7 @@ typedef unsigned long   DWORD;
 typedef unsigned short  UINT16;
 typedef unsigned int    UINT32;
 typedef unsigned long long UINT64;
+typedef long long       INT64;
 typedef size_t          SIZE_T;
 typedef void*           LPVOID;
 typedef const void*     LPCVOID;
@@ -149,9 +154,10 @@ template <typename T> struct FsUuidOfT {
 template <typename T> inline void** FsIidPpvArgsHelper(T** pp) noexcept {
     return reinterpret_cast<void**>(pp);
 }
-template <typename T> constexpr GUID FsGuidOfPtr(T**) noexcept {
-    return FsUuid<std::remove_cv_t<T>>::value;
-}
+// IID values are irrelevant in this compile-only SDK surface. Keeping the
+// helper independent of FsUuid also permits translation units to declare
+// private MIDL_INTERFACE ABI shims locally, as WGCCapture does.
+template <typename T> constexpr GUID FsGuidOfPtr(T**) noexcept { return {}; }
 #define IID_PPV_ARGS(pp) ::FsGuidOfPtr(pp), ::FsIidPpvArgsHelper(pp)
 
 // ------------------------------------------------------------- MSVC CRT shim --
@@ -200,6 +206,47 @@ struct MSG {
 struct MONITORINFO {
     DWORD cbSize; RECT rcMonitor; RECT rcWork; DWORD dwFlags;
 };
+struct MONITORINFOEXW {
+    DWORD cbSize; RECT rcMonitor; RECT rcWork; DWORD dwFlags; WCHAR szDevice[32];
+};
+struct DEVMODEW {
+    WCHAR dmDeviceName[32]; WORD dmSpecVersion; WORD dmDriverVersion;
+    WORD dmSize; WORD dmDriverExtra; DWORD dmFields;
+    short dmOrientation; short dmPaperSize; short dmPaperLength; short dmPaperWidth;
+    short dmScale; short dmCopies; short dmDefaultSource; short dmPrintQuality;
+    short dmColor; short dmDuplex; short dmYResolution; short dmTTOption; short dmCollate;
+    WCHAR dmFormName[32]; WORD dmLogPixels; DWORD dmBitsPerPel; DWORD dmPelsWidth;
+    DWORD dmPelsHeight; DWORD dmDisplayFlags; DWORD dmDisplayFrequency;
+};
+
+// DisplayConfig timing API subset used by the present scheduler.
+struct DISPLAYCONFIG_RATIONAL { UINT32 Numerator; UINT32 Denominator; };
+struct DISPLAYCONFIG_MODE_INFO {};
+struct DISPLAYCONFIG_DEVICE_INFO_HEADER { UINT32 type; UINT32 size; LUID adapterId; UINT32 id; };
+struct DISPLAYCONFIG_PATH_SOURCE_INFO { LUID adapterId; UINT32 id; UINT32 modeInfoIdx; UINT32 statusFlags; };
+struct DISPLAYCONFIG_PATH_TARGET_INFO {
+    LUID adapterId; UINT32 id; UINT32 modeInfoIdx; UINT32 outputTechnology;
+    UINT32 rotation; UINT32 scaling; DISPLAYCONFIG_RATIONAL refreshRate;
+    UINT32 scanLineOrdering; BOOL targetAvailable; UINT32 statusFlags;
+};
+struct DISPLAYCONFIG_PATH_INFO {
+    DISPLAYCONFIG_PATH_SOURCE_INFO sourceInfo;
+    DISPLAYCONFIG_PATH_TARGET_INFO targetInfo;
+    UINT32 flags;
+};
+struct DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+    DISPLAYCONFIG_DEVICE_INFO_HEADER header; WCHAR viewGdiDeviceName[32];
+};
+#ifndef QDC_ONLY_ACTIVE_PATHS
+#define QDC_ONLY_ACTIVE_PATHS 0x00000002
+#endif
+#ifndef DISPLAYCONFIG_PATH_ACTIVE
+#define DISPLAYCONFIG_PATH_ACTIVE 0x00000001
+#endif
+#ifndef DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME
+#define DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME 1
+#endif
+struct PAINTSTRUCT { HDC hdc; BOOL fErase; RECT rcPaint; BOOL fRestore; BOOL fIncUpdate; BYTE rgbReserved[32]; };
 struct INITCOMMONCONTROLSEX { DWORD dwSize; DWORD dwICC; };
 
 // window messages / styles / constants (values irrelevant)
@@ -216,20 +263,27 @@ enum : UINT {
     WM_CTLCOLOREDIT = 0x0133, WM_CTLCOLORLISTBOX = 0x0134,
     WM_MOUSEMOVE = 0x0200, WM_LBUTTONDOWN = 0x0201, WM_LBUTTONUP = 0x0202,
     WM_CAPTURECHANGED = 0x0215, WM_GETMINMAXINFO = 0x0024, WM_DPICHANGED = 0x02E0,
+    WM_MOUSEWHEEL = 0x020A,
 };
+#ifndef WM_APP
+#define WM_APP 0x8000
+#endif
 enum : long {
     WS_OVERLAPPED = 0x00000000, WS_POPUP = (long)0x80000000L, WS_CHILD = (long)0x40000000L,
     WS_VISIBLE = (long)0x10000000L, WS_CAPTION = 0x00C00000L, WS_SYSMENU = 0x00080000L,
     WS_THICKFRAME = 0x00040000L, WS_MINIMIZEBOX = 0x00020000L, WS_MAXIMIZEBOX = 0x00010000L,
-    WS_OVERLAPPEDWINDOW = 0x00CF0000L,
+    WS_OVERLAPPEDWINDOW = 0x00CF0000L, WS_CLIPCHILDREN = 0x02000000L,
+    WS_CLIPSIBLINGS = 0x04000000L,
     WS_EX_TOPMOST = 0x00000008L, WS_EX_TOOLWINDOW = 0x00000080L, WS_EX_NOACTIVATE = (long)0x08000000L,
-    WS_EX_APPWINDOW = 0x00040000L,
+    WS_EX_APPWINDOW = 0x00040000L, WS_EX_LAYERED = 0x00080000L,
+    WS_EX_TRANSPARENT = 0x00000020L,
 };
 enum : int { SW_HIDE = 0, SW_SHOWNORMAL = 1, SW_SHOW = 5, SW_MINIMIZE = 6, SW_SHOWNOACTIVATE = 4, SIZE_MINIMIZED = 1 };
 enum : long { WS_VSCROLL = 0x00200000L, WS_BORDER = 0x00800000L, WS_TABSTOP = 0x00010000L };
 enum : UINT { CBS_SIMPLE = 0x1, CBS_DROPDOWN = 0x2, CBS_DROPDOWNLIST = 0x3,
               CBS_OWNERDRAWFIXED = 0x10, CBS_HASSTRINGS = 0x200 };
-enum : UINT { CB_GETLBTEXT = 0x0148, CB_GETLBTEXTLEN = 0x0149 };
+enum : UINT { CB_GETLBTEXT = 0x0148, CB_GETLBTEXTLEN = 0x0149,
+               CB_GETCURSEL = 0x0147, CB_ERR = (UINT)-1 };
 enum : UINT { ODT_COMBOBOX = 3, ODA_DRAWENTIRE = 0x1, ODA_SELECT = 0x20,
               ODS_SELECTED = 0x1, ODS_COMBOBOXEDIT = 0x1000 };
 struct DRAWITEMSTRUCT {
@@ -242,10 +296,11 @@ struct MEASUREITEMSTRUCT {
 enum : UINT { BS_PUSHBUTTON = 0x0, BS_DEFPUSHBUTTON = 0x1, BS_AUTOCHECKBOX = 0x3 };
 enum : UINT { ES_LEFT = 0x0, ES_CENTER = 0x1, ES_AUTOHSCROLL = 0x80, ES_NUMBER = 0x2000 };
 enum : UINT { SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_NOACTIVATE = 0x0010, SWP_NOZORDER = 0x0004 };
-enum : int { HTCLIENT = 1, HTCAPTION = 2 };
+enum : int { HTCLIENT = 1, HTCAPTION = 2, HTTRANSPARENT = -1 };
 enum : int { TRANSPARENT = 1, OPAQUE = 2 };
 enum : int { GWL_STYLE = -16, GWL_EXSTYLE = -20, GWLP_USERDATA = -21, GWLP_WNDPROC = -4 };
-enum : UINT { VK_ESCAPE = 0x1B, VK_F5 = 0x74 };
+enum : UINT { VK_ESCAPE = 0x1B, VK_RETURN = 0x0D, VK_F5 = 0x74 };
+enum : UINT { EM_SETSEL = 0x00B1 };
 enum : int { MONITOR_DEFAULTTONEAREST = 2, MONITOR_DEFAULTTONULL = 0 };
 enum : UINT { MOD_ALT = 0x1, MOD_CONTROL = 0x2, MOD_SHIFT = 0x4, MOD_NOREPEAT = 0x4000 };
 enum : UINT { BST_UNCHECKED = 0, BST_CHECKED = 1 };
@@ -257,7 +312,13 @@ enum : UINT { BN_CLICKED = 0, EN_CHANGE = 0x300, CBN_SELCHANGE = 1 };
 #define IDC_HAND    ((LPCWSTR)(ULONG_PTR)32649)
 #define HWND_TOPMOST  ((HWND)(ULONG_PTR)-1)
 #define HWND_NOTOPMOST ((HWND)(ULONG_PTR)-2)
+#define HWND_TOP      ((HWND)(ULONG_PTR)0)
 #define WAIT_OBJECT_0 0u
+#define WAIT_TIMEOUT 258u
+#define WAIT_FAILED 0xFFFFFFFFu
+#define LWA_ALPHA 0x00000002u
+#define GA_ROOT 2u
+#define ENUM_CURRENT_SETTINGS ((DWORD)-1)
 #define INFINITE      0xFFFFFFFFu
 #define INVALID_HANDLE_VALUE ((HANDLE)(ULONG_PTR)-1)
 #define INVALID_FILE_ATTRIBUTES ((DWORD)0xFFFFFFFFu)
@@ -311,11 +372,17 @@ inline BOOL ShowWindow(HWND, int) { return TRUE; }
 inline BOOL UpdateWindow(HWND) { return TRUE; }
 inline BOOL SetWindowPos(HWND, HWND, int, int, int, int, UINT) { return TRUE; }
 inline LRESULT DefWindowProcW(HWND, UINT, WPARAM, LPARAM) { return 0; }
+inline HWND GetParent(HWND) { return nullptr; }
+inline LRESULT CallWindowProcW(WNDPROC, HWND, UINT, WPARAM, LPARAM) { return 0; }
 inline LONG_PTR GetWindowLongPtrW(HWND, int) { return 0; }
 inline LONG_PTR SetWindowLongPtrW(HWND, int, LONG_PTR) { return 0; }
 inline LONG GetWindowLongW(HWND, int) { return 0; }
 inline BOOL EnumWindows(WNDENUMPROC, LPARAM) { return TRUE; }
 inline BOOL IsWindowVisible(HWND) { return TRUE; }
+inline BOOL IsWindow(HWND) { return TRUE; }
+inline HWND GetForegroundWindow() { return nullptr; }
+inline HWND GetAncestor(HWND, UINT) { return nullptr; }
+inline BOOL SetLayeredWindowAttributes(HWND, COLORREF, BYTE, DWORD) { return TRUE; }
 inline int GetWindowTextW(HWND, LPWSTR, int) { return 0; }
 inline int GetClassNameW(HWND, LPWSTR, int) { return 0; }
 inline DWORD GetWindowThreadProcessId(HWND, DWORD*) { return 0; }
@@ -382,3 +449,14 @@ inline BOOL ClientToScreen(HWND, POINT*) { return TRUE; }
 enum : UINT { DT_SINGLELINE = 0x20, DT_CENTER = 0x1, DT_VCENTER = 0x4, DT_LEFT = 0x0,
               DT_NOPREFIX = 0x800, DT_END_ELLIPSIS = 0x8000 };
 inline int DrawTextW(HDC, LPCWSTR, int, RECT*, UINT) { return 0; }
+
+inline BOOL GetMonitorInfoW(HMONITOR, MONITORINFOEXW*) { return TRUE; }
+inline BOOL EnumDisplaySettingsW(LPCWSTR, DWORD, DEVMODEW*) { return FALSE; }
+inline LONG GetDisplayConfigBufferSizes(UINT32, UINT32* paths, UINT32* modes) {
+    if (paths) *paths = 0; if (modes) *modes = 0; return 1;
+}
+inline LONG QueryDisplayConfig(UINT32, UINT32*, DISPLAYCONFIG_PATH_INFO*,
+                                UINT32*, DISPLAYCONFIG_MODE_INFO*, UINT32*) { return 1; }
+inline LONG DisplayConfigGetDeviceInfo(DISPLAYCONFIG_DEVICE_INFO_HEADER*) { return 1; }
+inline HDC BeginPaint(HWND, PAINTSTRUCT* ps) { (void)ps; return nullptr; }
+inline BOOL EndPaint(HWND, const PAINTSTRUCT* ps) { (void)ps; return TRUE; }

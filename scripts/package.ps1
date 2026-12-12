@@ -1,47 +1,65 @@
-# Collects a distributable FlowScale folder and zips it.
-#   powershell -ExecutionPolicy Bypass -File scripts\package.ps1 `
-#       -BuildDir build\Release -Name FlowScale-win64 [-OutDir dist]
-# Expects CMake to have already copied shaders\ (+ models\ for the neural build)
-# next to FlowScale.exe in -BuildDir.
+# Build a portable distribution from one configuration, e.g. build\Release.
 param(
     [Parameter(Mandatory = $true)][string]$BuildDir,
-    [Parameter(Mandatory = $true)][string]$Name,
+    [Parameter(Mandatory = $true)][ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9._+-]*$')][string]$Name,
     [string]$OutDir = "dist"
 )
-
 $ErrorActionPreference = "Stop"
 $repo = Split-Path -Parent $PSScriptRoot
-$exe  = Join-Path $BuildDir "FlowScale.exe"
-if (-not (Test-Path $exe)) { Write-Error "FlowScale.exe not found in '$BuildDir' -- build first." }
-
-$stage = Join-Path $env:TEMP "$Name-stage"
-if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
-New-Item -ItemType Directory -Path $stage | Out-Null
-
-Copy-Item $exe $stage\
-if (Test-Path (Join-Path $BuildDir "shaders")) { Copy-Item -Recurse (Join-Path $BuildDir "shaders") $stage\shaders }
-if (Test-Path (Join-Path $BuildDir "models"))  { Copy-Item -Recurse (Join-Path $BuildDir "models")  $stage\models  }
-
-# Any runtime DLLs the build dropped next to the exe (onnxruntime.dll, ...) or
-# that vcpkg deployed to vcpkg_installed\<triplet>\bin.
-Get-ChildItem $BuildDir -Filter *.dll -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName $stage\ }
-$vcpkgBin = Join-Path $repo "build\vcpkg_installed\x64-windows\bin"
-if (Test-Path $vcpkgBin) {
-    Get-ChildItem $vcpkgBin -Filter *.dll | ForEach-Object { Copy-Item $_.FullName $stage\ -ErrorAction SilentlyContinue }
+$exe = Join-Path $BuildDir "FlowScale.exe"
+$shaderSource = Join-Path $repo "src\framegen\shaders"
+$shaderBuild = Join-Path $BuildDir "shaders\framegen"
+$shaders = @(Get-ChildItem -LiteralPath $shaderSource -File -Filter "*.hlsl")
+$frameGen = Get-Content -Raw -LiteralPath (Join-Path $repo "src\framegen\FrameGen.cpp")
+$required = [regex]::Matches($frameGen, '[a-zA-Z0-9_]+[.]hlsl')
+if (!$required.Count) { throw "No runtime shader references found" }
+foreach ($shader in $required) {
+    if ($shaders.Name -notcontains $shader.Value) { throw "Missing source shader: $($shader.Value)" }
 }
-
-# Papers and docs users need.
-foreach ($f in "LICENSE", "THIRD_PARTY_NOTICES.md", "README.md", "docs\BUILDING.md") {
-    $src = Join-Path $repo $f
-    if (Test-Path $src) {
-        $dst = Join-Path $stage (Split-Path -Leaf $f)
-        Copy-Item $src $dst
+if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Missing $exe" }
+foreach ($shader in $shaders) {
+    $compiledPath = Join-Path $shaderBuild $shader.Name
+    if (!(Test-Path -LiteralPath $compiledPath -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $compiledPath).Hash -ne (Get-FileHash -LiteralPath $shader.FullName).Hash) {
+        throw "Missing or stale shader: $compiledPath. Rebuild before packaging."
     }
 }
-
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+$work = Join-Path $OutDir ([guid]::NewGuid().ToString("N"))
+$stage = Join-Path $work "app"
+$archive = Join-Path $work "package.zip"
 $zip = Join-Path $OutDir "$Name.zip"
-if (Test-Path $zip) { Remove-Item -Force $zip }
-Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
-Remove-Item -Recurse -Force $stage
+try {
+    $target = Join-Path $stage "shaders\framegen"
+    New-Item -ItemType Directory -Path $target -Force | Out-Null
+    Copy-Item -LiteralPath $exe -Destination $stage
+    $shaders | ForEach-Object { Copy-Item -LiteralPath (Join-Path $shaderBuild $_.Name) -Destination $target }
+    Get-ChildItem -LiteralPath $BuildDir -Filter "*.dll" -File | Copy-Item -Destination $stage
+    $models = Join-Path $BuildDir "models"
+    if (Test-Path -LiteralPath $models) { Copy-Item -LiteralPath $models -Destination $stage -Recurse }
+    foreach ($file in "LICENSE", "THIRD_PARTY_NOTICES.md", "README.md") {
+        Copy-Item -LiteralPath (Join-Path $repo $file) -Destination $stage
+    }
+    $docs = New-Item -ItemType Directory -Path (Join-Path $stage "docs")
+    foreach ($file in "BUILDING.md", "FRAME_DIAGNOSTICS.md", "NEURAL_ENGINE.md") {
+        Copy-Item -LiteralPath (Join-Path $repo "docs\$file") -Destination $docs.FullName
+    }
+    Compress-Archive -Path "$stage\*" -DestinationPath $archive
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $reader = [System.IO.Compression.ZipFile]::OpenRead($archive)
+    try {
+        $names = @($reader.Entries | Where-Object { $_.Length -gt 0 } | ForEach-Object { $_.FullName.Replace('\','/') })
+        foreach ($file in (Get-ChildItem -LiteralPath $stage -Recurse -File)) {
+            $relative = $file.FullName.Substring((Get-Item $stage).FullName.Length + 1).Replace('\','/')
+            if ($file.Length -gt 0 -and $names -notcontains $relative) { throw "Missing archive entry: $relative" }
+        }
+    } finally { $reader.Dispose() }
+    if (Test-Path -LiteralPath $zip) {
+        [System.IO.File]::Replace((Get-Item $archive).FullName, (Get-Item $zip).FullName, (Join-Path (Get-Item $work).FullName "previous.zip"))
+    } else {
+        Move-Item -LiteralPath $archive -Destination $zip
+    }
+} finally {
+    if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }
+}
 Write-Host "Packaged -> $zip" -ForegroundColor Green

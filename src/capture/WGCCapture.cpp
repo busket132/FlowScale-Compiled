@@ -12,6 +12,7 @@
 #include <winrt/Windows.Graphics.Capture.h>
 #include <winrt/Windows.Graphics.DirectX.h>
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
+#include <inspectable.h>
 // The native interop headers declare classic COM interfaces inside the GLOBAL
 // ::Windows namespace. Include them AFTER the C++/WinRT headers and NEVER add
 // "using namespace winrt;" in this file: it would make the name 'Windows'
@@ -35,6 +36,76 @@ using wgc::Direct3D11CaptureFrame;
 using wgc::Direct3D11CaptureFramePool;
 using wgc::GraphicsCaptureItem;
 using wgdx::DirectXPixelFormat;
+
+namespace {
+
+// MinUpdateInterval is exposed by IGraphicsCaptureSession5 starting with
+// Windows 11 24H2. Declare the small ABI surface locally so the project can
+// still build with older Windows SDKs; QueryInterface keeps the runtime path
+// optional on older Windows versions.
+struct WgcAbiTimeSpan {
+    INT64 Duration;
+};
+
+MIDL_INTERFACE("67C0EA62-1F85-5061-925A-239BE0AC09CB")
+IGraphicsCaptureSessionRateControl : public IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_MinUpdateInterval(WgcAbiTimeSpan* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE put_MinUpdateInterval(WgcAbiTimeSpan value) = 0;
+};
+
+// Cursor control is available from Windows 10 version 2004. Query it at
+// runtime so older supported WGC systems continue to work without the option.
+MIDL_INTERFACE("2C39AE40-7D2E-5044-804E-8B6799D4CF9E")
+IGraphicsCaptureSessionCursorControl : public IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_IsCursorCaptureEnabled(BYTE* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE put_IsCursorCaptureEnabled(BYTE value) = 0;
+};
+
+void DisableCursorCapture(const wgc::GraphicsCaptureSession& session) {
+    CPtr<IGraphicsCaptureSessionCursorControl> cursorControl;
+    const HRESULT queryHr = winrt::get_unknown(session)->QueryInterface(
+        IID_PPV_ARGS(cursorControl.GetAddressOf()));
+    if (queryHr == E_NOINTERFACE) {
+        LOGI("WGC cursor capture control unavailable; keeping the OS default");
+        return;
+    }
+    if (FAILED(queryHr)) {
+        LOGW("WGC cursor capture query failed: 0x%08lX", (unsigned long)queryHr);
+        return;
+    }
+
+    const HRESULT setHr = cursorControl->put_IsCursorCaptureEnabled(BYTE{ 0 });
+    if (FAILED(setHr)) {
+        LOGW("WGC cursor capture disable failed: 0x%08lX", (unsigned long)setHr);
+    } else {
+        LOGI("WGC cursor capture disabled");
+    }
+}
+
+void RequestUnthrottledCapture(const wgc::GraphicsCaptureSession& session) {
+    CPtr<IGraphicsCaptureSessionRateControl> rateControl;
+    const HRESULT queryHr = winrt::get_unknown(session)->QueryInterface(
+        IID_PPV_ARGS(rateControl.GetAddressOf()));
+    if (queryHr == E_NOINTERFACE) {
+        LOGI("WGC MinUpdateInterval unavailable; keeping the OS default");
+        return;
+    }
+    if (FAILED(queryHr)) {
+        LOGW("WGC MinUpdateInterval query failed: 0x%08lX", (unsigned long)queryHr);
+        return;
+    }
+
+    // Let WGC deliver every available update. A capture-side interval is not
+    // phase-locked to display refresh and can make even capped input uneven.
+    const HRESULT setHr = rateControl->put_MinUpdateInterval(WgcAbiTimeSpan{ 0 });
+    if (FAILED(setHr)) {
+        LOGW("WGC MinUpdateInterval(0) failed: 0x%08lX", (unsigned long)setHr);
+    } else {
+        LOGI("WGC MinUpdateInterval set to 0 for high-refresh capture");
+    }
+}
+
+} // namespace
 
 // ---- WinRT <-> D3D interop helpers (documented COM interfaces, header-only) ----
 // NOTE: windows.graphics.capture.interop.h is WIDL-generated and declares the
@@ -126,6 +197,8 @@ bool WGCCapture::Start(Device& dev, HWND hwnd) {
         // The session (pool.CreateCaptureSession(item)) owns capture start/stop:
         // Direct3D11CaptureFramePool itself has neither StartCapture nor StopCapture.
         session_ = pool_.CreateCaptureSession(item_);
+        DisableCursorCapture(session_);
+        RequestUnthrottledCapture(session_);
 
         // Keep the pool resized to the window while content size changes.
         auto contentSize = item_.Size();
@@ -147,7 +220,7 @@ void WGCCapture::RecreateFramePool(Device& dev, const winrt::Windows::Graphics::
     LOGI("WGC frame pool recreated at %ux%u", width_, height_);
 }
 
-bool WGCCapture::CopyPendingSurface(ID3D11Texture2D* destination, double* arrivalTimeOut) {
+bool WGCCapture::CopyPendingSurface(ID3D11Texture2D* destination, double* arrivalTimeOut, bool preserveOrder) {
     if (!destination || !ctx_) return false;
 
     Direct3D11CaptureFrame frame{ nullptr };
@@ -155,9 +228,21 @@ bool WGCCapture::CopyPendingSurface(ID3D11Texture2D* destination, double* arriva
     {
         std::lock_guard<std::mutex> g(pendingMtx_);
         if (pendingFrames_.empty()) return false;
-        frame = pendingFrames_.front().frame;
-        captureTime = pendingFrames_.front().time;
-        pendingFrames_.pop_front();
+
+        // Smooth tolerates a single pending frame to absorb brief bursts.
+        // Never replay stale history after a stall.
+        if (preserveOrder && pendingFrames_.size() > 1 &&
+            Timer::Now() - pendingFrames_.front().time < 0.050) {
+            frame = pendingFrames_.front().frame;
+            captureTime = pendingFrames_.front().time;
+            pendingFrames_.pop_front();
+        } else {
+            const auto stale = pendingFrames_.size()-1;
+            if (stale) framesDropped_.fetch_add(stale, std::memory_order_relaxed);
+            frame = pendingFrames_.back().frame;
+            captureTime = pendingFrames_.back().time;
+            pendingFrames_.clear();
+        }
     }
     if (!frame) return false;
 

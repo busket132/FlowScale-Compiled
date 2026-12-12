@@ -2,8 +2,8 @@
 //
 // Painting model: WM_PAINT -> a D2D hwnd render target redraws the whole
 // window (background, sidebar, panels, sliders, switches, accent button).
-// Native widgets survive only where the OS is genuinely better: the target,
-// GPU, frame-gen, quality and presentation combo boxes plus the FPS-cap edit — both
+// Native widgets survive only where the OS is genuinely better: the GPU,
+// frame-gen, quality, pacing and presentation combo boxes plus the FPS-cap edit — both
 // restyled dark via owner-draw + the DarkMode_Explorer theme class.
 #include "app/MainWindow.h"
 #include "util/Common.h"
@@ -12,6 +12,8 @@
 #include <windowsx.h>
 #include <uxtheme.h>
 #include <algorithm>
+#include <array>
+#include <cwctype>
 
 #pragma comment(lib, "uxtheme.lib")
 
@@ -28,7 +30,7 @@ namespace pal {
     constexpr unsigned Sidebar = 0x212228;
     constexpr unsigned Panel   = 0x24252B;
     constexpr unsigned Hover   = 0x2D2E35;
-    constexpr unsigned PanelIn = 0x2A2B31;   // inset controls (refresh button)
+    constexpr unsigned PanelIn = 0x2A2B31;   // inset controls
     constexpr unsigned Border  = 0x2F3038;
     constexpr unsigned Accent  = 0x3B82F6;
     constexpr unsigned AccentH = 0x4C8DFF;
@@ -50,8 +52,8 @@ namespace lay {
     constexpr int FirstPanelY = 84;
     constexpr int TargetH  = 84;
     constexpr int OutputH  = 132;
-    constexpr int FgH      = 176;
-    constexpr int OverlayH = 110;
+    constexpr int FgH      = 244;
+    constexpr int OverlayH = 150;
     constexpr int Gap      = 10;
 }
 
@@ -60,6 +62,65 @@ static bool InR(const RECT& r, int x, int y) {
 }
 static D2D1_RECT_F RF(const RECT& r) {
     return { float(r.left), float(r.top), float(r.right), float(r.bottom) };
+}
+
+namespace {
+constexpr size_t kBuiltinPresetCount = 6;
+constexpr UINT kMsgPresetCommit = WM_APP + 31;
+constexpr UINT kMsgPresetCancel = WM_APP + 32;
+
+struct BuiltinPreset {
+    const wchar_t* name;
+    Settings settings;
+};
+
+Settings PresetSettings(FgMode mode, FgQuality quality, PacingPreset pacing,
+                        PresentMode present = PresentMode::VSync) {
+    Settings s;
+    s.fgMode = mode;
+    s.fgQuality = quality;
+    s.pacingPreset = pacing;
+    s.presentMode = present;
+    s.predictive = false;
+    s.gpuAdapterLuid = 0;
+    s.fpsCap = 0;
+    return s;
+}
+
+const std::array<BuiltinPreset, kBuiltinPresetCount>& BuiltinPresets() {
+    static const std::array<BuiltinPreset, kBuiltinPresetCount> presets{{
+        { L"Default", Settings{} },
+        { L"Gaming: x2 responsive", PresetSettings(FgMode::X2, FgQuality::Performance,
+            PacingPreset::Responsive, PresentMode::ImmediateTearing) },
+        { L"Gaming: x2 balanced", PresetSettings(FgMode::X2, FgQuality::Balanced, PacingPreset::Balanced) },
+        { L"Gaming: x2 smooth", PresetSettings(FgMode::X2, FgQuality::Balanced, PacingPreset::Smooth) },
+        { L"Video: x2 smooth", PresetSettings(FgMode::X2, FgQuality::Balanced, PacingPreset::Smooth) },
+        { L"Video: x3 smooth", PresetSettings(FgMode::X3, FgQuality::Balanced, PacingPreset::Smooth) },
+    }};
+    return presets;
+}
+
+LRESULT CALLBACK PresetNameEditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    const auto oldProc = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(h, GWLP_USERDATA));
+    if (msg == WM_KEYDOWN && wp == VK_RETURN) {
+        PostMessageW(GetParent(h), kMsgPresetCommit, 0, 0);
+        return 0;
+    }
+    if (msg == WM_KEYDOWN && wp == VK_ESCAPE) {
+        PostMessageW(GetParent(h), kMsgPresetCancel, 0, 0);
+        return 0;
+    }
+    return oldProc ? CallWindowProcW(oldProc, h, msg, wp, lp)
+                   : DefWindowProcW(h, msg, wp, lp);
+}
+
+std::wstring TrimPresetName(std::wstring name) {
+    const auto notSpace = [](wchar_t c) { return !std::iswspace(c); };
+    const auto first = std::find_if(name.begin(), name.end(), notSpace);
+    const auto last = std::find_if(name.rbegin(), name.rend(), notSpace).base();
+    if (first >= last) return {};
+    return std::wstring(first, last);
+}
 }
 
 // ---------------------------------------------------------------- lifecycle --
@@ -131,13 +192,14 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         BuildChildren();
         RefreshProfileRows();
         RefreshGpuList();
-        RefreshTargetList();
+        TrackActiveWindow();
         SyncComboSelections();
         // Global hotkeys (work while any app has focus):
         RegisterHotKey(h, 1, MOD_CONTROL | MOD_ALT, 'S');   // start / stop
         RegisterHotKey(h, 2, MOD_CONTROL | MOD_ALT, 'G');   // cycle frame-gen mode
         RegisterHotKey(h, 3, MOD_CONTROL | MOD_ALT, 'H');   // toggle FPS overlay
         SetTimer(h, kTimerStatus, 1000, nullptr);
+        SetTimer(h, kTimerTrack, 200, nullptr);
         UpdateStatus();
         return 0;
     }
@@ -173,7 +235,8 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         D2DCreateDpiResources();
 
         // Existing native controls keep the old HFONT until explicitly updated.
-        const int controlIds[] = { IDC_TARGET, IDC_GPU, IDC_FGMODE, IDC_QUAL, IDC_FPS_CAP, IDC_PRESENT_MODE };
+        const int controlIds[] = { IDC_GPU, IDC_FGMODE, IDC_QUAL, IDC_FPS_CAP, IDC_PRESENT_MODE,
+                                   IDC_PACING, IDC_OVERLAY_MODE, IDC_PRESET_NAME, IDC_GRID };
         for (int id : controlIds) {
             if (HWND control = GetDlgItem(h, id))
                 SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(gfont_), TRUE);
@@ -229,6 +292,15 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == kTimerCount) CountTick();
         else if (wp == kTimerStatus) UpdateStatus();
+        else if (wp == kTimerTrack) TrackActiveWindow();
+        return 0;
+
+    case kMsgPresetCommit:
+        CommitSavePreset();
+        return 0;
+
+    case kMsgPresetCancel:
+        CancelSavePreset();
         return 0;
 
     case WM_HOTKEY: {
@@ -237,7 +309,7 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             else if (running_) StopEngine();
             else BeginCountdown();
         } else if (wp == 2) {                              // cycle frame-gen mode
-            ui_.fgMode = FgMode((int(ui_.fgMode) + 1) % 4);
+            ui_.fgMode = FgMode((int(ui_.fgMode) + 1) % 5);
             building_ = true;
             SyncComboSelections();
             building_ = false;
@@ -258,17 +330,25 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (!Engine::I().Running()) statusText_ = L"GPU selection saved for next start";
             InvalidateRect(hwnd_, nullptr, FALSE);
         } else if (code == CBN_SELCHANGE &&
-                   (id == IDC_FGMODE || id == IDC_QUAL || id == IDC_TARGET || id == IDC_PRESENT_MODE)) {
+                   (id == IDC_GRID || id == IDC_FGMODE || id == IDC_QUAL || id == IDC_PACING ||
+                    id == IDC_OVERLAY_MODE || id == IDC_PRESENT_MODE)) {
+            if (id == IDC_FGMODE) {
+                int selected = ComboBox_GetCurSel(GetDlgItem(hwnd_,IDC_FGMODE));
+                if (selected >= 0) ui_.fgMode = FgMode(selected);
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
             if (id == IDC_PRESENT_MODE) {
                 const int selected = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_PRESENT_MODE));
                 if (selected >= 0)
-                    ui_.presentMode = static_cast<PresentMode>(std::clamp(selected, 0, 1));
+                    ui_.presentMode = static_cast<PresentMode>(std::clamp(selected, 0, 2));
             }
             ApplySettingsLive();
             if (id == IDC_PRESENT_MODE)
                 statusText_ = ui_.presentMode == PresentMode::ImmediateTearing
-                    ? L"Immediate presentation selected (tearing may be visible without VRR)"
-                    : L"VSync presentation selected";
+                    ? L"VRR-compatible Present selected; actual VRR depends on Windows, driver and display"
+                    : ui_.presentMode == PresentMode::Default
+                        ? L"Default presentation selected (no VSync or tearing flag)"
+                        : L"VSync presentation selected";
         } else if (id == IDC_FPS_CAP && code == EN_CHANGE) {
             ApplySettingsLive();
         }
@@ -311,10 +391,8 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (countdown_) CancelCountdown(L"Start cancelled");
             else if (running_) StopEngine();
             else BeginCountdown();
-        } else if (hit == HIT_REFRESH) {
-            RefreshTargetList();
         } else if (hit == HIT_PLUS) {
-            SaveCurrentAsProfile();
+            BeginSavePreset();
         } else if (hit == HIT_MINUS) {
             DeleteSelectedProfile();
         } else if (hit == HIT_SW_HUD) {
@@ -322,6 +400,12 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             ApplySettingsLive();
         } else if (hit == HIT_SW_PRED) {
             ui_.predictive = !ui_.predictive;
+            ApplySettingsLive();
+        } else if (hit == HIT_SW_GENERATED_ONLY) {
+            ui_.generatedOnlyOutput = !ui_.generatedOnlyOutput;
+            ApplySettingsLive();
+        } else if (hit == HIT_SW_DIAGNOSTICS) {
+            ui_.captureDiagnostics = !ui_.captureDiagnostics;
             ApplySettingsLive();
         } else if (hit >= HIT_PROFILE) {
             SelectProfile(hit - HIT_PROFILE);
@@ -333,6 +417,25 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONUP:
         if (drag_) { drag_ = 0; ReleaseCapture(); }
         return 0;
+
+    case WM_MOUSEWHEEL: {
+        POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        ScreenToClient(hwnd_, &pt);
+        RECT crc{};
+        GetClientRect(hwnd_, &crc);
+        const int listTop = Dp(120);
+        const int listBottom = crc.bottom - Dp(168);
+        if (pt.x < Dp(kSidebarW) && pt.y >= listTop && pt.y < listBottom &&
+            profileNames_.size() > geo_.profileRows.size()) {
+            const int direction = GET_WHEEL_DELTA_WPARAM(wp) > 0 ? -1 : 1;
+            const int maxOffset = std::max(0, int(profileNames_.size() - geo_.profileRows.size()));
+            profileScrollOffset_ = std::clamp(profileScrollOffset_ + direction, 0, maxOffset);
+            Layout();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
+        break;
+    }
 
     case WM_CAPTURECHANGED:
         drag_ = 0;
@@ -351,8 +454,10 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
         KillTimer(h, kTimerStatus);
         KillTimer(h, kTimerCount);
+        KillTimer(h, kTimerTrack);
         UnregisterHotKey(h, 1); UnregisterHotKey(h, 2); UnregisterHotKey(h, 3);
         Engine::I().Stop();
+        presetNameEdit_ = nullptr; // child HWND is destroyed with its parent
         if (gfont_) { DeleteObject(gfont_); gfont_ = nullptr; }
         if (gdiPanelBrush_) { DeleteObject(gdiPanelBrush_); gdiPanelBrush_ = nullptr; }
         PostQuitMessage(0);
@@ -511,14 +616,7 @@ void MainWindow::Layout() {
     geo_.scaleBtn = { mx + mw - Dp(132), Dp(24), mx + mw, Dp(64) };
 
     int y = Dp(lay::FirstPanelY);
-    {   // TARGET
-        const int p = y;
-        geo_.refresh = { mx + mw - Dp(lay::PanelPad) - Dp(58), p + Dp(38),
-                         mx + mw - Dp(lay::PanelPad),          p + Dp(38) + Dp(26) };
-        MoveChild(IDC_TARGET, mx + Dp(lay::PanelPad), p + Dp(38),
-                  mw - 2 * Dp(lay::PanelPad) - Dp(58) - Dp(10), Dp(26));
-        y += Dp(lay::TargetH + lay::Gap);
-    }
+    y += Dp(lay::TargetH + lay::Gap); // Active-window status panel has no child controls.
     // OUTPUT / GPU selector. The selected adapter owns capture, FrameGen and
     // presentation; changing it rebuilds the D3D device on the next start.
     {
@@ -531,28 +629,54 @@ void MainWindow::Layout() {
     y += Dp(lay::OutputH + lay::Gap);
     {   // FRAME GENERATION
         const int p = y;
-        const int half = (mw - 2 * Dp(lay::PanelPad) - Dp(12)) / 2;
-        MoveChild(IDC_FGMODE, mx + Dp(lay::PanelPad), p + Dp(48), half, Dp(26));
-        MoveChild(IDC_QUAL, mx + Dp(lay::PanelPad) + half + Dp(12), p + Dp(48), half, Dp(26));
-        geo_.slArt  = { mx + Dp(lay::PanelPad), p + Dp(108), mx + mw - Dp(lay::PanelPad), p + Dp(128) };
-        geo_.swPred = { mx + Dp(lay::PanelPad) + half - sw, p + Dp(146),
-                        mx + Dp(lay::PanelPad) + half,      p + Dp(146) + Dp(20) };
+        const int thirdGap = Dp(8);
+        const int third = (mw - 2 * Dp(lay::PanelPad) - 2 * thirdGap) / 3;
+        MoveChild(IDC_FGMODE, mx + Dp(lay::PanelPad), p + Dp(48), third, Dp(26));
+        MoveChild(IDC_QUAL, mx + Dp(lay::PanelPad) + third + thirdGap, p + Dp(48), third, Dp(26));
+        MoveChild(IDC_PACING, mx + Dp(lay::PanelPad) + 2 * (third + thirdGap), p + Dp(48), third, Dp(26));
+        const int rightColumn = mx + Dp(lay::PanelPad) + 2 * (third + thirdGap);
+        MoveChild(IDC_GRID,rightColumn,p+Dp(104),third,Dp(26));
+        geo_.slArt = {mx+Dp(lay::PanelPad),p+Dp(108),rightColumn-thirdGap,p+Dp(128)};
+        geo_.swPred = { mx + mw - Dp(lay::PanelPad) - sw, p + Dp(146),
+                        mx + mw - Dp(lay::PanelPad),      p + Dp(146) + Dp(20) };
+        geo_.swGeneratedOnly = { mx + mw - Dp(lay::PanelPad) - sw, p + Dp(180),
+                                 mx + mw - Dp(lay::PanelPad),      p + Dp(180) + Dp(20) };
+        geo_.swDiagnostics = { mx + mw - Dp(lay::PanelPad) - sw, p + Dp(214),
+                               mx + mw - Dp(lay::PanelPad),      p + Dp(214) + Dp(20) };
         y += Dp(lay::FgH + lay::Gap);
     }
     {   // OVERLAY
         const int p = y;
         geo_.swHud = { mx + mw - Dp(lay::PanelPad) - sw, p + Dp(36),
                        mx + mw - Dp(lay::PanelPad),      p + Dp(36) + Dp(20) };
-        MoveChild(IDC_FPS_CAP, mx + mw - Dp(lay::PanelPad) - Dp(70), p + Dp(68), Dp(70), Dp(22));
+        MoveChild(IDC_OVERLAY_MODE, mx + Dp(lay::PanelPad) + Dp(122), p + Dp(68),
+                  mw - 2 * Dp(lay::PanelPad) - Dp(122), Dp(26));
+        MoveChild(IDC_FPS_CAP, mx + mw - Dp(lay::PanelPad) - Dp(70), p + Dp(112), Dp(70), Dp(22));
         y += Dp(lay::OverlayH + lay::Gap);
     }
 
-    // sidebar profile rows
-    geo_.profileRows.assign(profileNames_.size(), RECT{});
-    int py = Dp(120);
-    for (auto& r : geo_.profileRows) {
-        r = { Dp(20), py, Dp(kSidebarW) - Dp(20), py + Dp(34) };
-        py += Dp(38);
+    // Sidebar preset list. It scrolls independently so custom presets remain
+    // reachable even after the list grows beyond the sidebar height.
+    const int listTop = Dp(120);
+    const int listBottom = crc.bottom - Dp(168);
+    const int rowHeight = Dp(34);
+    const int rowStep = Dp(38);
+    const int visibleRows = std::max(0, (listBottom - listTop - rowHeight) / rowStep + 1);
+    const int maxOffset = std::max(0, int(profileNames_.size()) - visibleRows);
+    profileScrollOffset_ = std::clamp(profileScrollOffset_, 0, maxOffset);
+    const int rowCount = std::min(visibleRows,
+        std::max(0, int(profileNames_.size()) - profileScrollOffset_));
+    geo_.profileRows.assign(static_cast<size_t>(rowCount), RECT{});
+    for (int i = 0; i < rowCount; ++i) {
+        const int py = listTop + i * rowStep;
+        geo_.profileRows[static_cast<size_t>(i)] = {
+            Dp(20), py, Dp(kSidebarW) - Dp(20), py + rowHeight
+        };
+    }
+    if (presetNameEdit_ && !geo_.profileRows.empty()) {
+        const RECT& r = geo_.profileRows.front();
+        SetWindowPos(presetNameEdit_, HWND_TOP, r.left, r.top,
+                     r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE);
     }
     // sidebar header buttons
     geo_.plus  = { Dp(kSidebarW) - Dp(20) - Dp(24), Dp(84), Dp(kSidebarW) - Dp(20), Dp(84) + Dp(24) };
@@ -570,20 +694,29 @@ void MainWindow::BuildChildren() {
         }
     };
     const DWORD combo = DWORD(CBS_DROPDOWNLIST) | DWORD(CBS_OWNERDRAWFIXED) | DWORD(CBS_HASSTRINGS);
-    mk(L"COMBOBOX", combo | DWORD(WS_VSCROLL), IDC_TARGET);
     mk(L"COMBOBOX", combo | DWORD(WS_VSCROLL), IDC_GPU);
     mk(L"COMBOBOX", combo, IDC_PRESENT_MODE);
     mk(L"COMBOBOX", combo, IDC_FGMODE);
     mk(L"COMBOBOX", combo, IDC_QUAL);
+    mk(L"COMBOBOX", combo, IDC_GRID);
+    for (auto label : {L"Auto", L"50%", L"75%", L"100%"})
+        ComboBox_AddString(GetDlgItem(hwnd_,IDC_GRID),label);
+    mk(L"COMBOBOX", combo, IDC_PACING);
+    mk(L"COMBOBOX", combo, IDC_OVERLAY_MODE);
     mk(L"EDIT", DWORD(WS_BORDER) | DWORD(ES_CENTER) | DWORD(ES_NUMBER), IDC_FPS_CAP);
     SetDlgItemTextW(hwnd_, IDC_FPS_CAP, L"0");
 
-    for (int m = 0; m <= 3; ++m)
+    for (int m = 0; m <= 4; ++m)
         ComboBox_AddString(GetDlgItem(hwnd_, IDC_FGMODE), Settings::FgModeName(FgMode(m)));
     for (int q = 0; q <= 2; ++q)
         ComboBox_AddString(GetDlgItem(hwnd_, IDC_QUAL), Settings::FgQualityName(FgQuality(q)));
+    for (int p = 0; p <= 2; ++p)
+        ComboBox_AddString(GetDlgItem(hwnd_, IDC_PACING), Settings::PacingPresetName(PacingPreset(p)));
+    for (int m = 0; m <= 1; ++m)
+        ComboBox_AddString(GetDlgItem(hwnd_, IDC_OVERLAY_MODE), Settings::OverlayModeName(OverlayMode(m)));
     ComboBox_AddString(GetDlgItem(hwnd_, IDC_PRESENT_MODE), L"VSync (wait for vertical refresh)");
-    ComboBox_AddString(GetDlgItem(hwnd_, IDC_PRESENT_MODE), L"Immediate (tearing / VRR)");
+    ComboBox_AddString(GetDlgItem(hwnd_, IDC_PRESENT_MODE), L"Adaptive VRR (immediate + tearing)");
+    ComboBox_AddString(GetDlgItem(hwnd_, IDC_PRESENT_MODE), L"Default (no VSync, no tearing)");
 }
 
 // ---------------------------------------------------------------- painting --
@@ -610,20 +743,22 @@ void MainWindow::PaintSidebar() {
     Txt({ Dp(24) + Dp(38), Dp(18), W - Dp(12), Dp(42) }, L"FlowScale", fTitle_, pal::Text);
     Txt({ Dp(24) + Dp(38), Dp(44), W - Dp(12), Dp(60) }, L"v" FS_VERSION, fTiny_, pal::Text3);
 
-    // profiles caption + add/delete
-    Txt({ Dp(24), Dp(88), geo_.minus.left, Dp(106) }, L"PROFILES", fTiny_, pal::Text3);
+    // Presets caption + add/delete
+    Txt({ Dp(24), Dp(88), geo_.minus.left, Dp(106) }, L"PRESETS", fTiny_, pal::Text3);
     HoverGlyphButton(geo_.plus, L"+", hover_ == HIT_PLUS);
     HoverGlyphButton(geo_.minus, L"\x2013", hover_ == HIT_MINUS);
 
-    // profile rows
+    // preset rows
     for (size_t i = 0; i < geo_.profileRows.size(); ++i) {
+        const size_t index = static_cast<size_t>(profileScrollOffset_) + i;
         const RECT& r = geo_.profileRows[i];
-        if (r.bottom > crc.bottom - Dp(168)) break;      // keep legend visible
-        const bool sel = int(i) == selProfile_;
-        if (sel)                         FillRound(r, Dpf(8), pal::Sel);
-        else if (hover_ == HIT_PROFILE + int(i)) FillRound(r, Dpf(8), pal::Hover);
+        const bool editingFirstRow = presetNameEdit_ && i == 0;
+        const bool sel = int(index) == selProfile_;
+        if (sel && !editingFirstRow) FillRound(r, Dpf(8), pal::Sel);
+        else if (hover_ == HIT_PROFILE + int(index)) FillRound(r, Dpf(8), pal::Hover);
+        if (editingFirstRow) continue;
         Txt({ r.left + Dp(12), r.top, r.right - Dp(8), r.bottom },
-            profileNames_[i].c_str(), fLabel_, sel ? pal::Text : pal::Text2);
+            profileNames_[index].c_str(), fLabel_, sel ? pal::Text : pal::Text2);
     }
 
     // hotkeys legend
@@ -678,12 +813,16 @@ void MainWindow::PaintMain() {
 
     int y = Dp(lay::FirstPanelY);
 
-    // ---- TARGET ----
-    panel(y, Dp(lay::TargetH), L"TARGET");
+    // ---- ACTIVE WINDOW ----
+    panel(y, Dp(lay::TargetH), running_ ? L"CAPTURE TARGET" : L"ACTIVE WINDOW");
     {
-        const bool hotR = hover_ == HIT_REFRESH;
-        FillRound(geo_.refresh, Dpf(6), hotR ? pal::Hover : pal::PanelIn);
-        Txt(geo_.refresh, L"REFRESH", fTiny_, hotR ? pal::Text : pal::Text2);
+        const wchar_t* title = activeTarget_ ? activeTarget_->title.c_str()
+            : L"Activate an app to track it automatically";
+        Txt({ mx + Dp(lay::PanelPad), y + Dp(35), mx + mw - Dp(lay::PanelPad), y + Dp(54) },
+            title, fLabel_, activeTarget_ ? pal::Text2 : pal::Text3);
+        if (activeTarget_ && !activeTarget_->exe.empty())
+            Txt({ mx + Dp(lay::PanelPad), y + Dp(56), mx + mw - Dp(lay::PanelPad), y + Dp(72) },
+                activeTarget_->exe.c_str(), fTiny_, pal::Text3);
     }
     y += Dp(lay::TargetH + lay::Gap);
 
@@ -699,10 +838,13 @@ void MainWindow::PaintMain() {
     panel(y, Dp(lay::FgH), L"FRAME GENERATION");
     {
         const int p = y;
-        const int half = (mw - 2 * Dp(lay::PanelPad) - Dp(12)) / 2;
-        caption(mx + Dp(lay::PanelPad), p + Dp(30), half, L"Mode");
-        caption(mx + Dp(lay::PanelPad) + half + Dp(12), p + Dp(30), half, L"Flow quality");
+        const int thirdGap = Dp(8);
+        const int third = (mw - 2 * Dp(lay::PanelPad) - 2 * thirdGap) / 3;
+        caption(mx + Dp(lay::PanelPad), p + Dp(30), third, L"Mode");
+        caption(mx + Dp(lay::PanelPad) + third + thirdGap, p + Dp(30), third, L"Flow quality");
+        caption(mx + Dp(lay::PanelPad) + 2 * (third + thirdGap), p + Dp(30), third, L"Pacing");
 
+        caption(mx+Dp(lay::PanelPad)+2*(third+thirdGap),p+Dp(84),third,L"Flow grid");
         wchar_t v[32];
         swprintf_s(v, L"%d%%", int(ui_.artifactSuppression * 100.f + 0.5f));
         caption(mx + Dp(lay::PanelPad), p + Dp(84), mw / 2, L"Artifact suppression");
@@ -710,8 +852,18 @@ void MainWindow::PaintMain() {
         DrawSlider(geo_.slArt, ui_.artifactSuppression, hover_ == HIT_SL_ART || drag_ == HIT_SL_ART);
 
         Txt({ mx + Dp(lay::PanelPad), p + Dp(142), geo_.swPred.left - Dp(8), p + Dp(164) },
-            L"Predictive extrapolation (experimental)", fLabel_, pal::Text2);
+            L"Extra frame (+1 in fixed modes)", fLabel_, pal::Text2);
         DrawSwitch(geo_.swPred, ui_.predictive, hover_ == HIT_SW_PRED);
+        Txt({ mx + Dp(lay::PanelPad), p + Dp(176), geo_.swGeneratedOnly.left - Dp(8), p + Dp(198) },
+            L"Generated-only output (test; no direct source presents)", fLabel_,
+            ui_.generatedOnlyOutput ? pal::Text : pal::Text2);
+        DrawSwitch(geo_.swGeneratedOnly, ui_.generatedOnlyOutput,
+                   hover_ == HIT_SW_GENERATED_ONLY);
+        Txt({ mx + Dp(lay::PanelPad), p + Dp(210), geo_.swDiagnostics.left - Dp(8), p + Dp(232) },
+            L"Save frame / flow diagnostics on stop", fLabel_,
+            ui_.captureDiagnostics ? pal::Text : pal::Text2);
+        DrawSwitch(geo_.swDiagnostics, ui_.captureDiagnostics,
+                   hover_ == HIT_SW_DIAGNOSTICS);
     }
     y += Dp(lay::FgH + lay::Gap);
 
@@ -722,24 +874,27 @@ void MainWindow::PaintMain() {
         Txt({ mx + Dp(lay::PanelPad), p + Dp(34), geo_.swHud.left - Dp(10), p + Dp(58) },
             L"Show FPS overlay \x00B7 BASE + GENERATED", fLabel_, pal::Text2);
         DrawSwitch(geo_.swHud, ui_.showHud, hover_ == HIT_SW_HUD);
-        caption(mx + Dp(lay::PanelPad), p + Dp(70), mw - Dp(120), L"FPS cap (0 = display refresh)");
+        caption(mx + Dp(lay::PanelPad), p + Dp(73), Dp(110), L"Overlay detail");
+        caption(mx + Dp(lay::PanelPad), p + Dp(112), mw - Dp(120), ui_.fgMode == FgMode::Adaptive ? L"Target FPS (0 = refresh)" : L"FPS cap (0 = off)");
     }
 }
 
 // ------------------------------------------------------------ interaction --
 int MainWindow::HitTest(int x, int y) const {
     if (InR(geo_.scaleBtn, x, y)) return HIT_SCALE;
-    if (InR(geo_.refresh, x, y))  return HIT_REFRESH;
     if (InR(geo_.plus, x, y))     return HIT_PLUS;
     if (InR(geo_.minus, x, y))    return HIT_MINUS;
     if (InR(geo_.slArt, x, y))    return HIT_SL_ART;
     if (InR(geo_.swHud, x, y))    return HIT_SW_HUD;
     if (InR(geo_.swPred, x, y))   return HIT_SW_PRED;
+    if (InR(geo_.swGeneratedOnly, x, y)) return HIT_SW_GENERATED_ONLY;
+    if (InR(geo_.swDiagnostics, x, y)) return HIT_SW_DIAGNOSTICS;
     RECT crc{};
     GetClientRect(hwnd_, &crc);                          // same cutoff as PaintSidebar
     for (size_t i = 0; i < geo_.profileRows.size(); ++i) {
-        if (geo_.profileRows[i].bottom > crc.bottom - Dp(168)) break;
-        if (InR(geo_.profileRows[i], x, y)) return HIT_PROFILE + int(i);
+        if (presetNameEdit_ && i == 0) continue;
+        if (InR(geo_.profileRows[i], x, y))
+            return HIT_PROFILE + profileScrollOffset_ + int(i);
     }
     return HIT_NONE;
 }
@@ -772,7 +927,10 @@ void MainWindow::SyncComboSelections() {
     ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_GPU), gpuSelection);
     ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_PRESENT_MODE), int(ui_.presentMode));
     ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_FGMODE), int(ui_.fgMode));
+    ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_GRID), ui_.gridDensity);
     ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_QUAL), int(ui_.fgQuality));
+    ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_PACING), int(ui_.pacingPreset));
+    ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_OVERLAY_MODE), int(ui_.overlayMode));
     SetDlgItemInt(hwnd_, IDC_FPS_CAP, UINT(std::max(0, ui_.fpsCap)), FALSE);
 }
 
@@ -781,12 +939,17 @@ void MainWindow::CollectSettings(Settings& s) const {
     const int gpu = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_GPU));
     const int m = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_FGMODE));
     const int q = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_QUAL));
+    const int pacing = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_PACING));
+    const int overlay = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_OVERLAY_MODE));
     const int pm = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_PRESENT_MODE));
     s.gpuAdapterLuid = (gpu > 0 && static_cast<size_t>(gpu - 1) < gpuAdapters_.size())
         ? gpuAdapters_[static_cast<size_t>(gpu - 1)].luid : 0;
     if (m >= 0) s.fgMode = FgMode(m);
+    s.gridDensity = std::clamp(int(ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_GRID))),0,3);
     if (q >= 0) s.fgQuality = FgQuality(q);
-    if (pm >= 0) s.presentMode = static_cast<PresentMode>(std::clamp(pm, 0, 1));
+    if (pacing >= 0) s.pacingPreset = static_cast<PacingPreset>(std::clamp(pacing, 0, 2));
+    if (overlay >= 0) s.overlayMode = static_cast<OverlayMode>(std::clamp(overlay, 0, 1));
+    if (pm >= 0) s.presentMode = static_cast<PresentMode>(std::clamp(pm, 0, 2));
     s.fpsCap = int(GetDlgItemInt(hwnd_, IDC_FPS_CAP, nullptr, FALSE));
     s.targetHwnd = nullptr;
 }
@@ -825,20 +988,35 @@ void MainWindow::RefreshGpuList() {
     }
 }
 
-void MainWindow::RefreshTargetList() {
-    building_ = true;
-    ComboBox_ResetContent(GetDlgItem(hwnd_, IDC_TARGET));
-    targets_ = Engine::EnumerateTargets();
-    for (const auto& t : targets_) {
-        const std::wstring entry = t.title + L"  [" + t.exe + L"]";
-        ComboBox_AddString(GetDlgItem(hwnd_, IDC_TARGET), entry.c_str());
+void MainWindow::TrackActiveWindow() {
+    if (Engine::I().Running() || !hwnd_) return;
+    HWND foreground = GetForegroundWindow();
+    if (!foreground) return;
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(foreground, &pid);
+    if (pid == GetCurrentProcessId()) {
+        if (activeTarget_ && !IsWindow(activeTarget_->hwnd)) {
+            activeTarget_.reset();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        return; // Keep the last external foreground window while using FlowScale.
     }
-    if (!targets_.empty()) ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_TARGET), 0);
-    building_ = false;
+
+    if (HWND root = GetAncestor(foreground, GA_ROOT)) foreground = root;
+    auto candidate = Engine::DescribeTarget(foreground);
+    const bool changed = candidate.has_value() != activeTarget_.has_value() ||
+        (candidate && activeTarget_ &&
+         (candidate->hwnd != activeTarget_->hwnd || candidate->title != activeTarget_->title ||
+          candidate->exe != activeTarget_->exe));
+    if (!changed) return;
+    activeTarget_ = std::move(candidate);
+    InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void MainWindow::RefreshProfileRows() {
-    profileNames_.assign(1, L"Default");
+    profileNames_.clear();
+    for (const auto& preset : BuiltinPresets()) profileNames_.push_back(preset.name);
     for (const auto& p : profiles_.All()) profileNames_.push_back(p.name);
     if (selProfile_ >= int(profileNames_.size())) selProfile_ = 0;
     Layout();
@@ -847,62 +1025,147 @@ void MainWindow::RefreshProfileRows() {
 void MainWindow::SelectProfile(int idx) {
     if (idx < 0 || idx >= int(profileNames_.size())) return;
     selProfile_ = idx;
-    ui_ = idx == 0 ? Settings{} : profiles_.All()[idx - 1].settings;
+    ui_ = idx < int(kBuiltinPresetCount)
+        ? BuiltinPresets()[static_cast<size_t>(idx)].settings
+        : profiles_.All()[static_cast<size_t>(idx) - kBuiltinPresetCount].settings;
+    ui_.targetHwnd = nullptr;
+    ui_.targetTitle.clear();
+    ui_.targetExe.clear();
+    const int visible = std::max(1, int(geo_.profileRows.size()));
+    if (selProfile_ < profileScrollOffset_) profileScrollOffset_ = selProfile_;
+    else if (selProfile_ >= profileScrollOffset_ + visible)
+        profileScrollOffset_ = selProfile_ - visible + 1;
+    Layout();
     building_ = true;
     SyncComboSelections();
     building_ = false;
     ApplySettingsLive();
+    statusText_ = L"Preset loaded: " + profileNames_[static_cast<size_t>(idx)];
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
-void MainWindow::SaveCurrentAsProfile() {
-    Profile p;
-    const int sel = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_TARGET));
-    if (sel >= 0 && sel < int(targets_.size())) {
-        p.matchExe = targets_[sel].exe;
-        p.matchTitle = targets_[sel].title;
-        p.name = targets_[sel].exe;
-    } else {
-        p.name = L"Profile " + std::to_wstring(profiles_.All().size() + 1);
+void MainWindow::BeginSavePreset() {
+    if (presetNameEdit_) {
+        SetFocus(presetNameEdit_);
+        return;
     }
+    if (geo_.profileRows.empty()) return;
+    const RECT& r = geo_.profileRows.front();
+    presetNameEdit_ = CreateWindowExW(0, L"EDIT", L"My preset",
+        WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
+        r.left, r.top, r.right - r.left, r.bottom - r.top, hwnd_,
+        reinterpret_cast<HMENU>(static_cast<intptr_t>(IDC_PRESET_NAME)), inst_, nullptr);
+    if (!presetNameEdit_) {
+        statusText_ = L"Could not open preset name field";
+        return;
+    }
+    SendMessageW(presetNameEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(gfont_), TRUE);
+    SetWindowTheme(presetNameEdit_, L"DarkMode_Explorer", nullptr);
+    SetWindowLongPtrW(presetNameEdit_, GWLP_USERDATA,
+        SetWindowLongPtrW(presetNameEdit_, GWLP_WNDPROC,
+                          reinterpret_cast<LONG_PTR>(PresetNameEditProc)));
+    SetFocus(presetNameEdit_);
+    SendMessageW(presetNameEdit_, EM_SETSEL, 0, -1);
+    statusText_ = L"Name the preset and press Enter (Esc cancels)";
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::CommitSavePreset() {
+    if (!presetNameEdit_) return;
+    const int length = GetWindowTextLengthW(presetNameEdit_);
+    std::wstring name(static_cast<size_t>(std::max(0, length)) + 1, L'\0');
+    if (length > 0) GetWindowTextW(presetNameEdit_, name.data(), length + 1);
+    name.resize(static_cast<size_t>(std::max(0, length)));
+    name = TrimPresetName(std::move(name));
+    if (name.empty()) {
+        statusText_ = L"Preset name cannot be empty";
+        SetFocus(presetNameEdit_);
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+
+    const std::wstring baseName = name;
+    auto nameTaken = [&](const std::wstring& candidate) {
+        for (const auto& preset : BuiltinPresets())
+            if (_wcsicmp(candidate.c_str(), preset.name) == 0) return true;
+        for (const auto& preset : profiles_.All())
+            if (_wcsicmp(candidate.c_str(), preset.name.c_str()) == 0) return true;
+        return false;
+    };
+    for (unsigned suffix = 2; nameTaken(name); ++suffix)
+        name = baseName + L" (" + std::to_wstring(suffix) + L")";
+
+    Profile p;
+    p.name = name;
     CollectSettings(p.settings);
+    p.settings.targetHwnd = nullptr;
+    p.settings.targetTitle.clear();
+    p.settings.targetExe.clear();
     profiles_.Upsert(p);
-    profiles_.Save();
+    DestroyWindow(presetNameEdit_);
+    presetNameEdit_ = nullptr;
+    if (!profiles_.Save()) {
+        profiles_.Erase(p.name);
+        statusText_ = L"Could not save preset";
+        RefreshProfileRows();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
     RefreshProfileRows();
-    for (size_t i = 1; i < profileNames_.size(); ++i)
-        if (profileNames_[i] == p.name) { selProfile_ = int(i); break; }
-    statusText_ = L"Profile saved: " + p.name;
+    selProfile_ = int(kBuiltinPresetCount + profiles_.All().size() - 1);
+    const int visible = std::max(1, int(geo_.profileRows.size()));
+    if (selProfile_ >= profileScrollOffset_ + visible)
+        profileScrollOffset_ = selProfile_ - visible + 1;
+    Layout();
+    statusText_ = L"Preset saved: " + p.name;
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::CancelSavePreset() {
+    if (presetNameEdit_) {
+        DestroyWindow(presetNameEdit_);
+        presetNameEdit_ = nullptr;
+    }
+    statusText_ = L"Preset save cancelled";
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void MainWindow::DeleteSelectedProfile() {
-    if (selProfile_ <= 0) {
-        statusText_ = L"Select a saved profile first, then \x2013";
+    if (selProfile_ < int(kBuiltinPresetCount)) {
+        statusText_ = L"Built-in presets cannot be deleted";
         InvalidateRect(hwnd_, nullptr, FALSE);
         return;
     }
-    profiles_.Erase(profileNames_[selProfile_]);
-    profiles_.Save();
+    if (selProfile_ >= int(profileNames_.size())) return;
+    const std::wstring deletedName = profileNames_[static_cast<size_t>(selProfile_)];
+    auto updated = profiles_;
+    if (!updated.Erase(deletedName) || !updated.Save()) {
+        statusText_ = L"Could not delete preset";
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+    profiles_ = std::move(updated);
     selProfile_ = 0;
     ui_ = Settings{};
+    profileScrollOffset_ = 0;
     RefreshProfileRows();
     building_ = true;
     SyncComboSelections();
     building_ = false;
-    statusText_ = L"Profile deleted";
+    statusText_ = L"Preset deleted: " + deletedName;
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 // ------------------------------------------------------- start/stop + status --
 void MainWindow::BeginCountdown() {
-    const int sel = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_TARGET));
-    if (sel < 0 || sel >= int(targets_.size())) {
-        statusText_ = L"Pick a target window first";
+    TrackActiveWindow();
+    if (!activeTarget_ || !IsWindow(activeTarget_->hwnd)) {
+        statusText_ = L"Activate the app you want to capture first";
         InvalidateRect(hwnd_, nullptr, FALSE);
         return;
     }
     startFailed_ = false;
-    countdown_ = 5;                                      // 5 s to focus the game window
+    countdown_ = 2;                                      // 2 s to switch to the tracked app if needed
     SetTimer(hwnd_, kTimerCount, 1000, nullptr);
     UpdateStatus();
 }
@@ -915,6 +1178,7 @@ void MainWindow::CancelCountdown(const wchar_t* why) {
 }
 
 void MainWindow::CountTick() {
+    TrackActiveWindow();
     --countdown_;
     if (countdown_ <= 0) {
         KillTimer(hwnd_, kTimerCount);
@@ -926,15 +1190,15 @@ void MainWindow::CountTick() {
 }
 
 void MainWindow::StartEngine() {
-    const int sel = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_TARGET));
-    if (sel < 0 || sel >= int(targets_.size())) {
-        statusText_ = L"Pick a target window first";
+    TrackActiveWindow();
+    if (!activeTarget_ || !IsWindow(activeTarget_->hwnd)) {
+        statusText_ = L"No active app to capture — activate one and retry";
         InvalidateRect(hwnd_, nullptr, FALSE);
         return;
     }
     Settings s;
     CollectSettings(s);
-    if (!Engine::I().Start(targets_[sel].hwnd, s)) {
+    if (!Engine::I().Start(activeTarget_->hwnd, s)) {
         startFailed_ = true;
         statusText_ = L"Start failed \x2014 open %LOCALAPPDATA%\\FlowScale\\flowscale.log";
         UpdateStatus();
@@ -955,7 +1219,7 @@ void MainWindow::UpdateStatus() {
     if (HWND gpu = GetDlgItem(hwnd_, IDC_GPU)) EnableWindow(gpu, running_ ? FALSE : TRUE);
     if (countdown_ > 0) {
         statusText_ = L"Starting in " + std::to_wstring(countdown_)
-                    + L" \x2014 focus the game window (click SCALE to cancel)";
+                    + L" \x2014 switch to the app to capture (click SCALE to cancel)";
     } else if (running_) {
         startFailed_ = false;
         const HudState h = Engine::I().stats.Snapshot();
@@ -964,7 +1228,7 @@ void MainWindow::UpdateStatus() {
                    double(h.srcFps), double(h.genFps), double(h.latencyP50));
         statusText_ = buf;
     } else if (!startFailed_) {
-        statusText_ = L"Stopped \x00B7 pick a window, adjust, then SCALE (5 s head-start)";
+        statusText_ = L"Stopped \x00B7 activate an app, adjust, then SCALE (2 s head-start)";
     }
     InvalidateRect(hwnd_, nullptr, FALSE);
 }

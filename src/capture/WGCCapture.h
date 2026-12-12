@@ -26,10 +26,10 @@ public:
     uint32_t Width()  const override { return width_; }
     uint32_t Height() const override { return height_; }
 
-    // Present-thread API: copies the newest frame into the engine-owned texture
+    // Present-thread API: copies a queued frame into the engine-owned texture
     // while the Direct3D11CaptureFrame is still alive. This prevents the WGC
     // frame pool from recycling the source surface before CopyResource is queued.
-    bool CopyPendingSurface(ID3D11Texture2D* destination, double* arrivalTimeOut);
+    bool CopyPendingSurface(ID3D11Texture2D* destination, double* arrivalTimeOut, bool preserveOrder = false);
     // True when the user closed the captured window; engine stops itself.
     bool TargetClosed() const { return closed_.load(std::memory_order_relaxed); }
     uint64_t FramesArrived() const { return framesArrived_.load(std::memory_order_relaxed); }

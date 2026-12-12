@@ -113,9 +113,9 @@ jobs:
         shell: bash
         run: cmake --build build --config Release --parallel
 
-      - name: Unit tests (pacing / optical-flow math)
+      - name: Unit tests and runtime HLSL compilation (SM5)
         shell: bash
-        run: ctest --test-dir build -C Release --output-on-failure
+        run: ctest --test-dir build -C Release --no-tests=error --output-on-failure
 
       - name: Smoke checks
         shell: bash
@@ -129,7 +129,9 @@ jobs:
 
       - name: Package zip
         shell: pwsh
-        run: scripts/package.ps1 -BuildDir build/Release -Name ${{ inputs.artifact_name }}
+        env:
+          PACKAGE_NAME: ${{ inputs.artifact_name }}
+        run: scripts/package.ps1 -BuildDir build/Release -Name $env:PACKAGE_NAME
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

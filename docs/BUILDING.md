@@ -17,7 +17,7 @@ variants to a GitHub Release.
    ```powershell
    git clone https://github.com/microsoft/vcpkg C:\vcpkg
    C:\vcpkg\bootstrap-vcpkg.bat
-   setx VCPKG_ROOT C:\vcpkg
+   $env:VCPKG_ROOT = "C:\vcpkg"
    ```
 
 ## Build (standard, no neural engine)
@@ -38,11 +38,11 @@ Two ways to provide ONNX Runtime — **the prebuilt route is what CI uses**:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\fetch-onnxruntime.ps1   # downloads + SHA-256 verifies ONNX Runtime into _deps\
-cmake -B build -G "Visual Studio 17 2022" -A x64 `
+cmake -B build-neural -G "Visual Studio 17 2022" -A x64 `
     -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake" `
     -DFLOWSCALE_WITH_NEURAL=ON `
     -DONNXRUNTIME_ROOT_DIR="$PWD\_deps\onnxruntime-win-x64-1.30.1"
-cmake --build build --config Release
+cmake --build build-neural --config Release
 ```
 
 `fetch-onnxruntime.ps1` pins version **1.30.1** (edit `-Version` to bump; add its SHA-256 to
@@ -88,7 +88,8 @@ bash scripts/syntax-check.sh --neural   # + neural TU with real ONNX Runtime hea
 ## Packaging
 
 ```powershell
-powershell -File scripts\build.ps1          # configure + build + collect a zip under dist\
+powershell -File scripts\build.ps1          # dist\FlowScale-portable.zip
+powershell -File scripts\build.ps1 -Neural  # dist\FlowScale-portable-neural.zip
 ```
 
 ## Troubleshooting
