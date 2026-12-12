@@ -188,11 +188,14 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         SetWindowPos(h, nullptr, 0, 0, r.right - r.left, r.bottom - r.top,
                      SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
         D2DInit();
+        building_ = true;
         BuildChildren();
         RefreshProfileRows();
+        ui_ = LoadPreset(0);
         RefreshGpuList();
         TrackActiveWindow();
         SyncComboSelections();
+        building_ = false;
         // Global hotkeys (work while any app has focus):
         RegisterHotKey(h, 1, MOD_CONTROL | MOD_ALT, 'S');   // start / stop
         RegisterHotKey(h, 2, MOD_CONTROL | MOD_ALT, 'G');   // cycle frame-gen mode
@@ -290,7 +293,10 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_TIMER:
         if (wp == kTimerCount) CountTick();
-        else if (wp == kTimerStatus) UpdateStatus();
+        else if (wp == kTimerStatus) {
+            UpdateStatus();
+            SaveCurrentPreset();
+        }
         else if (wp == kTimerTrack) TrackActiveWindow();
         return 0;
 
@@ -326,7 +332,10 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (code == CBN_SELCHANGE && id == IDC_GPU) {
             // Device changes require a full D3D/WGC/Presenter rebuild; the GPU
             // selector is disabled while running and takes effect on next start.
-            if (!Engine::I().Running()) statusText_ = L"GPU selection saved for next start";
+            if (!Engine::I().Running()) {
+                ApplySettingsLive();
+                statusText_ = L"GPU selection will take effect on next start";
+            }
             InvalidateRect(hwnd_, nullptr, FALSE);
         } else if (code == CBN_SELCHANGE &&
                    (id == IDC_GRID || id == IDC_FGMODE || id == IDC_QUAL || id == IDC_PACING ||
@@ -451,6 +460,7 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         break;
 
     case WM_DESTROY:
+        SaveCurrentPreset();
         KillTimer(h, kTimerStatus);
         KillTimer(h, kTimerCount);
         KillTimer(h, kTimerTrack);
@@ -957,7 +967,32 @@ void MainWindow::ApplySettingsLive() {
     if (building_) return;
     Settings s;
     CollectSettings(s);
+    presetDirty_ = true;
     if (Engine::I().Running()) Engine::I().ApplySettings(s);
+}
+
+bool MainWindow::SaveCurrentPreset() {
+    if (!presetDirty_ || profileNames_.empty()) return true;
+    Profile preset{profileNames_[static_cast<size_t>(selProfile_)], {}};
+    CollectSettings(preset.settings);
+    auto updated = profiles_;
+    updated.Upsert(preset);
+    if (!updated.Save()) {
+        statusText_ = L"Could not save preset changes. See flowscale.log.";
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return false;
+    }
+    profiles_ = std::move(updated);
+    presetDirty_ = false;
+    return true;
+}
+
+Settings MainWindow::LoadPreset(int index) const {
+    const auto& name = profileNames_[static_cast<size_t>(index)];
+    for (const auto& preset : profiles_.All()) {
+        if (_wcsicmp(name.c_str(), preset.name.c_str()) == 0) return preset.settings;
+    }
+    return BuiltinPresets()[static_cast<size_t>(index)].settings;
 }
 
 void MainWindow::RefreshGpuList() {
@@ -1016,17 +1051,20 @@ void MainWindow::TrackActiveWindow() {
 void MainWindow::RefreshProfileRows() {
     profileNames_.clear();
     for (const auto& preset : BuiltinPresets()) profileNames_.push_back(preset.name);
-    for (const auto& p : profiles_.All()) profileNames_.push_back(p.name);
+    for (const auto& p : profiles_.All()) {
+        const auto alreadyListed = std::any_of(profileNames_.begin(), profileNames_.end(),
+            [&](const std::wstring& name) { return _wcsicmp(name.c_str(), p.name.c_str()) == 0; });
+        if (!alreadyListed) profileNames_.push_back(p.name);
+    }
     if (selProfile_ >= int(profileNames_.size())) selProfile_ = 0;
     Layout();
 }
 
 void MainWindow::SelectProfile(int idx) {
     if (idx < 0 || idx >= int(profileNames_.size())) return;
+    if (!SaveCurrentPreset()) return;
     selProfile_ = idx;
-    ui_ = idx < int(kBuiltinPresetCount)
-        ? BuiltinPresets()[static_cast<size_t>(idx)].settings
-        : profiles_.All()[static_cast<size_t>(idx) - kBuiltinPresetCount].settings;
+    ui_ = LoadPreset(idx);
     ui_.targetHwnd = nullptr;
     ui_.targetTitle.clear();
     ui_.targetExe.clear();
@@ -1038,7 +1076,11 @@ void MainWindow::SelectProfile(int idx) {
     building_ = true;
     SyncComboSelections();
     building_ = false;
-    ApplySettingsLive();
+    if (Engine::I().Running()) {
+        Settings settings;
+        CollectSettings(settings);
+        Engine::I().ApplySettings(settings);
+    }
     statusText_ = L"Preset loaded: " + profileNames_[static_cast<size_t>(idx)];
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -1048,7 +1090,7 @@ void MainWindow::BeginSavePreset() {
         SetFocus(presetNameEdit_);
         return;
     }
-    if (geo_.profileRows.empty()) return;
+    if (geo_.profileRows.empty() || !SaveCurrentPreset()) return;
     const RECT& r = geo_.profileRows.front();
     presetNameEdit_ = CreateWindowExW(0, L"EDIT", L"My preset",
         WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
@@ -1094,6 +1136,7 @@ void MainWindow::CommitSavePreset() {
     for (unsigned suffix = 2; nameTaken(name); ++suffix)
         name = baseName + L" (" + std::to_wstring(suffix) + L")";
 
+    if (!SaveCurrentPreset()) return;
     Profile p;
     p.name = name;
     CollectSettings(p.settings);
@@ -1111,7 +1154,7 @@ void MainWindow::CommitSavePreset() {
     DestroyWindow(presetNameEdit_);
     presetNameEdit_ = nullptr;
     RefreshProfileRows();
-    selProfile_ = int(kBuiltinPresetCount + profiles_.All().size() - 1);
+    selProfile_ = int(profileNames_.size()) - 1;
     const int visible = std::max(1, int(geo_.profileRows.size()));
     if (selProfile_ >= profileScrollOffset_ + visible)
         profileScrollOffset_ = selProfile_ - visible + 1;
@@ -1136,6 +1179,7 @@ void MainWindow::DeleteSelectedProfile() {
         return;
     }
     if (selProfile_ >= int(profileNames_.size())) return;
+    if (!SaveCurrentPreset()) return;
     const std::wstring deletedName = profileNames_[static_cast<size_t>(selProfile_)];
     auto updated = profiles_;
     if (!updated.Erase(deletedName) || !updated.Save()) {
@@ -1144,13 +1188,9 @@ void MainWindow::DeleteSelectedProfile() {
         return;
     }
     profiles_ = std::move(updated);
-    selProfile_ = 0;
-    ui_ = Settings{};
     profileScrollOffset_ = 0;
     RefreshProfileRows();
-    building_ = true;
-    SyncComboSelections();
-    building_ = false;
+    SelectProfile(0);
     statusText_ = L"Preset deleted: " + deletedName;
     InvalidateRect(hwnd_, nullptr, FALSE);
 }

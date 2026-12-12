@@ -63,6 +63,8 @@ private:
     void    SyncComboSelections();
     void    CollectSettings(Settings& s) const;
     void    ApplySettingsLive();
+    bool    SaveCurrentPreset();
+    Settings LoadPreset(int index) const;
     void    TrackActiveWindow();
     void    RefreshGpuList();
     void    RefreshProfileRows();
@@ -99,6 +101,7 @@ private:
     std::optional<TargetWindow> activeTarget_;
     std::vector<GpuAdapterInfo> gpuAdapters_;
     ProfileStore profiles_;
+    bool presetDirty_ = false;
     std::vector<std::wstring> profileNames_;             // built-ins first, then saved user presets
     int  selProfile_ = 0;
     int  profileScrollOffset_ = 0;
