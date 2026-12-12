@@ -65,7 +65,7 @@ static D2D1_RECT_F RF(const RECT& r) {
 }
 
 namespace {
-constexpr size_t kBuiltinPresetCount = 6;
+constexpr size_t kBuiltinPresetCount = 5;
 constexpr UINT kMsgPresetCommit = WM_APP + 31;
 constexpr UINT kMsgPresetCancel = WM_APP + 32;
 
@@ -90,12 +90,11 @@ Settings PresetSettings(FgMode mode, FgQuality quality, PacingPreset pacing,
 const std::array<BuiltinPreset, kBuiltinPresetCount>& BuiltinPresets() {
     static const std::array<BuiltinPreset, kBuiltinPresetCount> presets{{
         { L"Default", Settings{} },
-        { L"Gaming: x2 responsive", PresetSettings(FgMode::X2, FgQuality::Performance,
+        { L"Gaming: x2 low latency", PresetSettings(FgMode::X2, FgQuality::Performance,
             PacingPreset::Responsive, PresentMode::ImmediateTearing) },
         { L"Gaming: x2 balanced", PresetSettings(FgMode::X2, FgQuality::Balanced, PacingPreset::Balanced) },
         { L"Gaming: x2 smooth", PresetSettings(FgMode::X2, FgQuality::Balanced, PacingPreset::Smooth) },
-        { L"Video: x2 smooth", PresetSettings(FgMode::X2, FgQuality::Balanced, PacingPreset::Smooth) },
-        { L"Video: x3 smooth", PresetSettings(FgMode::X3, FgQuality::Balanced, PacingPreset::Smooth) },
+        { L"Video: adaptive", PresetSettings(FgMode::Adaptive, FgQuality::Balanced, PacingPreset::Smooth) },
     }};
     return presets;
 }
