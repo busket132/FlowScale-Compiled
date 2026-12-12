@@ -41,6 +41,22 @@ The application log prints the full directory when the dump completes.
 - `confidence_uniqueness.bmp`, `confidence_texture.bmp`,
   `confidence_match.bmp`, `confidence_prior.bmp`: forward confidence components
   expanded to source resolution as grayscale maps.
+- `t_<midpoint>_flow_valid.bmp`: pixels whose forward-flow confidence passed 0.12.
+- `t_<midpoint>_consistency_valid.bmp`: pixels whose bidirectional gate passed. When
+  bidirectional flow is disabled, that gate is not required and is marked valid
+  for pixels that passed the forward-flow gate.
+- `t_<midpoint>_photometric_valid.bmp`: pixels whose combined prediction confidence
+  passed 0.20.
+- `t_<midpoint>_warp_used.bmp`: pixels that actually used motion-compensated samples
+  instead of `TemporalFallback` or an extrapolation fallback.
+- `t_<midpoint>_fallback_reason.bmp`: green=warp used, red=forward-flow confidence,
+  orange=bidirectional gate, blue=photometric/combined prediction gate,
+  purple=extrapolation prediction rejected.
+- `t_<midpoint>_decision_confidence.bmp`: RGB encodes forward-flow, forward/backward
+  consistency and photometric confidence; alpha encodes combined prediction
+  confidence.
+- `t_<midpoint>_fallback_summary.csv`: pixel counts and percentages by decision path,
+  plus mean confidence values.
 - When bidirectional flow is active, matching `reverse_flow_vectors.*`,
   `reverse_flow_confidence.bmp`, and `reverse_confidence_*.bmp` files are also
   written for the reverse field used by the forward/backward consistency test.
@@ -50,6 +66,16 @@ The application log prints the full directory when the dump completes.
   range, flow clamp, confidence policy, flow direction, and whether reverse
   flow is enabled.
 
+The per-pixel decision maps are captured for the generated sample nearest
+`t=0.5`; this keeps export size bounded while exposing the central interpolation
+decision. `segment_info.txt` also records the active artifact-suppression value,
+flow/bidirectional/combined confidence thresholds, photometric scale, search
+radii and flow clamp.
+
+Fallback reason codes are 0=warp used, 1=flow confidence gate, 2=bidirectional
+gate (reverse-flow confidence or forward/backward consistency), 3=photometric /
+combined prediction gate, and 4=extrapolation prediction rejected.
+
 Timestamps are QPC-relative seconds from the running process; differences are
 meaningful within the session, but values are not wall-clock timestamps.
 
@@ -57,6 +83,6 @@ meaningful within the session, but values are not wall-clock timestamps.
 
 The export is synchronous and may cause a one-time hitch when the first valid
 pair is dumped. It does not run on every frame. BMP files are uncompressed and
-can consume tens of megabytes for one 1440p segment. Disable the switch after
+can consume additional disk space for one 1440p segment. Disable the switch after
 capturing the sample. The flow confidence is the current estimator's internal
 matching confidence, not a calibrated probability that a pixel is correct.

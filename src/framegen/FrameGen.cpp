@@ -572,6 +572,50 @@ bool FrameGen::Init(Device& dev, uint32_t srcW, uint32_t srcH, FgQuality q, floa
     return true;
 }
 
+bool FrameGen::EnsureDiagnosticResources() {
+    if (diagnosticMask_ && diagnosticMaskUav_ &&
+        diagnosticMetrics_ && diagnosticMetricsUav_) return true;
+    if (!dev_ || !dev_->Dev() || !w_ || !h_) return false;
+
+    auto createDiagnosticTarget = [&](DXGI_FORMAT format,
+                                      CPtr<ID3D11Texture2D>& texture,
+                                      CPtr<ID3D11UnorderedAccessView>& uav,
+                                      const char* label) {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = w_; desc.Height = h_; desc.MipLevels = 1; desc.ArraySize = 1;
+        desc.Format = format; desc.SampleDesc.Count = 1;
+        desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+        HRESULT hr = dev_->Dev()->CreateTexture2D(&desc, nullptr, texture.GetAddressOf());
+        if (FAILED(hr)) {
+            LOGW("Frame diagnostics: cannot allocate %s texture (0x%08lX)",
+                 label, static_cast<unsigned long>(hr));
+            return false;
+        }
+        D3D11_UNORDERED_ACCESS_VIEW_DESC viewDesc{};
+        viewDesc.Format = format;
+        viewDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+        hr = dev_->Dev()->CreateUnorderedAccessView(texture.Get(), &viewDesc,
+                                                    uav.GetAddressOf());
+        if (FAILED(hr)) {
+            LOGW("Frame diagnostics: cannot create %s UAV (0x%08lX)",
+                 label, static_cast<unsigned long>(hr));
+            texture.Reset();
+            return false;
+        }
+        return true;
+    };
+
+    if (!createDiagnosticTarget(DXGI_FORMAT_R8G8B8A8_UNORM,
+                                diagnosticMask_, diagnosticMaskUav_, "decision mask") ||
+        !createDiagnosticTarget(DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                diagnosticMetrics_, diagnosticMetricsUav_, "decision metrics")) {
+        diagnosticMask_.Reset(); diagnosticMaskUav_.Reset();
+        diagnosticMetrics_.Reset(); diagnosticMetricsUav_.Reset();
+        return false;
+    }
+    return true;
+}
+
 void FrameGen::ApplySettings(FgQuality q, float artifactSup) {
     const int previousGridStep = gridStep_;
     const bool previouslyUsedPyramidFlow = usePyramidFlow_;
@@ -974,6 +1018,170 @@ bool SaveFlowVisualizations(ID3D11Device* device, ID3D11DeviceContext* context,
     return saved;
 }
 
+bool SaveWarpDecisionVisualizations(ID3D11Device* device, ID3D11DeviceContext* context,
+                                    ID3D11Texture2D* maskTexture,
+                                    ID3D11Texture2D* metricsTexture,
+                                    uint32_t width, uint32_t height,
+                                    const std::filesystem::path& directory,
+                                    const std::string& filePrefix, double sampleT) {
+    if (!device || !context || !maskTexture || !metricsTexture || !width || !height)
+        return false;
+
+    D3D11_TEXTURE2D_DESC maskDesc{};
+    maskTexture->GetDesc(&maskDesc);
+    if (maskDesc.Format != DXGI_FORMAT_R8G8B8A8_UNORM ||
+        maskDesc.Width != width || maskDesc.Height != height)
+        return false;
+
+    D3D11_TEXTURE2D_DESC metricsDesc{};
+    metricsTexture->GetDesc(&metricsDesc);
+    if (metricsDesc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT ||
+        metricsDesc.Width != width || metricsDesc.Height != height)
+        return false;
+
+    auto makeStaging = [&](const D3D11_TEXTURE2D_DESC& sourceDesc,
+                           CPtr<ID3D11Texture2D>& staging) {
+        D3D11_TEXTURE2D_DESC desc = sourceDesc;
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        desc.MiscFlags = 0;
+        return SUCCEEDED(device->CreateTexture2D(&desc, nullptr, staging.GetAddressOf()));
+    };
+
+    CPtr<ID3D11Texture2D> maskStaging;
+    CPtr<ID3D11Texture2D> metricsStaging;
+    if (!makeStaging(maskDesc, maskStaging) || !makeStaging(metricsDesc, metricsStaging))
+        return false;
+    context->CopyResource(maskStaging.Get(), maskTexture);
+    context->CopyResource(metricsStaging.Get(), metricsTexture);
+
+    D3D11_MAPPED_SUBRESOURCE maskMapped{};
+    if (FAILED(context->Map(maskStaging.Get(), 0, D3D11_MAP_READ, 0, &maskMapped)))
+        return false;
+    D3D11_MAPPED_SUBRESOURCE metricsMapped{};
+    if (FAILED(context->Map(metricsStaging.Get(), 0, D3D11_MAP_READ, 0, &metricsMapped))) {
+        context->Unmap(maskStaging.Get(), 0);
+        return false;
+    }
+
+    const uint64_t pixelCount64 = uint64_t(width) * uint64_t(height);
+    const uint64_t outputBytes64 = pixelCount64 * 4ull;
+    if (pixelCount64 > uint64_t(std::numeric_limits<size_t>::max()) ||
+        outputBytes64 > uint64_t(std::numeric_limits<size_t>::max())) {
+        context->Unmap(metricsStaging.Get(), 0);
+        context->Unmap(maskStaging.Get(), 0);
+        return false;
+    }
+    const size_t pixelCount = static_cast<size_t>(pixelCount64);
+    const size_t outputBytes = static_cast<size_t>(outputBytes64);
+    std::array<std::vector<uint8_t>, 4> masks;
+    for (auto& plane : masks) plane.resize(outputBytes);
+    std::vector<uint8_t> reasonPixels(outputBytes);
+    std::vector<uint8_t> confidencePixels(outputBytes);
+    std::array<uint64_t, 5> reasonCounts{};
+    std::array<double, 4> confidenceSums{};
+
+    for (uint32_t y = 0; y < height; ++y) {
+        const auto* maskRow = static_cast<const uint8_t*>(maskMapped.pData) +
+                              size_t(y) * static_cast<size_t>(maskMapped.RowPitch);
+        const auto* metricsRow = static_cast<const uint8_t*>(metricsMapped.pData) +
+                                 size_t(y) * static_cast<size_t>(metricsMapped.RowPitch);
+        for (uint32_t x = 0; x < width; ++x) {
+            const size_t index = size_t(y) * size_t(width) + size_t(x);
+            const size_t pixelOffset = index * 4u;
+            const auto* mask = maskRow + size_t(x) * 4u; // RGBA8
+            const auto* metricHalf = reinterpret_cast<const uint16_t*>(metricsRow +
+                                                                       size_t(x) * 8u);
+            const uint8_t reason = mask[3];
+            const uint8_t flowValid = mask[0] >= 128 ? 255 : 0;
+            const uint8_t consistencyValid = mask[1] >= 128 ? 255 : 0;
+            const uint8_t photoValid = mask[2] >= 128 ? 255 : 0;
+            const uint8_t warpValid = reason == 0 ? 255 : 0;
+
+            for (const auto& pair : std::array<std::pair<size_t, uint8_t>, 4>{
+                     std::pair<size_t, uint8_t>{0, flowValid},
+                     std::pair<size_t, uint8_t>{1, consistencyValid},
+                     std::pair<size_t, uint8_t>{2, photoValid},
+                     std::pair<size_t, uint8_t>{3, warpValid}}) {
+                auto* pixel = masks[pair.first].data() + pixelOffset;
+                pixel[0] = pair.second;
+                pixel[1] = pair.second;
+                pixel[2] = pair.second;
+                pixel[3] = 255;
+            }
+            // Fallback reason palette, stored as BGRA for the BMP writer.
+            // 0 green=warp; 1 red=flow; 2 orange=bidirectional; 3 blue=photo;
+            // 4 purple=extrapolation prediction rejected; unknown=black.
+            auto* reasonPixel = reasonPixels.data() + pixelOffset;
+            switch (reason) {
+            case 0: reasonPixel[0] = 40;  reasonPixel[1] = 210; reasonPixel[2] = 40;  break;
+            case 1: reasonPixel[0] = 30;  reasonPixel[1] = 30;  reasonPixel[2] = 235; break;
+            case 2: reasonPixel[0] = 20;  reasonPixel[1] = 150; reasonPixel[2] = 255; break;
+            case 3: reasonPixel[0] = 240; reasonPixel[1] = 80;  reasonPixel[2] = 20;  break;
+            case 4: reasonPixel[0] = 210; reasonPixel[1] = 40;  reasonPixel[2] = 190; break;
+            default: reasonPixel[0] = reasonPixel[1] = reasonPixel[2] = 0; break;
+            }
+            reasonPixel[3] = 255;
+
+            std::array<float, 4> values{};
+            for (size_t channel = 0; channel < values.size(); ++channel) {
+                const float raw = HalfToFloat(metricHalf[channel]);
+                values[channel] = std::isfinite(raw)
+                    ? std::clamp(raw, 0.0f, 1.0f) : 0.0f;
+                confidenceSums[channel] += values[channel];
+            }
+            auto* confidencePixel = confidencePixels.data() + pixelOffset;
+            confidencePixel[0] = static_cast<uint8_t>(values[2] * 255.0f + 0.5f); // B: photo
+            confidencePixel[1] = static_cast<uint8_t>(values[1] * 255.0f + 0.5f); // G: FB
+            confidencePixel[2] = static_cast<uint8_t>(values[0] * 255.0f + 0.5f); // R: flow
+            confidencePixel[3] = static_cast<uint8_t>(values[3] * 255.0f + 0.5f); // A: combined
+            const size_t reasonIndex = std::min<size_t>(reason, reasonCounts.size() - 1);
+            ++reasonCounts[reasonIndex];
+        }
+    }
+    context->Unmap(metricsStaging.Get(), 0);
+    context->Unmap(maskStaging.Get(), 0);
+
+    static const std::array<const char*, 4> maskNames = {
+        "flow_valid.bmp", "consistency_valid.bmp",
+        "photometric_valid.bmp", "warp_used.bmp"
+    };
+    bool saved = true;
+    for (size_t i = 0; i < maskNames.size(); ++i) {
+        saved = WriteBmp32(directory / (filePrefix + maskNames[i]), width, height,
+                           masks[i]) && saved;
+    }
+    saved = WriteBmp32(directory / (filePrefix + "fallback_reason.bmp"),
+                       width, height, reasonPixels) && saved;
+    saved = WriteBmp32(directory / (filePrefix + "decision_confidence.bmp"),
+                       width, height, confidencePixels) && saved;
+
+    std::ofstream summary(directory / (filePrefix + "fallback_summary.csv"),
+                          std::ios::trunc);
+    if (!summary) return false;
+    static const std::array<const char*, 5> reasonNames = {
+        "warp_used", "flow_confidence_below_0.12",
+        "bidirectional_gate_below_0.12", "combined_prediction_below_0.20",
+        "extrapolation_prediction_rejected"
+    };
+    summary << "sample_t," << std::fixed << std::setprecision(6) << sampleT << "\n"
+            << "reason_code,reason,pixel_count,share_percent\n";
+    for (size_t reason = 0; reason < reasonCounts.size(); ++reason) {
+        const double share = pixelCount ?
+            (100.0 * double(reasonCounts[reason]) / double(pixelCount)) : 0.0;
+        summary << reason << ',' << reasonNames[reason] << ',' << reasonCounts[reason]
+                << ',' << std::setprecision(4) << share << '\n';
+    }
+    summary << "\nmetric,mean\n"
+            << "flow_confidence," << std::setprecision(6)
+            << confidenceSums[0] / double(pixelCount) << '\n'
+            << "forward_backward_confidence," << confidenceSums[1] / double(pixelCount) << '\n'
+            << "photometric_confidence," << confidenceSums[2] / double(pixelCount) << '\n'
+            << "combined_prediction_confidence," << confidenceSums[3] / double(pixelCount) << '\n';
+    return saved && summary.good();
+}
+
 
 } // namespace
 
@@ -991,6 +1199,10 @@ bool FrameGen::DumpDiagnosticSegment(const std::wstring& directory,
         std::filesystem::create_directories(outputDirectory);
     } catch (const std::exception& e) {
         LOGW("Frame diagnostics: cannot create output directory: %s", e.what());
+        return false;
+    }
+    if (!EnsureDiagnosticResources()) {
+        LOGW("Frame diagnostics: failed to allocate decision-map resources");
         return false;
     }
 
@@ -1012,6 +1224,17 @@ bool FrameGen::DumpDiagnosticSegment(const std::wstring& directory,
                 ? flow::PyramidSearchRangePixels(coarseR_, refineR_, kPyramidLevels)
                 : float(coarseR_ * 4 + (useRefine_ ? refineR_ * 2 : 0))) << '\n'
          << "flow_clamp_px=" << FlowClampPx() << '\n'
+         << "artifact_suppression=" << artifactSuppression_ << '\n'
+         << "flow_confidence_threshold=0.12\n"
+         << "bidirectional_confidence_threshold=0.12\n"
+         << "combined_prediction_confidence_threshold=0.20\n"
+         << "forward_backward_tolerance_px=max(2.5,flow_magnitude_px*0.20)\n"
+         << "photometric_scale=max(tau*2.0,0.045)\n"
+         << "photometric_tau=" << tau_ << '\n'
+         << "occlusion_strength=" << kOcc_ << '\n'
+         << "coarse_search_radius=" << coarseR_ << '\n'
+         << "refine_search_radius=" << refineR_ << '\n'
+         << "refinement_enabled=" << (useRefine_ ? "yes" : "no") << '\n'
          << "factor=" << safeFactor << '\n'
          << "include_generated_endpoint=" << (includeGeneratedEndpoint ? "yes" : "no") << '\n'
          << "estimator=" << (usePyramidFlow_ ? "coarse-to-fine" : "single-scale") << '\n'
@@ -1021,6 +1244,9 @@ bool FrameGen::DumpDiagnosticSegment(const std::wstring& directory,
          << "flow_channels=R:dx_px,G:dy_px,B:final_confidence,A:SAD (RGBA16_FLOAT)\n"
          << "confidence_components=R:uniqueness,G:texture,B:match,A:prior_confidence (RGBA16_FLOAT)\n"
          << "confidence_policy=fine_match_times_lerp(0.65,1.0,prior_confidence)\n"
+         << "decision_masks=R:flow_valid,G:bidirectional_gate_valid,B:combined_photometric_gate_valid,A:fallback_reason_code\n"
+         << "decision_metrics=R:flow_confidence,G:forward_backward_consistency,B:photometric_confidence,A:combined_prediction_confidence\n"
+         << "fallback_reason_codes=0:warp_used,1:flow_confidence,2:bidirectional_gate,3:combined_prediction_confidence,4:extrapolation_prediction_rejected\n"
          << "source_capture_A_qpc_seconds=" << std::setprecision(9) << sourceCaptureA << '\n'
          << "source_capture_B_qpc_seconds=" << sourceCaptureB << '\n'
          << "source_interval_ms=" << (sourceCaptureB - sourceCaptureA) * 1000.0 << '\n'
@@ -1035,18 +1261,23 @@ bool FrameGen::DumpDiagnosticSegment(const std::wstring& directory,
         return false;
     }
     metadata << "kind,slot,t,source_capture_qpc_seconds,playout_qpc_seconds,"
-                "diagnostic_render_start_qpc_seconds,diagnostic_render_end_qpc_seconds,file\n"
+                "diagnostic_render_start_qpc_seconds,diagnostic_render_end_qpc_seconds,file,decision_maps\n"
              << std::fixed << std::setprecision(9);
     metadata << "source_A,0,0.000000000," << sourceCaptureA << ',' << playoutPtsA
-             << ",,,source_A.bmp\n";
+             << ",,,source_A.bmp,\n";
     metadata << "source_B," << safeFactor << ",1.000000000," << sourceCaptureB << ','
-             << playoutPtsB << ",,,source_B.bmp\n";
+             << playoutPtsB << ",,,source_B.bmp,\n";
 
     const int lastSlot = includeGeneratedEndpoint ? safeFactor : safeFactor - 1;
+    const int diagnosticSlot = std::clamp(
+        static_cast<int>(std::floor(double(safeFactor) * 0.5 + 0.5)), 1, lastSlot);
+    const double decisionSampleT = double(diagnosticSlot) / double(safeFactor);
+    info << "decision_map_sample_t=" << decisionSampleT << '\n';
     for (int slot = 1; slot <= lastSlot; ++slot) {
         const double t = double(slot) / double(safeFactor);
         const double diagnosticRenderStart = Timer::Now();
-        if (!GenerateInto(t, outUav_.Get())) {
+        const bool captureDecisionMaps = (slot == diagnosticSlot);
+        if (!GenerateInto(t, outUav_.Get(), captureDecisionMaps)) {
             LOGW("Frame diagnostics: GenerateInto failed at slot %d/%d", slot, safeFactor);
             ok = false;
             continue;
@@ -1066,9 +1297,24 @@ bool FrameGen::DumpDiagnosticSegment(const std::wstring& directory,
             (sourceCaptureB - sourceCaptureA) * t;
         const double playoutQpc = playoutPtsA + (playoutPtsB - playoutPtsA) * t;
         const char* kind = slot == safeFactor ? "generated_endpoint" : "generated_intermediate";
+        const std::string decisionPrefix = captureDecisionMaps
+            ? ([&]() {
+                std::ostringstream prefix;
+                prefix << "t_" << std::fixed << std::setprecision(3) << t << '_';
+                return prefix.str();
+              })()
+            : std::string{};
+        if (captureDecisionMaps && !SaveWarpDecisionVisualizations(
+                dev_->Dev(), dev_->Ctx(), diagnosticMask_.Get(), diagnosticMetrics_.Get(),
+                w_, h_, outputDirectory, decisionPrefix, t)) {
+            LOGW("Frame diagnostics: failed to export warp decision maps at t=%.3f", t);
+            ok = false;
+        }
         metadata << kind << ',' << slot << ',' << t << ',' << sourceQpc << ','
                  << playoutQpc << ',' << diagnosticRenderStart << ','
-                 << diagnosticRenderEnd << ',' << file << '\n';
+                 << diagnosticRenderEnd << ',' << file << ','
+                 << (captureDecisionMaps ? decisionPrefix + "fallback_summary.csv" : "")
+                 << '\n';
     }
 
     bool flowOk = SaveFlowVisualizations(
@@ -1087,7 +1333,8 @@ bool FrameGen::DumpDiagnosticSegment(const std::wstring& directory,
     return ok && flowOk && metadata.good() && info.good();
 }
 
-bool FrameGen::GenerateInto(double t, ID3D11UnorderedAccessView* destinationUav) {
+bool FrameGen::GenerateInto(double t, ID3D11UnorderedAccessView* destinationUav,
+                            bool captureDecisionDiagnostics) {
     if (!Ready() || !destinationUav) return false;
 
     const int timingSlot = BeginGpuTimer(blendTimers_, blendGpuMs_);
@@ -1102,21 +1349,27 @@ bool FrameGen::GenerateInto(double t, ID3D11UnorderedAccessView* destinationUav)
     p.artifactSuppression = artifactSuppression_;
     p.gridStep = gridStep_;
     p.searchR = useBidirectionalFlow_ && hasReverseFlow_ ? 1 : 0;
+    p.diagnosticEnabled = captureDecisionDiagnostics ? 1u : 0u;
     UploadCb(ctx, cb_.Get(), p);
 
     ID3D11ShaderResourceView* srvs[4] = {
         a_.rgbaSrv.Get(), b_.rgbaSrv.Get(), flowForwardSrv_.Get(), flowBSrv_.Get()
     };
-    ID3D11UnorderedAccessView* nullUav = nullptr;
+    ID3D11UnorderedAccessView* uavs[3] = {
+        destinationUav,
+        captureDecisionDiagnostics ? diagnosticMaskUav_.Get() : nullptr,
+        captureDecisionDiagnostics ? diagnosticMetricsUav_.Get() : nullptr
+    };
     ID3D11SamplerState* sams[2] = { samPoint_.Get(), samLinear_.Get() };
 
     ctx->CSSetConstantBuffers(0, 1, cb_.GetAddressOf());
     ctx->CSSetShaderResources(0, 4, srvs);
     ctx->CSSetSamplers(0, 2, sams);
-    ctx->CSSetUnorderedAccessViews(0, 1, &destinationUav, nullptr);
+    ctx->CSSetUnorderedAccessViews(0, 3, uavs, nullptr);
     ctx->CSSetShader(blend_.Get(), nullptr, 0);
     ctx->Dispatch((w_ + 7) / 8, (h_ + 7) / 8, 1);
-    ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+    ID3D11UnorderedAccessView* nullUavs[3] = {};
+    ctx->CSSetUnorderedAccessViews(0, 3, nullUavs, nullptr);
     ID3D11ShaderResourceView* nullSrv[4] = {};
     ctx->CSSetShaderResources(0, 4, nullSrv);
     ctx->CSSetShader(nullptr, nullptr, 0);
@@ -1139,7 +1392,10 @@ void FrameGen::Shutdown() {
     flowConfidenceDetails_.Reset();
     flowForwardConfidenceDetails_.Reset();
     flowConfidenceDetailsUav_.Reset();
-    out_.Reset(); outUav_.Reset(); cb_.Reset(); samPoint_.Reset(); samLinear_.Reset();
+    out_.Reset(); outUav_.Reset();
+    diagnosticMask_.Reset(); diagnosticMetrics_.Reset();
+    diagnosticMaskUav_.Reset(); diagnosticMetricsUav_.Reset();
+    cb_.Reset(); samPoint_.Reset(); samLinear_.Reset();
     flowTimers_ = {};
     blendTimers_ = {};
     flowShaderVariantSet_ = false;

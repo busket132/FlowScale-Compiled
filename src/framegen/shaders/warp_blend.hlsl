@@ -1,7 +1,6 @@
 // Confidence-aware bidirectional warp with a cheap fallback path.
-// Hot/high-confidence pixels use only two warped colour samples. Low-confidence
-// pixels fall back to exact integer loads at the original positions, avoiding
-// the previous 6-7 bilinear texture samples per output pixel.
+// Diagnostic UAVs are written only for the one-shot frame diagnostic capture;
+// the normal generation path performs no diagnostic surface writes.
 Texture2D<float4> texPrev : register(t0);
 Texture2D<float4> texCur  : register(t1);
 Texture2D<float4> flowTex : register(t2); // current -> previous
@@ -9,6 +8,8 @@ Texture2D<float4> reverseFlowTex : register(t3); // previous -> current
 SamplerState samPoint     : register(s0);
 SamplerState samLinear    : register(s1);
 RWTexture2D<float4> dst   : register(u0);
+RWTexture2D<float4> diagnosticMasks : register(u1);  // R:flow, G:FB, B:photo gate, A:fallback reason
+RWTexture2D<float4> diagnosticMetrics : register(u2); // R:flow conf, G:FB conf, B:photo conf, A:combined conf
 
 cbuffer FgParams : register(b0)
 {
@@ -22,6 +23,30 @@ cbuffer FgParams : register(b0)
     int refineR;
     int gridStep;
     float artifactSuppression;
+    uint diagnosticEnabled;
+    uint3 diagnosticPadding;
+}
+
+static const float kFlowConfidenceThreshold = 0.12;
+static const float kBidirectionalConfidenceThreshold = 0.12;
+static const float kPredictionConfidenceThreshold = 0.20;
+
+// Reason codes: 0=warp used, 1=flow confidence, 2=bidirectional gate,
+// 3=photometric/combined prediction gate, 4=extrapolation prediction rejected.
+void StoreDiagnostic(uint2 pixel, float flowConfidence, float consistencyConfidence,
+                     float photoConfidence, float predictionConfidence,
+                     bool flowValid, bool consistencyValid, bool photoValid,
+                     uint fallbackReason)
+{
+    if (diagnosticEnabled == 0) return;
+    diagnosticMasks[pixel] = float4(flowValid ? 1.0 : 0.0,
+                                    consistencyValid ? 1.0 : 0.0,
+                                    photoValid ? 1.0 : 0.0,
+                                    float(fallbackReason) * (1.0 / 255.0));
+    diagnosticMetrics[pixel] = float4(saturate(flowConfidence),
+                                      saturate(consistencyConfidence),
+                                      saturate(photoConfidence),
+                                      saturate(predictionConfidence));
 }
 
 float Luma(float3 c)
@@ -51,10 +76,18 @@ void main(uint3 dt : SV_DispatchThreadID)
 
     const float4 flowData = flowTex.SampleLevel(samLinear, uv, 0);
     const float flowConfidence = saturate(flowData.z);
+    const bool flowValid = flowConfidence >= kFlowConfidenceThreshold;
+    bool consistencyValid = (useBidirectionalFlow == 0);
+    bool photoValid = false;
+    float consistencyConfidence = (useBidirectionalFlow == 0) ? 1.0 : 0.0;
+    float photoConfidence = 0.0;
+    float predictionConfidence = 0.0;
 
     // Flat/ambiguous blocks do not need warped samples at all.
-    if (flowConfidence < 0.12)
+    if (!flowValid)
     {
+        StoreDiagnostic(pixel, flowConfidence, consistencyConfidence, photoConfidence,
+                        predictionConfidence, false, false, false, 1);
         dst[pixel] = float4(max(TemporalFallback(pixel, t), 0.0), 1.0);
         return;
     }
@@ -74,10 +107,14 @@ void main(uint3 dt : SV_DispatchThreadID)
         const float3 currentHere = texCur.Load(int3(pixel, 0)).rgb;
         if (predictionWeight <= 0.001)
         {
+            StoreDiagnostic(pixel, flowConfidence, consistencyConfidence, 0.0,
+                            predictionWeight, true, consistencyValid, false, 4);
             dst[pixel] = float4(max(currentHere, 0.0), 1.0);
             return;
         }
         const float3 cCur = texCur.SampleLevel(samLinear, uvCur, 0).rgb;
+        StoreDiagnostic(pixel, flowConfidence, consistencyConfidence, 0.0,
+                        predictionWeight, true, consistencyValid, false, 0);
         dst[pixel] = float4(max(lerp(currentHere, cCur, predictionWeight), 0.0), 1.0);
         return;
     }
@@ -89,13 +126,18 @@ void main(uint3 dt : SV_DispatchThreadID)
         const float4 reverseData = reverseFlowTex.SampleLevel(samLinear, rawUvPrev, 0);
         const float consistencyError = length(rawFlow + reverseData.xy);
         const float consistencyTolerance = max(2.5, length(rawFlow) * 0.20);
-        const float consistencyConfidence = 1.0 - smoothstep(
+        consistencyConfidence = 1.0 - smoothstep(
             consistencyTolerance * 0.5, consistencyTolerance * 1.5, consistencyError);
         const float reverseMatchConfidence = sqrt(flowConfidence * saturate(reverseData.z));
         motionConfidence = reverseMatchConfidence * consistencyConfidence;
+        consistencyValid = reverseData.z >= kFlowConfidenceThreshold &&
+                           consistencyConfidence >= kBidirectionalConfidenceThreshold &&
+                           motionConfidence >= kBidirectionalConfidenceThreshold;
 
-        if (motionConfidence < 0.12)
+        if (!consistencyValid)
         {
+            StoreDiagnostic(pixel, flowConfidence, consistencyConfidence, 0.0,
+                            motionConfidence, true, false, false, 2);
             dst[pixel] = float4(max(TemporalFallback(pixel, t), 0.0), 1.0);
             return;
         }
@@ -110,15 +152,19 @@ void main(uint3 dt : SV_DispatchThreadID)
     // Higher artifact suppression rejects photometrically inconsistent warps
     // more aggressively. Keep the multiplier explicit to make the direction clear.
     const float occScale = lerp(0.85, 1.35, saturate((kOcc - 8.0) / 12.0));
-    const float photoConfidence = exp(-abs(Luma(cPrev) - Luma(cCur)) * occScale /
-                                      photoScale);
-    const float predictionConfidence = motionConfidence * photoConfidence;
+    photoConfidence = exp(-abs(Luma(cPrev) - Luma(cCur)) * occScale / photoScale);
+    predictionConfidence = motionConfidence * photoConfidence;
+    photoValid = predictionConfidence >= kPredictionConfidenceThreshold;
 
-    if (predictionConfidence < 0.20)
+    if (!photoValid)
     {
+        StoreDiagnostic(pixel, flowConfidence, consistencyConfidence, photoConfidence,
+                        predictionConfidence, true, consistencyValid, false, 3);
         dst[pixel] = float4(max(TemporalFallback(pixel, t), 0.0), 1.0);
         return;
     }
 
+    StoreDiagnostic(pixel, flowConfidence, consistencyConfidence, photoConfidence,
+                    predictionConfidence, true, consistencyValid, true, 0);
     dst[pixel] = float4(max(lerp(cPrev, cCur, t), 0.0), 1.0);
 }

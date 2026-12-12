@@ -34,8 +34,10 @@ struct FgCb {
     int32_t  refineR;
     int32_t  gridStep;
     float    artifactSuppression;
+    uint32_t diagnosticEnabled;
+    uint32_t padding[3];
 };
-static_assert(sizeof(FgCb) == 48, "cbuffer layout drift");
+static_assert(sizeof(FgCb) == 64, "cbuffer layout drift");
 
 inline void UploadCb(ID3D11DeviceContext* ctx, ID3D11Buffer* cb, const FgCb& v) {
     D3D11_MAPPED_SUBRESOURCE m{};
@@ -67,7 +69,8 @@ public:
     // Generate directly into a caller-owned playout slot. This avoids an
     // additional full-frame CopyResource after every interpolation dispatch.
     // The caller must provide an RGBA8 UAV with the source frame dimensions.
-    bool GenerateInto(double t, ID3D11UnorderedAccessView* destinationUav);
+    bool GenerateInto(double t, ID3D11UnorderedAccessView* destinationUav,
+                      bool captureDecisionDiagnostics = false);
 
     // Diagnostic-only GPU readback: writes source A/B, every interpolation
     // sample (plus generated endpoint when requested), flow visualization,
@@ -128,6 +131,7 @@ private:
     void BuildFlowResources();
     bool LoadFlowShaders(bool optimized);
     void RecomputeFlow();                   // coarse (+ refine) after each real frame
+    bool EnsureDiagnosticResources();
     struct GpuTimerSlot {
         CPtr<ID3D11Query> disjoint, begin, end;
         bool pending = false;
@@ -172,6 +176,10 @@ private:
     CPtr<ID3D11UnorderedAccessView> flowConfidenceDetailsUav_;
     CPtr<ID3D11Texture2D> out_;
     CPtr<ID3D11UnorderedAccessView> outUav_;
+    // Allocated once, written only during the one-shot diagnostic export.
+    // u1 stores binary decision masks + fallback reason; u2 stores raw confidences.
+    CPtr<ID3D11Texture2D> diagnosticMask_, diagnosticMetrics_;
+    CPtr<ID3D11UnorderedAccessView> diagnosticMaskUav_, diagnosticMetricsUav_;
     CPtr<ID3D11Buffer> cb_;
     CPtr<ID3D11SamplerState> samPoint_, samLinear_;
 
