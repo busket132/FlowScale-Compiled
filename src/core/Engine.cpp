@@ -272,6 +272,8 @@ void Engine::PresentLoop(std::stop_token st) {
     FgMode activeFgMode = initialSettings.fgMode;
     bool activeGeneratedOnlyOutput =
         initialSettings.generatedOnlyOutput && initialSettings.fgMode != FgMode::Off;
+    bool activeCaptureDiagnostics = initialSettings.captureDiagnostics;
+    bool diagnosticSegmentDumped = false;
     bool fgReadyLogged = false;
     bool firstGeneratedLogged = false;
     bool startupQueued = false;
@@ -421,6 +423,12 @@ void Engine::PresentLoop(std::stop_token st) {
 
         while (!st.stop_requested()) {
             const Settings s = CurrentSettings();
+            if (s.captureDiagnostics != activeCaptureDiagnostics) {
+                activeCaptureDiagnostics = s.captureDiagnostics;
+                diagnosticSegmentDumped = false;
+                LOGI("Frame diagnostics %s; next valid source pair will be captured",
+                     activeCaptureDiagnostics ? "enabled" : "disabled");
+            }
             const bool effectiveVSync =
                 s.presentMode == PresentMode::VSync ||
                 (s.presentMode == PresentMode::ImmediateTearing &&
@@ -452,6 +460,7 @@ void Engine::PresentLoop(std::stop_token st) {
                 havePlayoutDelayEstimate = false;
                 activeFgMode = s.fgMode;
                 activeGeneratedOnlyOutput = requestedGeneratedOnlyOutput;
+                diagnosticSegmentDumped = false;
                 LOGI("FG/output policy changed; playout/history flushed (generated-only=%s)",
                      activeGeneratedOnlyOutput ? "yes" : "no");
             }
@@ -642,6 +651,22 @@ void Engine::PresentLoop(std::stop_token st) {
                             startPts, endpointPts, outputFactor)
                         : FramePacingScheduler::BuildSegment(
                             startPts, endpointPts, outputFactor);
+                    if (activeCaptureDiagnostics && !diagnosticSegmentDumped &&
+                        frameGenReady && schedule.count > 0) {
+                        const std::wstring diagnosticDirectory = AppDataDir() +
+                            L"\\diagnostics\\activation_" +
+                            std::to_wstring(currentActivationId_) + L"\\segment_0001";
+                        const bool dumped = frameGen_.DumpDiagnosticSegment(
+                            diagnosticDirectory, previousSourceTime, captureTime,
+                            startPts, endpointPts, outputFactor, generatedOnlyOutput);
+                        diagnosticSegmentDumped = true;
+                        if (dumped) {
+                            LOGI("Frame diagnostics saved: %ls (source pair + generated samples + flow/confidence maps)",
+                                 diagnosticDirectory.c_str());
+                        } else {
+                            LOGW("Frame diagnostics capture failed; see preceding warnings");
+                        }
+                    }
                     for (size_t i = 0; i < schedule.count; ++i) {
                         const ScheduledFrame& scheduled = schedule.frames[i];
                         if (scheduled.generated) {

@@ -1,9 +1,18 @@
 #include "framegen/FrameGen.h"
 #include "util/Common.h"
 #include "util/Log.h"
+#include "util/Timer.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <limits>
+#include <sstream>
 #include <utility>
+#include <vector>
 
 namespace fs {
 
@@ -606,6 +615,353 @@ ID3D11Texture2D* FrameGen::Generate(double t) {
     if (!GenerateInto(t, outUav_.Get())) return nullptr;
     hasOutput_ = true;
     return out_.Get();
+}
+
+namespace {
+
+#pragma pack(push, 1)
+struct BmpFileHeader {
+    uint16_t signature = 0x4D42;
+    uint32_t fileSize = 0;
+    uint16_t reserved1 = 0;
+    uint16_t reserved2 = 0;
+    uint32_t pixelOffset = 54;
+};
+struct BmpInfoHeader {
+    uint32_t headerSize = 40;
+    int32_t width = 0;
+    int32_t height = 0; // negative means top-down rows
+    uint16_t planes = 1;
+    uint16_t bitsPerPixel = 32;
+    uint32_t compression = 0;
+    uint32_t imageSize = 0;
+    int32_t xPixelsPerMeter = 0;
+    int32_t yPixelsPerMeter = 0;
+    uint32_t colorsUsed = 0;
+    uint32_t importantColors = 0;
+};
+#pragma pack(pop)
+static_assert(sizeof(BmpFileHeader) == 14, "BMP file header layout drift");
+static_assert(sizeof(BmpInfoHeader) == 40, "BMP info header layout drift");
+
+bool WriteBmp32(const std::filesystem::path& path, uint32_t width, uint32_t height,
+                const std::vector<uint8_t>& bgra) {
+    const uint64_t imageBytes = uint64_t(width) * uint64_t(height) * 4ull;
+    if (!width || !height || imageBytes != bgra.size() ||
+        imageBytes > uint64_t(std::numeric_limits<uint32_t>::max() - 54u) ||
+        width > uint32_t(std::numeric_limits<int32_t>::max()) ||
+        height > uint32_t(std::numeric_limits<int32_t>::max())) return false;
+
+    BmpFileHeader file{};
+    file.fileSize = static_cast<uint32_t>(54ull + imageBytes);
+    BmpInfoHeader info{};
+    info.width = static_cast<int32_t>(width);
+    info.height = -static_cast<int32_t>(height);
+    info.imageSize = static_cast<uint32_t>(imageBytes);
+
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(reinterpret_cast<const char*>(&file), sizeof(file));
+    out.write(reinterpret_cast<const char*>(&info), sizeof(info));
+    out.write(reinterpret_cast<const char*>(bgra.data()),
+              static_cast<std::streamsize>(bgra.size()));
+    return out.good();
+}
+
+bool SaveTextureBmp(ID3D11Device* device, ID3D11DeviceContext* context,
+                    ID3D11Texture2D* source, const std::filesystem::path& path) {
+    if (!device || !context || !source) return false;
+    D3D11_TEXTURE2D_DESC desc{};
+    source->GetDesc(&desc);
+    const bool bgraSource = desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM;
+    const bool rgbaSource = desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM;
+    if (!bgraSource && !rgbaSource) return false;
+
+    D3D11_TEXTURE2D_DESC stagingDesc = desc;
+    stagingDesc.Usage = D3D11_USAGE_STAGING;
+    stagingDesc.BindFlags = 0;
+    stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    stagingDesc.MiscFlags = 0;
+    CPtr<ID3D11Texture2D> staging;
+    if (FAILED(device->CreateTexture2D(&stagingDesc, nullptr, staging.GetAddressOf())))
+        return false;
+
+    context->CopyResource(staging.Get(), source);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+        return false;
+
+    const uint64_t byteCount = uint64_t(desc.Width) * uint64_t(desc.Height) * 4ull;
+    if (byteCount > uint64_t(std::numeric_limits<size_t>::max())) {
+        context->Unmap(staging.Get(), 0);
+        return false;
+    }
+    std::vector<uint8_t> pixels(static_cast<size_t>(byteCount));
+    for (uint32_t y = 0; y < desc.Height; ++y) {
+        const auto* srcRow = static_cast<const uint8_t*>(mapped.pData) +
+                             size_t(y) * static_cast<size_t>(mapped.RowPitch);
+        auto* dstRow = pixels.data() + size_t(y) * size_t(desc.Width) * 4u;
+        if (bgraSource) {
+            std::memcpy(dstRow, srcRow, size_t(desc.Width) * 4u);
+        } else {
+            for (uint32_t x = 0; x < desc.Width; ++x) {
+                dstRow[size_t(x) * 4u + 0u] = srcRow[size_t(x) * 4u + 2u];
+                dstRow[size_t(x) * 4u + 1u] = srcRow[size_t(x) * 4u + 1u];
+                dstRow[size_t(x) * 4u + 2u] = srcRow[size_t(x) * 4u + 0u];
+                dstRow[size_t(x) * 4u + 3u] = srcRow[size_t(x) * 4u + 3u];
+            }
+        }
+    }
+    context->Unmap(staging.Get(), 0);
+    return WriteBmp32(path, desc.Width, desc.Height, pixels);
+}
+
+float HalfToFloat(uint16_t half) {
+    const uint32_t sign = uint32_t(half & 0x8000u) << 16;
+    uint32_t exponent = (half >> 10) & 0x1Fu;
+    uint32_t mantissa = half & 0x03FFu;
+    uint32_t bits = 0;
+    if (exponent == 0) {
+        if (mantissa == 0) {
+            bits = sign;
+        } else {
+            int shift = 0;
+            while ((mantissa & 0x0400u) == 0) { mantissa <<= 1; ++shift; }
+            mantissa &= 0x03FFu;
+            const uint32_t adjustedExponent = uint32_t(127 - 15 - shift + 1);
+            bits = sign | (adjustedExponent << 23) | (mantissa << 13);
+        }
+    } else if (exponent == 0x1Fu) {
+        bits = sign | 0x7F800000u | (mantissa << 13);
+    } else {
+        exponent = exponent + uint32_t(127 - 15);
+        bits = sign | (exponent << 23) | (mantissa << 13);
+    }
+    float value = 0.0f;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+void HsvToBgra(float hue, float saturation, float value, uint8_t* pixel) {
+    const float h = (hue - std::floor(hue)) * 6.0f;
+    const int sector = static_cast<int>(std::floor(h));
+    const float f = h - float(sector);
+    const float p = value * (1.0f - saturation);
+    const float q = value * (1.0f - saturation * f);
+    const float t = value * (1.0f - saturation * (1.0f - f));
+    float r = value, g = t, b = p;
+    switch (sector % 6) {
+    case 0: r = value; g = t; b = p; break;
+    case 1: r = q; g = value; b = p; break;
+    case 2: r = p; g = value; b = t; break;
+    case 3: r = p; g = q; b = value; break;
+    case 4: r = t; g = p; b = value; break;
+    default: r = value; g = p; b = q; break;
+    }
+    pixel[0] = static_cast<uint8_t>(std::clamp(b, 0.0f, 1.0f) * 255.0f + 0.5f);
+    pixel[1] = static_cast<uint8_t>(std::clamp(g, 0.0f, 1.0f) * 255.0f + 0.5f);
+    pixel[2] = static_cast<uint8_t>(std::clamp(r, 0.0f, 1.0f) * 255.0f + 0.5f);
+    pixel[3] = 255;
+}
+
+bool SaveFlowVisualizations(ID3D11Device* device, ID3D11DeviceContext* context,
+                            ID3D11Texture2D* flowTexture, uint32_t sourceWidth,
+                            uint32_t sourceHeight, uint32_t gridWidth,
+                            uint32_t gridHeight, uint32_t gridStep,
+                            const std::filesystem::path& directory) {
+    if (!device || !context || !flowTexture || !gridWidth || !gridHeight || !gridStep)
+        return false;
+    D3D11_TEXTURE2D_DESC desc{};
+    flowTexture->GetDesc(&desc);
+    if (desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT ||
+        desc.Width != gridWidth || desc.Height != gridHeight) return false;
+
+    D3D11_TEXTURE2D_DESC stagingDesc = desc;
+    stagingDesc.Usage = D3D11_USAGE_STAGING;
+    stagingDesc.BindFlags = 0;
+    stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    stagingDesc.MiscFlags = 0;
+    CPtr<ID3D11Texture2D> staging;
+    if (FAILED(device->CreateTexture2D(&stagingDesc, nullptr, staging.GetAddressOf())))
+        return false;
+    context->CopyResource(staging.Get(), flowTexture);
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+        return false;
+
+    const size_t count = size_t(gridWidth) * size_t(gridHeight);
+    std::vector<float> dx(count), dy(count), confidence(count), sad(count);
+    float maxMagnitude = 0.0f;
+    for (uint32_t y = 0; y < gridHeight; ++y) {
+        const auto* row = static_cast<const uint8_t*>(mapped.pData) +
+                          size_t(y) * static_cast<size_t>(mapped.RowPitch);
+        for (uint32_t x = 0; x < gridWidth; ++x) {
+            const auto* values = reinterpret_cast<const uint16_t*>(row + size_t(x) * 8u);
+            const size_t index = size_t(y) * size_t(gridWidth) + size_t(x);
+            const float flowX = HalfToFloat(values[0]);
+            const float flowY = HalfToFloat(values[1]);
+            const float flowConfidence = HalfToFloat(values[2]);
+            const float flowSad = HalfToFloat(values[3]);
+            dx[index] = std::isfinite(flowX) ? flowX : 0.0f;
+            dy[index] = std::isfinite(flowY) ? flowY : 0.0f;
+            confidence[index] = std::isfinite(flowConfidence)
+                ? std::clamp(flowConfidence, 0.0f, 1.0f) : 0.0f;
+            sad[index] = std::isfinite(flowSad) ? flowSad : 0.0f;
+            const float magnitude = std::sqrt(dx[index] * dx[index] + dy[index] * dy[index]);
+            if (std::isfinite(magnitude)) maxMagnitude = std::max(maxMagnitude, magnitude);
+        }
+    }
+    context->Unmap(staging.Get(), 0);
+
+    std::ofstream flowCsv(directory / L"flow_vectors.csv", std::ios::trunc);
+    if (!flowCsv) return false;
+    flowCsv << "grid_x,grid_y,dx_source_px,dy_source_px,confidence,sad\n"
+            << std::fixed << std::setprecision(6);
+    for (uint32_t y = 0; y < gridHeight; ++y) {
+        for (uint32_t x = 0; x < gridWidth; ++x) {
+            const size_t index = size_t(y) * size_t(gridWidth) + size_t(x);
+            flowCsv << x << ',' << y << ',' << dx[index] << ',' << dy[index] << ','
+                    << confidence[index] << ',' << sad[index] << '\n';
+        }
+    }
+    if (!flowCsv.good()) return false;
+
+    const uint64_t outputBytes = uint64_t(sourceWidth) * uint64_t(sourceHeight) * 4ull;
+    if (!sourceWidth || !sourceHeight || outputBytes > uint64_t(std::numeric_limits<size_t>::max()))
+        return false;
+    std::vector<uint8_t> vectorPixels(static_cast<size_t>(outputBytes));
+    std::vector<uint8_t> confidencePixels(static_cast<size_t>(outputBytes));
+    const float magnitudeScale = std::max(8.0f, maxMagnitude * 0.85f);
+
+    for (uint32_t y = 0; y < sourceHeight; ++y) {
+        const uint32_t gy = std::min(y / gridStep, gridHeight - 1u);
+        for (uint32_t x = 0; x < sourceWidth; ++x) {
+            const uint32_t gx = std::min(x / gridStep, gridWidth - 1u);
+            const size_t flowIndex = size_t(gy) * size_t(gridWidth) + size_t(gx);
+            const size_t pixelIndex = (size_t(y) * size_t(sourceWidth) + size_t(x)) * 4u;
+            const float magnitude = std::sqrt(dx[flowIndex] * dx[flowIndex] +
+                                              dy[flowIndex] * dy[flowIndex]);
+            const float angle = std::atan2(dy[flowIndex], dx[flowIndex]);
+            const float hue = (angle + 3.14159265358979323846f) /
+                              6.28318530717958647692f;
+            const float value = magnitude < 0.05f ? 0.10f :
+                0.18f + 0.82f * std::clamp(magnitude / magnitudeScale, 0.0f, 1.0f);
+            HsvToBgra(hue, 0.92f, value, vectorPixels.data() + pixelIndex);
+
+            const float c = confidence[flowIndex];
+            const float red = c < 0.5f ? 1.0f : (1.0f - c) * 2.0f;
+            const float green = c < 0.5f ? c * 2.0f : 1.0f;
+            auto* confidencePixel = confidencePixels.data() + pixelIndex;
+            confidencePixel[0] = 20;
+            confidencePixel[1] = static_cast<uint8_t>(green * 255.0f + 0.5f);
+            confidencePixel[2] = static_cast<uint8_t>(red * 255.0f + 0.5f);
+            confidencePixel[3] = 255;
+        }
+    }
+
+    return WriteBmp32(directory / L"flow_vectors.bmp", sourceWidth, sourceHeight, vectorPixels) &&
+           WriteBmp32(directory / L"flow_confidence.bmp", sourceWidth, sourceHeight,
+                      confidencePixels);
+}
+
+
+} // namespace
+
+bool FrameGen::DumpDiagnosticSegment(const std::wstring& directory,
+                                     double sourceCaptureA, double sourceCaptureB,
+                                     double playoutPtsA, double playoutPtsB,
+                                     int factor, bool includeGeneratedEndpoint) {
+    if (!Ready() || !dev_ || !dev_->Dev() || !dev_->Ctx() || !out_ || !outUav_) {
+        LOGW("Frame diagnostics skipped: FrameGen is not ready");
+        return false;
+    }
+    const int safeFactor = std::clamp(factor, 2, 5);
+    std::filesystem::path outputDirectory(directory);
+    try {
+        std::filesystem::create_directories(outputDirectory);
+    } catch (const std::exception& e) {
+        LOGW("Frame diagnostics: cannot create output directory: %s", e.what());
+        return false;
+    }
+
+    const std::filesystem::path sourceAPath = outputDirectory / L"source_A.bmp";
+    const std::filesystem::path sourceBPath = outputDirectory / L"source_B.bmp";
+    bool ok = SaveTextureBmp(dev_->Dev(), dev_->Ctx(), a_.rgba.Get(), sourceAPath);
+    ok = SaveTextureBmp(dev_->Dev(), dev_->Ctx(), b_.rgba.Get(), sourceBPath) && ok;
+    if (!ok) LOGW("Frame diagnostics: failed to save one or both source textures");
+
+    std::ofstream info(outputDirectory / L"segment_info.txt", std::ios::trunc);
+    if (!info) {
+        LOGW("Frame diagnostics: cannot create segment_info.txt");
+        return false;
+    }
+    info << "source_resolution=" << w_ << 'x' << h_ << '\n'
+         << "flow_grid=" << gw_ << 'x' << gh_ << '\n'
+         << "flow_grid_step_source_px=" << gridStep_ << '\n'
+         << "factor=" << safeFactor << '\n'
+         << "include_generated_endpoint=" << (includeGeneratedEndpoint ? "yes" : "no") << '\n'
+         << "estimator=" << (usePyramidFlow_ ? "coarse-to-fine" : "single-scale") << '\n'
+         << "bidirectional_flow=" << (useBidirectionalFlow_ ? "yes" : "no") << '\n'
+         << "flow_direction=current_B_to_previous_A\n"
+         << "flow_channels=R:dx_px,G:dy_px,B:confidence,A:SAD (RGBA16_FLOAT)\n"
+         << "source_capture_A_qpc_seconds=" << std::setprecision(9) << sourceCaptureA << '\n'
+         << "source_capture_B_qpc_seconds=" << sourceCaptureB << '\n'
+         << "source_interval_ms=" << (sourceCaptureB - sourceCaptureA) * 1000.0 << '\n'
+         << "playout_pts_A_qpc_seconds=" << playoutPtsA << '\n'
+         << "playout_pts_B_qpc_seconds=" << playoutPtsB << '\n';
+    info.flush();
+    if (!info.good()) return false;
+
+    std::ofstream metadata(outputDirectory / L"frames.csv", std::ios::trunc);
+    if (!metadata) {
+        LOGW("Frame diagnostics: cannot create frames.csv");
+        return false;
+    }
+    metadata << "kind,slot,t,source_capture_qpc_seconds,playout_qpc_seconds,"
+                "diagnostic_render_start_qpc_seconds,diagnostic_render_end_qpc_seconds,file\n"
+             << std::fixed << std::setprecision(9);
+    metadata << "source_A,0,0.000000000," << sourceCaptureA << ',' << playoutPtsA
+             << ",,,source_A.bmp\n";
+    metadata << "source_B," << safeFactor << ",1.000000000," << sourceCaptureB << ','
+             << playoutPtsB << ",,,source_B.bmp\n";
+
+    const int lastSlot = includeGeneratedEndpoint ? safeFactor : safeFactor - 1;
+    for (int slot = 1; slot <= lastSlot; ++slot) {
+        const double t = double(slot) / double(safeFactor);
+        const double diagnosticRenderStart = Timer::Now();
+        if (!GenerateInto(t, outUav_.Get())) {
+            LOGW("Frame diagnostics: GenerateInto failed at slot %d/%d", slot, safeFactor);
+            ok = false;
+            continue;
+        }
+        const double diagnosticRenderEnd = Timer::Now();
+        std::ostringstream fileName;
+        fileName << "generated_" << std::setfill('0') << std::setw(2) << slot
+                 << "_t_" << std::fixed << std::setprecision(3) << t << ".bmp";
+        const std::string file = fileName.str();
+        const std::filesystem::path imagePath = outputDirectory / file;
+        if (!SaveTextureBmp(dev_->Dev(), dev_->Ctx(), out_.Get(), imagePath)) {
+            LOGW("Frame diagnostics: failed to save generated slot %d", slot);
+            ok = false;
+            continue;
+        }
+        const double sourceQpc = sourceCaptureA +
+            (sourceCaptureB - sourceCaptureA) * t;
+        const double playoutQpc = playoutPtsA + (playoutPtsB - playoutPtsA) * t;
+        const char* kind = slot == safeFactor ? "generated_endpoint" : "generated_intermediate";
+        metadata << kind << ',' << slot << ',' << t << ',' << sourceQpc << ','
+                 << playoutQpc << ',' << diagnosticRenderStart << ','
+                 << diagnosticRenderEnd << ',' << file << '\n';
+    }
+
+    const bool flowOk = SaveFlowVisualizations(
+        dev_->Dev(), dev_->Ctx(), flowForward_.Get(), w_, h_, gw_, gh_,
+        static_cast<uint32_t>(std::max(1, gridStep_)), outputDirectory);
+    if (!flowOk) LOGW("Frame diagnostics: failed to export optical-flow maps");
+    metadata.flush();
+    info.flush();
+    return ok && flowOk && metadata.good() && info.good();
 }
 
 bool FrameGen::GenerateInto(double t, ID3D11UnorderedAccessView* destinationUav) {

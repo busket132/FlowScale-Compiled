@@ -29,7 +29,7 @@ private:
     struct Geo {
         RECT scaleBtn{}, plus{}, minus{};
         RECT slArt{};                                   // artifact-suppression slider
-        RECT swHud{}, swPred{}, swGeneratedOnly{};        // switch rects
+        RECT swHud{}, swPred{}, swGeneratedOnly{}, swDiagnostics{}; // switch rects
         std::vector<RECT> profileRows;                   // built-in presets, then user presets
     } geo_;
 
@@ -37,7 +37,7 @@ private:
     enum {
         HIT_NONE = 0, HIT_SCALE, HIT_PLUS, HIT_MINUS,
         HIT_SL_ART,
-        HIT_SW_HUD, HIT_SW_PRED, HIT_SW_GENERATED_ONLY,
+        HIT_SW_HUD, HIT_SW_PRED, HIT_SW_GENERATED_ONLY, HIT_SW_DIAGNOSTICS,
         HIT_PROFILE = 100,                               // + row index
     };
 
@@ -85,7 +85,7 @@ private:
 
     static constexpr wchar_t kClass[] = L"FlowScaleMainWnd";
     // Logical (96 dpi) design size of the client area.
-    static constexpr int kClientW = 760, kClientH = 784, kSidebarW = 224;
+    static constexpr int kClientW = 760, kClientH = 820, kSidebarW = 224;
 
     // ---- window / DPI ----
     HWND     hwnd_ = nullptr;

@@ -68,6 +68,15 @@ public:
     // The caller must provide an RGBA8 UAV with the source frame dimensions.
     bool GenerateInto(double t, ID3D11UnorderedAccessView* destinationUav);
 
+    // Diagnostic-only GPU readback: writes source A/B, every interpolation
+    // sample (plus generated endpoint when requested), flow visualization,
+    // confidence heatmap and a CSV containing QPC-relative timestamps.
+    // This is intentionally synchronous and should only be enabled for short tests.
+    bool DumpDiagnosticSegment(const std::wstring& directory,
+                              double sourceCaptureA, double sourceCaptureB,
+                              double playoutPtsA, double playoutPtsB,
+                              int factor, bool includeGeneratedEndpoint);
+
     // The left endpoint remains stable until the next real frame arrives.
     ID3D11Texture2D* PreviousFrame() const { return Ready() ? a_.rgba.Get() : nullptr; }
     ID3D11Texture2D* CurrentFrame() const { return hasCur_ ? b_.rgba.Get() : nullptr; }

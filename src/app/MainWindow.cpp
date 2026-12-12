@@ -52,7 +52,7 @@ namespace lay {
     constexpr int FirstPanelY = 84;
     constexpr int TargetH  = 84;
     constexpr int OutputH  = 132;
-    constexpr int FgH      = 210;
+    constexpr int FgH      = 244;
     constexpr int OverlayH = 150;
     constexpr int Gap      = 10;
 }
@@ -399,6 +399,9 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (hit == HIT_SW_GENERATED_ONLY) {
             ui_.generatedOnlyOutput = !ui_.generatedOnlyOutput;
             ApplySettingsLive();
+        } else if (hit == HIT_SW_DIAGNOSTICS) {
+            ui_.captureDiagnostics = !ui_.captureDiagnostics;
+            ApplySettingsLive();
         } else if (hit >= HIT_PROFILE) {
             SelectProfile(hit - HIT_PROFILE);
         }
@@ -631,6 +634,8 @@ void MainWindow::Layout() {
                         mx + mw - Dp(lay::PanelPad),      p + Dp(146) + Dp(20) };
         geo_.swGeneratedOnly = { mx + mw - Dp(lay::PanelPad) - sw, p + Dp(180),
                                  mx + mw - Dp(lay::PanelPad),      p + Dp(180) + Dp(20) };
+        geo_.swDiagnostics = { mx + mw - Dp(lay::PanelPad) - sw, p + Dp(214),
+                               mx + mw - Dp(lay::PanelPad),      p + Dp(214) + Dp(20) };
         y += Dp(lay::FgH + lay::Gap);
     }
     {   // OVERLAY
@@ -843,6 +848,11 @@ void MainWindow::PaintMain() {
             ui_.generatedOnlyOutput ? pal::Text : pal::Text2);
         DrawSwitch(geo_.swGeneratedOnly, ui_.generatedOnlyOutput,
                    hover_ == HIT_SW_GENERATED_ONLY);
+        Txt({ mx + Dp(lay::PanelPad), p + Dp(210), geo_.swDiagnostics.left - Dp(8), p + Dp(232) },
+            L"Capture frame / flow diagnostics (one segment)", fLabel_,
+            ui_.captureDiagnostics ? pal::Text : pal::Text2);
+        DrawSwitch(geo_.swDiagnostics, ui_.captureDiagnostics,
+                   hover_ == HIT_SW_DIAGNOSTICS);
     }
     y += Dp(lay::FgH + lay::Gap);
 
@@ -867,6 +877,7 @@ int MainWindow::HitTest(int x, int y) const {
     if (InR(geo_.swHud, x, y))    return HIT_SW_HUD;
     if (InR(geo_.swPred, x, y))   return HIT_SW_PRED;
     if (InR(geo_.swGeneratedOnly, x, y)) return HIT_SW_GENERATED_ONLY;
+    if (InR(geo_.swDiagnostics, x, y)) return HIT_SW_DIAGNOSTICS;
     RECT crc{};
     GetClientRect(hwnd_, &crc);                          // same cutoff as PaintSidebar
     for (size_t i = 0; i < geo_.profileRows.size(); ++i) {

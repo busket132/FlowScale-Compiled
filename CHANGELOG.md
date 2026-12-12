@@ -1,3 +1,12 @@
+
+## Unreleased — frame interpolation diagnostics
+
+- Added an opt-in one-segment diagnostic export for source A/B, generated
+  interpolation samples, optical-flow direction/magnitude, confidence heatmap,
+  raw flow vectors and QPC-relative frame timestamps.
+- Added a UI switch under Frame Generation. The exporter performs synchronous
+  readback once per activation and writes results under `%APPDATA%\FlowScale\diagnostics`.
+
 ## Unreleased
 
 - Add an experimental generated-only output test mode. Captured frames remain

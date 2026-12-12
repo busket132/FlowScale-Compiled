@@ -21,6 +21,7 @@ struct Settings {
     OverlayMode overlayMode = OverlayMode::Basic;
     bool       predictive = false;        // adds one evenly spaced generated frame per source interval
     bool       generatedOnlyOutput = false; // diagnostic: submit only FrameGen-rendered textures
+    bool       captureDiagnostics = false;  // dump one source pair, generated samples and flow maps
     float      artifactSuppression = 0.50f; // 0..1: clamps flow + occlusion strength
     bool       showHud    = true;
     int        fpsCap     = 0;            // 0 = display refresh; else hard present cap
