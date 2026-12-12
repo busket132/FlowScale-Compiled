@@ -140,6 +140,8 @@ bool Engine::Start(HWND target, const Settings& s) {
          Settings::FgQualityName(settings_.fgQuality),
          Settings::PacingPresetName(settings_.pacingPreset),
          Settings::OverlayModeName(settings_.overlayMode));
+    if (settings_.generatedOnlyOutput && settings_.fgMode != FgMode::Off)
+        LOGI("Output policy: generated-only (captured source textures are never submitted directly)");
 
     running_ = true;
     presentThread_ = std::jthread([this](std::stop_token st) { PresentLoop(st); });
@@ -266,7 +268,10 @@ void Engine::PresentLoop(std::stop_token st) {
     uint64_t lastCaptureDropCount = wgcStats ? wgcStats->FramesDropped() : 0;
     const uint64_t activationCaptureStart = lastCaptureCount;
     const uint64_t activationCaptureDropStart = lastCaptureDropCount;
-    FgMode activeFgMode = CurrentSettings().fgMode;
+    const Settings initialSettings = CurrentSettings();
+    FgMode activeFgMode = initialSettings.fgMode;
+    bool activeGeneratedOnlyOutput =
+        initialSettings.generatedOnlyOutput && initialSettings.fgMode != FgMode::Off;
     bool fgReadyLogged = false;
     bool firstGeneratedLogged = false;
     bool startupQueued = false;
@@ -427,7 +432,10 @@ void Engine::PresentLoop(std::stop_token st) {
 
             // A mode switch invalidates the temporal pair. Discard its pending
             // output and rebuild history from the next captured source frame.
-            if (s.fgMode != activeFgMode) {
+            const bool requestedGeneratedOnlyOutput =
+                s.generatedOnlyOutput && s.fgMode != FgMode::Off;
+            if (s.fgMode != activeFgMode ||
+                requestedGeneratedOnlyOutput != activeGeneratedOnlyOutput) {
                 flushOutput();
                 frameGen_.Shutdown();
                 frameGenInitFailed_ = false;
@@ -443,7 +451,9 @@ void Engine::PresentLoop(std::stop_token st) {
                 lastOutputEndpointPts = 0.0;
                 havePlayoutDelayEstimate = false;
                 activeFgMode = s.fgMode;
-                LOGI("FG mode changed; playout/history flushed");
+                activeGeneratedOnlyOutput = requestedGeneratedOnlyOutput;
+                LOGI("FG/output policy changed; playout/history flushed (generated-only=%s)",
+                     activeGeneratedOnlyOutput ? "yes" : "no");
             }
 
             // Drain capture before waiting for a DXGI presentation slot.
@@ -584,6 +594,16 @@ void Engine::PresentLoop(std::stop_token st) {
                     frameGenReady = false;
                 }
 
+                // In generated-only mode captured source textures are strictly
+                // inputs to temporal history/flow estimation. Even the segment
+                // endpoints are rendered through GenerateInto() into queue-owned
+                // output textures before they reach Presenter. If FG is disabled
+                // or initialization failed, fall back to source output rather
+                // than freezing the window.
+                const bool generatedOnlyOutput =
+                    s.generatedOnlyOutput && s.fgMode != FgMode::Off &&
+                    factor > 1 && !frameGenInitFailed_;
+
                 if (!frameGenReady || s.fgMode == FgMode::Off || !validSourceDelta ||
                     discontinuity || !startupQueued || factor <= 1) {
                     // This is a standalone source frame (startup, FG-off, or
@@ -598,7 +618,8 @@ void Engine::PresentLoop(std::stop_token st) {
                         endpointPts = predictedEndpoint + std::clamp(
                             phaseError * 0.15, -maxCorrection, maxCorrection);
                     }
-                    queueOutput(currentEndpoint, endpointPts, captureTime, false);
+                    if (!generatedOnlyOutput)
+                        queueOutput(currentEndpoint, endpointPts, captureTime, false);
                     lastOutputEndpointPts = endpointPts;
                     startupQueued = true;
                 } else {
@@ -616,8 +637,11 @@ void Engine::PresentLoop(std::stop_token st) {
                         startPts + outputInterval,
                         predictedEndpoint + std::clamp(
                             phaseError * 0.15, -maxCorrection, maxCorrection));
-                    const FrameSchedule schedule =
-                        FramePacingScheduler::BuildSegment(startPts, endpointPts, outputFactor);
+                    const FrameSchedule schedule = generatedOnlyOutput
+                        ? FramePacingScheduler::BuildGeneratedOnlySegment(
+                            startPts, endpointPts, outputFactor)
+                        : FramePacingScheduler::BuildSegment(
+                            startPts, endpointPts, outputFactor);
                     for (size_t i = 0; i < schedule.count; ++i) {
                         const ScheduledFrame& scheduled = schedule.frames[i];
                         if (scheduled.generated) {
@@ -627,7 +651,7 @@ void Engine::PresentLoop(std::stop_token st) {
                                      outputFactor, scheduled.t);
                                 firstGeneratedLogged = true;
                             }
-                        } else {
+                        } else if (!generatedOnlyOutput) {
                             queueOutput(currentEndpoint, scheduled.pts, captureTime, false);
                         }
                     }

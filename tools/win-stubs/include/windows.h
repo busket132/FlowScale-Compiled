@@ -25,6 +25,10 @@
 #define WINAPI
 #define CALLBACK
 #define APIENTRY
+#define STDMETHODCALLTYPE
+#ifndef MIDL_INTERFACE
+#define MIDL_INTERFACE(uuid) struct
+#endif
 #ifndef __cdecl
 #define __cdecl   // no-op on x64 (matches MSVC)
 #endif
@@ -44,6 +48,7 @@ typedef unsigned long   DWORD;
 typedef unsigned short  UINT16;
 typedef unsigned int    UINT32;
 typedef unsigned long long UINT64;
+typedef long long       INT64;
 typedef size_t          SIZE_T;
 typedef void*           LPVOID;
 typedef const void*     LPCVOID;
@@ -149,9 +154,10 @@ template <typename T> struct FsUuidOfT {
 template <typename T> inline void** FsIidPpvArgsHelper(T** pp) noexcept {
     return reinterpret_cast<void**>(pp);
 }
-template <typename T> constexpr GUID FsGuidOfPtr(T**) noexcept {
-    return FsUuid<std::remove_cv_t<T>>::value;
-}
+// IID values are irrelevant in this compile-only SDK surface. Keeping the
+// helper independent of FsUuid also permits translation units to declare
+// private MIDL_INTERFACE ABI shims locally, as WGCCapture does.
+template <typename T> constexpr GUID FsGuidOfPtr(T**) noexcept { return {}; }
 #define IID_PPV_ARGS(pp) ::FsGuidOfPtr(pp), ::FsIidPpvArgsHelper(pp)
 
 // ------------------------------------------------------------- MSVC CRT shim --
@@ -257,7 +263,11 @@ enum : UINT {
     WM_CTLCOLOREDIT = 0x0133, WM_CTLCOLORLISTBOX = 0x0134,
     WM_MOUSEMOVE = 0x0200, WM_LBUTTONDOWN = 0x0201, WM_LBUTTONUP = 0x0202,
     WM_CAPTURECHANGED = 0x0215, WM_GETMINMAXINFO = 0x0024, WM_DPICHANGED = 0x02E0,
+    WM_MOUSEWHEEL = 0x020A,
 };
+#ifndef WM_APP
+#define WM_APP 0x8000
+#endif
 enum : long {
     WS_OVERLAPPED = 0x00000000, WS_POPUP = (long)0x80000000L, WS_CHILD = (long)0x40000000L,
     WS_VISIBLE = (long)0x10000000L, WS_CAPTION = 0x00C00000L, WS_SYSMENU = 0x00080000L,
@@ -289,7 +299,8 @@ enum : UINT { SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_NOACTIVATE = 0x0010,
 enum : int { HTCLIENT = 1, HTCAPTION = 2, HTTRANSPARENT = -1 };
 enum : int { TRANSPARENT = 1, OPAQUE = 2 };
 enum : int { GWL_STYLE = -16, GWL_EXSTYLE = -20, GWLP_USERDATA = -21, GWLP_WNDPROC = -4 };
-enum : UINT { VK_ESCAPE = 0x1B, VK_F5 = 0x74 };
+enum : UINT { VK_ESCAPE = 0x1B, VK_RETURN = 0x0D, VK_F5 = 0x74 };
+enum : UINT { EM_SETSEL = 0x00B1 };
 enum : int { MONITOR_DEFAULTTONEAREST = 2, MONITOR_DEFAULTTONULL = 0 };
 enum : UINT { MOD_ALT = 0x1, MOD_CONTROL = 0x2, MOD_SHIFT = 0x4, MOD_NOREPEAT = 0x4000 };
 enum : UINT { BST_UNCHECKED = 0, BST_CHECKED = 1 };
@@ -301,6 +312,7 @@ enum : UINT { BN_CLICKED = 0, EN_CHANGE = 0x300, CBN_SELCHANGE = 1 };
 #define IDC_HAND    ((LPCWSTR)(ULONG_PTR)32649)
 #define HWND_TOPMOST  ((HWND)(ULONG_PTR)-1)
 #define HWND_NOTOPMOST ((HWND)(ULONG_PTR)-2)
+#define HWND_TOP      ((HWND)(ULONG_PTR)0)
 #define WAIT_OBJECT_0 0u
 #define WAIT_TIMEOUT 258u
 #define WAIT_FAILED 0xFFFFFFFFu
@@ -360,6 +372,8 @@ inline BOOL ShowWindow(HWND, int) { return TRUE; }
 inline BOOL UpdateWindow(HWND) { return TRUE; }
 inline BOOL SetWindowPos(HWND, HWND, int, int, int, int, UINT) { return TRUE; }
 inline LRESULT DefWindowProcW(HWND, UINT, WPARAM, LPARAM) { return 0; }
+inline HWND GetParent(HWND) { return nullptr; }
+inline LRESULT CallWindowProcW(WNDPROC, HWND, UINT, WPARAM, LPARAM) { return 0; }
 inline LONG_PTR GetWindowLongPtrW(HWND, int) { return 0; }
 inline LONG_PTR SetWindowLongPtrW(HWND, int, LONG_PTR) { return 0; }
 inline LONG GetWindowLongW(HWND, int) { return 0; }

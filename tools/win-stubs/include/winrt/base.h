@@ -82,6 +82,10 @@ template <typename T> void* get_abi(T const& object) noexcept {
     (void)object;
     return nullptr;
 }
+template <typename T> IUnknown* get_unknown(T const& object) noexcept {
+    (void)object;
+    return nullptr;
+}
 
 // ---- event tokens / auto_revoke ----
 struct event_token { int64_t value = 0; bool operator==(event_token const&) const = default; };

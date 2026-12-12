@@ -13,13 +13,14 @@ static const wchar_t* kOverlayNames[] = { L"Basic", L"Extended" };
 
 std::string Settings::ToJson() const {
     json j;
-    j["settingsVersion"] = 11;
+    j["settingsVersion"] = 12;
     j["fgMode"]       = static_cast<int>(fgMode);
     j["fgQuality"]    = static_cast<int>(fgQuality);
     j["presentMode"]  = static_cast<int>(presentMode);
     j["pacingPreset"] = static_cast<int>(pacingPreset);
     j["overlayMode"] = static_cast<int>(overlayMode);
     j["predictive"]   = predictive;
+    j["generatedOnlyOutput"] = generatedOnlyOutput;
     j["artifactSup"]  = artifactSuppression;
     j["hud"]          = showHud;
     j["fpsCap"]       = fpsCap;
@@ -58,6 +59,8 @@ void Settings::FromJson(const std::string& text) {
     if (auto v = get("overlayMode"); v.is_number_integer())
         overlayMode = static_cast<OverlayMode>(std::clamp(v.get<int>(), 0, 1));
     if (auto v = get("predictive"); v.is_boolean())     predictive = v.get<bool>();
+    if (auto v = get("generatedOnlyOutput"); v.is_boolean())
+        generatedOnlyOutput = v.get<bool>();
     if (auto v = get("artifactSup"); v.is_number())     artifactSuppression = std::clamp(v.get<float>(), 0.0f, 1.0f);
     if (auto v = get("hud");     v.is_boolean())        showHud    = v.get<bool>();
     if (auto v = get("fpsCap");  v.is_number_integer()) fpsCap     = std::clamp(v.get<int>(), 0, 1000);

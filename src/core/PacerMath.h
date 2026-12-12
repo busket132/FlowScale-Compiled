@@ -60,6 +60,29 @@ public:
         return result;
     }
 
+    // Experimental diagnostic mode: every output slot is materialized by
+    // FrameGen, including t=1.0 (the right endpoint). The endpoint is still
+    // derived from the two captured source frames, but is rendered into a
+    // generated-output texture instead of submitting the captured texture
+    // directly. This preserves exactly `factor` evenly spaced output slots
+    // per source interval while allowing a generated-only presentation test.
+    static FrameSchedule BuildGeneratedOnlySegment(double startPts,
+                                                   double endPts, int factor) {
+        FrameSchedule result{};
+        const int safeFactor = std::clamp(factor, 1, 5);
+        if (!std::isfinite(startPts) || !std::isfinite(endPts) ||
+            endPts <= startPts) return result;
+
+        for (int slot = 1; slot <= safeFactor; ++slot) {
+            const double t = double(slot) / double(safeFactor);
+            result.frames[result.count++] = {
+                t, FrameSlotTimestamp(startPts, endPts, slot, safeFactor, 0.0),
+                true
+            };
+        }
+        return result;
+    }
+
     // A bounded polling hint for the capture/present loop. Never sleep past
     // the next deadline by more than maxSleep; the caller can still poll WGC.
     static double SleepHint(double now, double nextDeadline,

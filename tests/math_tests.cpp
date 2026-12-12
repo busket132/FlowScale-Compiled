@@ -60,6 +60,22 @@ static void TestFramePacingSchedulerBuildsOrderedDeadlines() {
     CHECK(FramePacingScheduler::BuildSegment(2.0, 1.0, 2).count == 0);
 }
 
+static void TestGeneratedOnlyScheduleMarksEverySlotGenerated() {
+    const auto schedule = FramePacingScheduler::BuildGeneratedOnlySegment(
+        5.0, 5.050, 5);
+    CHECK(schedule.count == 5);
+    for (size_t i = 0; i < schedule.count; ++i) {
+        CHECK(schedule.frames[i].generated);
+        CHECK(Near(schedule.frames[i].t, double(i + 1) / 5.0));
+        CHECK(Near(schedule.frames[i].pts, 5.0 + 0.010 * double(i + 1)));
+        if (i > 0) CHECK(schedule.frames[i].pts > schedule.frames[i - 1].pts);
+    }
+    CHECK(Near(schedule.frames.front().t, 0.2));
+    CHECK(Near(schedule.frames.back().t, 1.0));
+    CHECK(FramePacingScheduler::BuildGeneratedOnlySegment(2.0, 2.0, 5).count == 0);
+    CHECK(FramePacingScheduler::BuildGeneratedOnlySegment(2.0, 1.0, 5).count == 0);
+}
+
 static void TestSchedulerSleepHintIsBounded() {
     CHECK(Near(FramePacingScheduler::SleepHint(1.0, 1.010), 0.001));
     CHECK(Near(FramePacingScheduler::SleepHint(1.0, 1.0002), 0.0002));
@@ -324,6 +340,7 @@ static void TestOcclusionWeight() {
 int main() {
     TestFrameSlotTimestamps();
     TestFramePacingSchedulerBuildsOrderedDeadlines();
+    TestGeneratedOnlyScheduleMarksEverySlotGenerated();
     TestSchedulerSleepHintIsBounded();
     TestRecommendedPlayoutDelay();
     TestPacerX2Schedule();

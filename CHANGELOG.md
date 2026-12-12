@@ -1,3 +1,9 @@
+## Unreleased
+
+- Add an experimental generated-only output test mode. Captured frames remain
+  optical-flow inputs, while every scheduled presentation slot is rendered
+  through FrameGen instead of submitting source textures directly.
+
 # CHANGELOG: Полные исправления FlowScale для LSFG
 
 ## Исправленные файлы
