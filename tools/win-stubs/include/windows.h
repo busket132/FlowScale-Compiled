@@ -346,6 +346,10 @@ inline BOOL FreeLibrary(HMODULE) { return TRUE; }
 inline HANDLE CreateMutexW(void*, BOOL, LPCWSTR) { return nullptr; }
 inline BOOL ReleaseMutex(HANDLE) { return TRUE; }
 inline DWORD GetLastError() { return 0; }
+#define MOVEFILE_REPLACE_EXISTING 0x1
+#define MOVEFILE_WRITE_THROUGH 0x8
+inline BOOL MoveFileExW(LPCWSTR, LPCWSTR, DWORD) { return TRUE; }
+
 inline HANDLE OpenProcess(DWORD, BOOL, DWORD) { return nullptr; }
 inline BOOL CloseHandle(HANDLE) { return TRUE; }
 inline BOOL QueryFullProcessImageNameW(HANDLE, DWORD, LPWSTR, DWORD* len) { if (len) *len = 0; return FALSE; }

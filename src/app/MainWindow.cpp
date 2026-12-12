@@ -1101,15 +1101,15 @@ void MainWindow::CommitSavePreset() {
     p.settings.targetTitle.clear();
     p.settings.targetExe.clear();
     profiles_.Upsert(p);
-    DestroyWindow(presetNameEdit_);
-    presetNameEdit_ = nullptr;
     if (!profiles_.Save()) {
         profiles_.Erase(p.name);
-        statusText_ = L"Could not save preset";
-        RefreshProfileRows();
+        statusText_ = L"Could not save preset. See flowscale.log.";
+        SetFocus(presetNameEdit_);
         InvalidateRect(hwnd_, nullptr, FALSE);
         return;
     }
+    DestroyWindow(presetNameEdit_);
+    presetNameEdit_ = nullptr;
     RefreshProfileRows();
     selProfile_ = int(kBuiltinPresetCount + profiles_.All().size() - 1);
     const int visible = std::max(1, int(geo_.profileRows.size()));

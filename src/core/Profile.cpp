@@ -14,6 +14,7 @@ std::wstring ProfileStore::FilePath() const { return AppDataDir() + L"\\profiles
 
 void ProfileStore::Load() {
     profiles_.clear();
+    if (AppDataDir().empty()) return;
     std::ifstream f{ std::filesystem::path(FilePath()) };
     if (!f) return;
 
@@ -54,7 +55,17 @@ bool ProfileStore::Save() const {
         });
     }
     // Keep the last complete file if writing or replacing the new one fails.
+    if (AppDataDir().empty()) {
+        LOGE("Cannot locate Local AppData for presets");
+        return false;
+    }
     const std::filesystem::path target(FilePath());
+    std::error_code error;
+    std::filesystem::create_directories(target.parent_path(), error);
+    if (error) {
+        LOGE("Cannot create preset directory (error %d)", error.value());
+        return false;
+    }
     auto temporary = target;
     temporary += L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
     const auto data = j.dump(2);
@@ -65,11 +76,11 @@ bool ProfileStore::Save() const {
     }
     file << data;
     file.close();
-    std::error_code error;
     if (file) {
-        std::filesystem::rename(temporary, target, error);
-        if (!error) return true;
-        LOGE("Cannot replace profiles.json (error %d)", error.value());
+        if (MoveFileExW(temporary.c_str(), target.c_str(),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+        LOGE("Cannot replace profiles.json (Win32 error %lu)",
+             static_cast<unsigned long>(GetLastError()));
     } else {
         LOGE("Cannot finish writing presets");
     }
