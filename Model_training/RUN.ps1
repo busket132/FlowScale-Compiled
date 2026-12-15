@@ -6,8 +6,8 @@ if (-not (Test-Path $py)) { $py = "python" }
 
 $steps = @(
     @("download_videos.py", "--out", ".\videos"),
-    @("extract_triplets.py", "--input", ".\videos", "--out", ".\dataset_triplets", "--resize-w", "640", "--resize-h", "360", "--size", "0", "--stride", "6", "--max-per-video", "2000", "--max-triplets", "14000"),
-    @("train_triplets.py", "--data", ".\dataset_triplets", "--epochs", "50", "--bs", "16", "--lr", "4e-4", "--base-ch", "32", "--b2-mid", "16", "--crop", "0", "--cache-ssd"),
+    @("extract_triplets.py", "--input", ".\videos", "--out", ".\dataset_triplets", "--resize-w", "640", "--resize-h", "360", "--size", "0", "--stride", "8", "--max-cut", "0.10", "--max-per-video", "2000", "--max-triplets", "8000"),
+    @("train_triplets.py", "--data", ".\dataset_triplets", "--epochs", "40", "--bs", "16", "--lr", "0", "--base-ch", "16", "--b2-mid", "16", "--crop", "0", "--cache-ssd"),
     @("export_hlsl_weights.py", "--ckpt", "runs\flowmask\best.pt", "--out", "neural_hlsl_weights.bin")
 )
 

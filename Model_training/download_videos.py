@@ -1,53 +1,72 @@
 #!/usr/bin/env python3
-"""Download 60 FPS gameplay/animation videos into .\\videos for FlowScale triplet extraction.
+r"""Download 60 FPS gameplay/animation videos into .\videos for FlowScale triplet extraction.
 
 Uses yt-dlp + imageio-ffmpeg directly in Python (avoids Windows/PowerShell UTF-8 path issues)
-and downloads video-only 60 FPS MP4 streams capped to --max-sec seconds per clip.
+and downloads video-only 60 FPS SDR MP4 streams capped to --max-sec seconds per clip,
+skipping --start-sec (or ?t=Ns in URL) so intros don't pollute the dataset.
 
-Automatically uses .\\cookies.txt if present in the current directory, enables Node/Deno
+Automatically uses .\cookies.txt if present in the current directory, enables Node/Deno
 JS runtimes for YouTube n-challenge solving, and skips named clips already in --out.
 
 Usage:
     pip install yt-dlp imageio-ffmpeg
-    python download_videos.py --out .\\videos
-    python download_videos.py --out .\\videos --cookies .\\cookies.txt
-    python download_videos.py --out .\\videos --cookies-from-browser firefox
-    python download_videos.py --urls "https://youtu.be/..." "https://youtu.be/..." --out .\\videos
+    python download_videos.py --out .\videos
+    python download_videos.py --out .\videos --start-sec 10 --max-sec 360
+    python download_videos.py --urls "https://youtu.be/..." "https://youtu.be/..." --out .\videos
 """
 
 import argparse
+import os
+import re
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 DEFAULT_QUERIES = [
-    ("big_buck_bunny_60fps", "ytsearch1:Big Buck Bunny 1080p 60fps blender"),
-    ("cyberpunk_2077_60fps", "ytsearch1:Cyberpunk 2077 1080p 60fps no commentary gameplay"),
-    ("doom_eternal_60fps", "ytsearch1:DOOM Eternal 1080p 60fps no commentary gameplay"),
-    ("forza_horizon_5_60fps", "ytsearch1:Forza Horizon 5 1080p 60fps no commentary gameplay"),
-    ("anime_3d_60fps", "ytsearch1:Genshin Impact 1080p 60fps combat no commentary"),
-    # 3D/anime close-ups, fast camera turns & thin contours (60 FPS)
-    ("zzz_anime_combat_60fps", "https://www.youtube.com/watch?v=RMKMHKh5g3M"),
-    ("wuwa_anime_cutscenes_60fps", "https://www.youtube.com/watch?v=g0kwi1XGFNI"),
+    ("big_buck_bunny_60fps", "https://www.youtube.com/watch?v=aqz-KE-bpKQ&t=5s"),
+    ("cyberpunk_2077_60fps", "https://www.youtube.com/watch?v=9FRCMEQ7-fA&t=2s"),
+    ("forza_horizon_5_60fps", "https://youtu.be/Y2E8wythLMw"),
+    ("anime_3d_60fps", "https://www.youtube.com/watch?v=dv_G1OzoTO0"),
 ]
 
 
 def get_ffmpeg_path() -> str | None:
+    sys_ffmpeg = shutil.which("ffmpeg")
+    if sys_ffmpeg:
+        return sys_ffmpeg
     try:
         import imageio_ffmpeg
-        return imageio_ffmpeg.get_ffmpeg_exe()
+        src = Path(imageio_ffmpeg.get_ffmpeg_exe())
+        if not src.exists():
+            return None
+        if os.name == "nt" and src.name.lower() != "ffmpeg.exe":
+            shim_dir = Path(tempfile.gettempdir()) / "flowscale_ffmpeg_bin"
+            shim_dir.mkdir(parents=True, exist_ok=True)
+            dst = shim_dir / "ffmpeg.exe"
+            if not dst.exists() or dst.stat().st_size != src.stat().st_size:
+                shutil.copy2(src, dst)
+            os.environ["PATH"] = str(shim_dir) + os.pathsep + os.environ.get("PATH", "")
+            return str(dst)
+        return str(src)
     except Exception:
         return None
+
+
+def parse_url_start_sec(url: str) -> int:
+    m = re.search(r"[?&]t=(\d+)s?", url)
+    return int(m.group(1)) if m else 0
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", type=Path, default=Path("videos"))
-    ap.add_argument("--urls", nargs="*", default=None, help="Explicit video URLs or ytsearch1: queries")
-    ap.add_argument("--file", type=Path, default=None, help="Text file with one URL/query per line")
+    ap.add_argument("--urls", nargs="*", default=None, help="Explicit video URLs")
+    ap.add_argument("--file", type=Path, default=None, help="Text file with one URL per line")
     ap.add_argument("--height", type=int, default=1080, help="Max video height (default: 1080)")
-    ap.add_argument("--min-fps", type=int, default=50, help="Prefer streams with >= min-fps (default: 50)")
-    ap.add_argument("--max-sec", type=int, default=180, help="Max seconds to download per video (0 = full)")
+    ap.add_argument("--min-fps", type=int, default=60, help="Strict minimum FPS (default: 60)")
+    ap.add_argument("--start-sec", type=int, default=10, help="Skip first N seconds to avoid intros (default: 10)")
+    ap.add_argument("--max-sec", type=int, default=360, help="Max seconds to download per video (0 = full)")
     ap.add_argument("--cookies-from-browser", type=str, default=None, help="Browser name for cookies (e.g. firefox, chrome, edge)")
     ap.add_argument("--cookies", type=Path, default=None, help="Path to Netscape cookies.txt file (auto-uses ./cookies.txt if present)")
     args = ap.parse_args()
@@ -90,13 +109,12 @@ def main() -> None:
     if not targets:
         targets = [(name, q) for name, q in DEFAULT_QUERIES]
 
-    # Prefer H.264 (avc1) first so ffmpeg range cutting is fast without slow AV1 CPU decode
+    # Strict >= min-fps SDR stream; prefer H.264 (avc1) first so ffmpeg range cutting is fast & 8-bit SDR
     fmt = (
         f"bestvideo[vcodec^=avc1][fps>={args.min_fps}][height<={args.height}]/"
-        f"bestvideo[fps>={args.min_fps}][height<={args.height}][ext=mp4]/"
-        f"bestvideo[fps>={args.min_fps}][height<={args.height}]/"
-        f"bestvideo[height<={args.height}][ext=mp4]/"
-        f"best[height<={args.height}]"
+        f"bestvideo[dynamic_range=SDR][fps>={args.min_fps}][height<={args.height}][ext=mp4]/"
+        f"bestvideo[dynamic_range=SDR][fps>={args.min_fps}][height<={args.height}]/"
+        f"bestvideo[fps>={args.min_fps}][height<={args.height}]"
     )
 
     for idx, (name, url) in enumerate(targets, 1):
@@ -105,6 +123,9 @@ def main() -> None:
             if existing.exists() and existing.stat().st_size > 1_000_000:
                 print(f"[{idx}/{len(targets)}] Skipping existing: {existing.name}", flush=True)
                 continue
+
+        start_sec = max(args.start_sec, parse_url_start_sec(url))
+        end_sec = (start_sec + args.max_sec) if args.max_sec > 0 else float("inf")
 
         outtmpl = str(args.out / (f"{name}.%(ext)s" if name else "%(title).80s [%(id)s].%(ext)s"))
         ydl_opts = {
@@ -123,11 +144,11 @@ def main() -> None:
             ydl_opts["cookiesfrombrowser"] = (args.cookies_from_browser,)
         if cookie_file:
             ydl_opts["cookiefile"] = str(cookie_file)
-        if args.max_sec > 0:
-            ydl_opts["download_ranges"] = download_range_func(None, [(0, args.max_sec)])
+        if start_sec > 0 or args.max_sec > 0:
+            ydl_opts["download_ranges"] = download_range_func(None, [(start_sec, end_sec)])
             ydl_opts["force_keyframes_at_cuts"] = True
 
-        print(f"[{idx}/{len(targets)}] Downloading: {url}", flush=True)
+        print(f"[{idx}/{len(targets)}] Downloading ({start_sec}s..{end_sec if args.max_sec > 0 else 'end'}s, >={args.min_fps}fps): {url}", flush=True)
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 ydl.download([url])

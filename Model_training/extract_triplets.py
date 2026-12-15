@@ -36,7 +36,7 @@ def main() -> None:
     ap.add_argument("--resize-w", type=int, default=1280, help="Resize width before cropping (0 = native)")
     ap.add_argument("--resize-h", type=int, default=720, help="Resize height before cropping (0 = native)")
     ap.add_argument("--min-motion", type=float, default=0.008, help="Minimum mean L1 motion to keep")
-    ap.add_argument("--max-cut", type=float, default=0.22, help="Maximum mean L1 before treating as scene cut")
+    ap.add_argument("--max-cut", type=float, default=0.10, help="Maximum mean L1 before treating as scene cut / extreme jump")
     ap.add_argument("--max-triplets", type=int, default=6000, help="Stop after N total saved triplets")
     ap.add_argument("--max-per-video", type=int, default=1200, help="Max triplets to save from a single video (0 = unlimited)")
     args = ap.parse_args()

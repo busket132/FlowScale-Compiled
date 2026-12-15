@@ -20,9 +20,15 @@ Usage:
 import argparse
 import json
 import math
+import os
 import random
 import time
 from pathlib import Path
+
+# Limit BLAS/OMP thread pools on Windows before importing numpy/cv2/torch to prevent
+# OpenBLAS 'Memory allocation still failed after 10 retries' under large SSD memmaps.
+for _env in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_env, "1")
 
 import cv2
 import numpy as np
@@ -120,7 +126,7 @@ class FlowMaskLite(nn.Module):
         self.b2 = ConvBlock(18, b2_mid, 5)
         self.refine = ConvBlock(12, base_ch, 4)
 
-    def forward(self, prev: torch.Tensor, cur: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+    def forward(self, prev: torch.Tensor, cur: torch.Tensor, t: torch.Tensor, return_aux: bool = False):
         b, _, h, w = prev.shape
         a4 = F.avg_pool2d(prev, 4)
         b4 = F.avg_pool2d(cur, 4)
@@ -190,9 +196,10 @@ class FlowMaskLite(nn.Module):
         t_map = t.view(b, 1, 1, 1).expand(b, 1, h, w)
         ref = self.refine(torch.cat([w_a, w_b, f01, f10, torch.sigmoid(mask_logit), t_map], dim=1))
         mask = torch.sigmoid(mask_logit + ref[:, 0:1])
-        res = 0.1 * torch.tanh(ref[:, 1:4])
-        blended = w_a * mask + w_b * (1.0 - mask)
-        return torch.clamp(blended + res, 0.0, 1.0)
+        out = torch.clamp(w_a * mask + w_b * (1.0 - mask), 0.0, 1.0)
+        if return_aux:
+            return out, f01, f10
+        return out
 
 
 def build_or_open_ssd_cache(all_dirs: list[Path], cache_dir: Path) -> tuple[Path, tuple[int, ...]]:
@@ -246,17 +253,17 @@ class TripletDataset(Dataset):
         bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR)
         if bgr is None:
             raise ValueError(f"Could not decode image: {path}")
-        return torch.from_numpy(bgr).permute(2, 0, 1)
+        return torch.from_numpy(bgr)
 
     def _get_triplet(self, idx: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         real_idx = self.indices[idx]
         if self.cache_bin is not None and self.cache_shape is not None:
             if self._mm is None:
                 self._mm = np.memmap(self.cache_bin, dtype=np.uint8, mode="r", shape=self.cache_shape)
-            arr = self._mm[real_idx]  # [3, H, W, 3] BGR uint8
-            f0 = torch.from_numpy(np.array(arr[0])).permute(2, 0, 1)
-            f1 = torch.from_numpy(np.array(arr[1])).permute(2, 0, 1)
-            f2 = torch.from_numpy(np.array(arr[2])).permute(2, 0, 1)
+            arr = np.array(self._mm[real_idx], copy=True)  # [3, H, W, 3] BGR uint8
+            f0 = torch.from_numpy(arr[0])
+            f1 = torch.from_numpy(arr[1])
+            f2 = torch.from_numpy(arr[2])
             return f0, f1, f2
         d = self.dirs[real_idx]
         return (
@@ -268,7 +275,7 @@ class TripletDataset(Dataset):
     def __getitem__(self, idx: int):
         f0, f1, f2 = self._get_triplet(idx)
 
-        _, h, w = f0.shape
+        h, w, _ = f0.shape
         if self.crop > 0 and h >= self.crop and w >= self.crop:
             if self.train:
                 y0 = random.randint(0, h - self.crop)
@@ -276,15 +283,15 @@ class TripletDataset(Dataset):
             else:
                 y0 = (h - self.crop) // 2
                 x0 = (w - self.crop) // 2
-            f0 = f0[:, y0:y0 + self.crop, x0:x0 + self.crop]
-            f1 = f1[:, y0:y0 + self.crop, x0:x0 + self.crop]
-            f2 = f2[:, y0:y0 + self.crop, x0:x0 + self.crop]
+            f0 = f0[y0:y0 + self.crop, x0:x0 + self.crop, :]
+            f1 = f1[y0:y0 + self.crop, x0:x0 + self.crop, :]
+            f2 = f2[y0:y0 + self.crop, x0:x0 + self.crop, :]
 
         if self.train:
             if random.random() < 0.5:
-                f0, f1, f2 = f0.flip(-1), f1.flip(-1), f2.flip(-1)
+                f0, f1, f2 = f0.flip(1), f1.flip(1), f2.flip(1)
             if random.random() < 0.5:
-                f0, f1, f2 = f0.flip(-2), f1.flip(-2), f2.flip(-2)
+                f0, f1, f2 = f0.flip(0), f1.flip(0), f2.flip(0)
             if random.random() < 0.5:
                 f0, f2 = f2, f0
 
@@ -304,14 +311,27 @@ def setup_cv_worker(_worker_id: int) -> None:
 def to_device_batch(batch, dev: torch.device):
     prev, cur, t, gt = batch
     def prep(x: torch.Tensor) -> torch.Tensor:
-        # BGR uint8 -> RGB float32 [0, 1] on GPU
-        return x.to(dev, non_blocking=True)[:, [2, 1, 0], :, :].float().mul_(1.0 / 255.0)
+        # BHWC BGR uint8 -> BCHW RGB float32 [0, 1] on GPU
+        return x.to(dev, non_blocking=True).permute(0, 3, 1, 2)[:, [2, 1, 0], :, :].float().mul_(1.0 / 255.0)
     return prep(prev), prep(cur), t.to(dev, non_blocking=True), prep(gt)
+
+
+def ssim_loss(pred: torch.Tensor, gt: torch.Tensor) -> torch.Tensor:
+    c1, c2 = 0.01 ** 2, 0.03 ** 2
+    mu_x = F.avg_pool2d(pred, 5, 1, 2)
+    mu_y = F.avg_pool2d(gt, 5, 1, 2)
+    mu_x2, mu_y2, mu_xy = mu_x * mu_x, mu_y * mu_y, mu_x * mu_y
+    sig_x = (F.avg_pool2d(pred * pred, 5, 1, 2) - mu_x2).clamp(min=0.0)
+    sig_y = (F.avg_pool2d(gt * gt, 5, 1, 2) - mu_y2).clamp(min=0.0)
+    sig_xy = F.avg_pool2d(pred * gt, 5, 1, 2) - mu_xy
+    num = (2.0 * mu_xy + c1) * (2.0 * sig_xy + c2)
+    den = (mu_x2 + mu_y2 + c1) * (sig_x + sig_y + c2) + 1e-6
+    return (1.0 - (num / den)).clamp(0.0, 2.0).mean()
 
 
 def charbonnier_edge_loss(pred: torch.Tensor, gt: torch.Tensor) -> torch.Tensor:
     diff = pred - gt
-    loss = torch.sqrt(diff * diff + 1e-6).mean()
+    loss = torch.sqrt(diff * diff + 1e-6).mean() + 0.15 * ssim_loss(pred, gt)
     p, g = pred, gt
     for w in (0.20, 0.15, 0.10):
         gx_p = p[:, :, :, 1:] - p[:, :, :, :-1]
@@ -322,6 +342,12 @@ def charbonnier_edge_loss(pred: torch.Tensor, gt: torch.Tensor) -> torch.Tensor:
         p = F.avg_pool2d(p, 2)
         g = F.avg_pool2d(g, 2)
     return loss
+
+
+def stability_reg(res: torch.Tensor, f01: torch.Tensor, f10: torch.Tensor) -> torch.Tensor:
+    """Prevent global frame brightness strobing while keeping sharp flow & occlusion edges."""
+    res_dc = res.mean(dim=(2, 3)).abs().mean()
+    return 0.25 * res_dc
 
 
 def save_preview(prev: torch.Tensor, pred: torch.Tensor, gt: torch.Tensor, cur: torch.Tensor, path: Path) -> None:
@@ -354,20 +380,21 @@ def export_onnx(model: FlowMaskLite, out_path: Path, h: int, w: int, opset: int 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", type=Path, default=Path("dataset_triplets"))
-    ap.add_argument("--epochs", type=int, default=50)
+    ap.add_argument("--epochs", type=int, default=40)
     ap.add_argument("--bs", type=int, default=16)
-    ap.add_argument("--lr", type=float, default=4e-4)
+    ap.add_argument("--lr", type=float, default=0.0, help="Learning rate (0 = auto from batch size)")
     ap.add_argument("--crop", type=int, default=0)
-    ap.add_argument("--base-ch", type=int, default=32)
+    ap.add_argument("--base-ch", type=int, default=16)
     ap.add_argument("--b2-mid", type=int, default=16)
     ap.add_argument("--scales", type=int, choices=[3, 4, 5], default=5)
-    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--workers", type=int, default=-1, help="DataLoader workers (-1 = auto)")
     ap.add_argument("--cache-ssd", action="store_true", help="Pack PNGs once into a fast uint8 SSD memmap")
     ap.add_argument("--out", type=Path, default=Path("runs/flowmask"))
     ap.add_argument("--export-h", type=int, default=360)
     ap.add_argument("--export-w", type=int, default=640)
     ap.add_argument("--opset", type=int, default=16)
     ap.add_argument("--export-only", action="store_true")
+    ap.add_argument("--init-ckpt", type=Path, default=None, help="Load weights from existing .pt checkpoint for fine-tuning")
     ap.add_argument("--ckpt", type=Path, default=None)
     ap.add_argument("--onnx", type=Path, default=None)
     args = ap.parse_args()
@@ -388,7 +415,19 @@ def main() -> None:
 
     torch.backends.cudnn.benchmark = True
     torch.set_float32_matmul_precision("high")
-    model = FlowMaskLite(base_ch=args.base_ch, scales=args.scales, b2_mid=args.b2_mid)
+    if args.init_ckpt is not None:
+        init_ckpt = torch.load(args.init_ckpt, map_location="cpu", weights_only=True)
+        sd = init_ckpt["state"]
+        has_b16 = any(k.startswith("b16.") for k in sd.keys())
+        has_b8 = any(k.startswith("b8.") for k in sd.keys())
+        args.scales = int(init_ckpt.get("scales", 5 if has_b16 else (4 if has_b8 else 3)))
+        args.base_ch = int(init_ckpt.get("base_ch", sd["refine.net.0.bias"].numel()))
+        args.b2_mid = int(init_ckpt.get("b2_mid", sd["b2.net.0.bias"].numel()))
+        model = FlowMaskLite(base_ch=args.base_ch, scales=args.scales, b2_mid=args.b2_mid)
+        model.load_state_dict(sd)
+        print(f"Fine-tuning from {args.init_ckpt} (scales={args.scales}, base_ch={args.base_ch}, b2_mid={args.b2_mid})", flush=True)
+    else:
+        model = FlowMaskLite(base_ch=args.base_ch, scales=args.scales, b2_mid=args.b2_mid)
 
     all_dirs = sorted(p.parent for p in args.data.glob("**/frame0.png") if (p.parent / "frame1.png").exists() and (p.parent / "frame2.png").exists())
     assert all_dirs, f"No triplet folders found in {args.data}"
@@ -413,11 +452,28 @@ def main() -> None:
         flush=True,
     )
 
-    dl_kw = {"prefetch_factor": 4, "persistent_workers": True} if args.workers > 0 else {}
+    if args.lr <= 0:
+        if args.init_ckpt is not None:
+            args.lr = min(3.0e-4, max(1.0e-4, 1.8e-4 * math.sqrt(args.bs / 16.0)))
+            print(f"Auto Fine-Tune LR: {args.lr:.2e} (for --bs {args.bs})", flush=True)
+        else:
+            args.lr = min(1.2e-3, max(2.0e-4, 5.5e-4 * math.sqrt(args.bs / 16.0)))
+            print(f"Auto LR: {args.lr:.2e} (for --bs {args.bs})", flush=True)
+
+    if args.workers < 0:
+        if os.name == "nt" and args.cache_ssd:
+            print("Windows + --cache-ssd: using num_workers=0 to avoid WinError 1455 (pass --workers 2 to overlap SSD I/O).", flush=True)
+            num_workers = 0
+        else:
+            num_workers = 4
+    else:
+        num_workers = args.workers
+    dl_kw = {"prefetch_factor": 2, "persistent_workers": False} if num_workers > 0 else {}
     train_dl = DataLoader(
         TripletDataset(all_dirs, train_idx, args.crop, True, cache_bin, cache_shape),
-        batch_size=args.bs, shuffle=True, num_workers=args.workers,
-        pin_memory=(dev.type == "cuda"), drop_last=True, worker_init_fn=setup_cv_worker, **dl_kw,
+        batch_size=args.bs, shuffle=True, num_workers=num_workers,
+        pin_memory=(dev.type == "cuda"), drop_last=True,
+        worker_init_fn=(setup_cv_worker if num_workers > 0 else None), **dl_kw,
     )
     val_dl = DataLoader(
         TripletDataset(all_dirs, val_idx, args.crop, False, cache_bin, cache_shape),

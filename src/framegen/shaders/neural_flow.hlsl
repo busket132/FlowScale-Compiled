@@ -213,14 +213,18 @@ void main(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3 gid
         float4 p0 = srcArr.SampleLevel(samLinear, float3(suv, 0.0), 0);
         float4 p1 = srcArr.SampleLevel(samLinear, float3(suv, 1.0), 0);
         float2 flowScale = float2(fullSize) / float2(priorSize);
-        float2 f01 = p0.xy * flowScale * (2.0 * tParam);
-        float2 f10 = p0.zw * flowScale * (2.0 * (1.0 - tParam));
+        // Feed refine in priorSize (training) coordinates so 1440p/4K never blows up refine inputs;
+        // warp prev/cur in fullSize coordinates.
+        float2 f01Prior = p0.xy * (2.0 * tParam);
+        float2 f10Prior = p0.zw * (2.0 * (1.0 - tParam));
+        float2 f01Full = f01Prior * flowScale;
+        float2 f10Full = f10Prior * flowScale;
         float mask = 1.0 / (1.0 + exp(-p1.x));
-        float3 wa = prevTex.SampleLevel(samLinear, uv + f01 * fullTexel, 0).rgb;
-        float3 wb = curTex.SampleLevel(samLinear, uv + f10 * fullTexel, 0).rgb;
+        float3 wa = prevTex.SampleLevel(samLinear, uv + f01Full * fullTexel, 0).rgb;
+        float3 wb = curTex.SampleLevel(samLinear, uv + f10Full * fullTexel, 0).rgb;
         dstArr[uint3(dt.xy, 0)] = float4(wa, wb.r);
-        dstArr[uint3(dt.xy, 1)] = float4(wb.gb, f01);
-        dstArr[uint3(dt.xy, 2)] = float4(f10, mask, tParam);
+        dstArr[uint3(dt.xy, 1)] = float4(wb.gb, f01Prior);
+        dstArr[uint3(dt.xy, 2)] = float4(f10Prior, mask, tParam);
         return;
     }
 
@@ -235,8 +239,8 @@ void main(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3 gid
         float2 f01 = p0.xy * flowScale * (2.0 * tParam);
         float2 f10 = p0.zw * flowScale * (2.0 * (1.0 - tParam));
         float mask = 1.0 / (1.0 + exp(-(p1.x + ref.x)));
-        float3 res = 0.1 * tanh(ref.yzw);
+        // Pure flow+mask blend (zero RGB residual hallucination -> no brightness mess at x2/x3/x4)
         dstFlow[dt.xy] = float4(f01, f10);
-        dstMask[dt.xy] = float4(mask, res);
+        dstMask[dt.xy] = float4(mask, 0.0, 0.0, 0.0);
     }
 }
