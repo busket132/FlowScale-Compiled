@@ -202,6 +202,164 @@ class FlowMaskLite(nn.Module):
         return out
 
 
+
+class FeatureEncoder(nn.Module):
+    """Shared 2-layer L2-normalized Siamese encoder for local cost-volume correlation."""
+
+    def __init__(self, out_ch: int = 8):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Conv2d(3, out_ch, 3, padding=1),
+            nn.LeakyReLU(0.1, inplace=True),
+            nn.Conv2d(out_ch, out_ch, 3, padding=1),
+            nn.LeakyReLU(0.1, inplace=True),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        f = self.net(x)
+        return f * torch.rsqrt((f * f).sum(dim=1, keepdim=True) + 1e-4)
+
+
+def local_corr(fa: torch.Tensor, fb: torch.Tensor, dil: int = 1) -> torch.Tensor:
+    """3x3 local dot-product correlation between normalized features fa and fb (9 channels)."""
+    b, c, h, w = fa.shape
+    fb_pad = F.pad(fb, (dil, dil, dil, dil), mode="replicate")
+    out = []
+    for dy in range(3):
+        y0 = dy * dil
+        for dx in range(3):
+            x0 = dx * dil
+            patch = fb_pad[:, :, y0:y0 + h, x0:x0 + w]
+            out.append((fa * patch).sum(dim=1, keepdim=True))
+    return torch.cat(out, dim=1)
+
+
+class FlowCorrLite(nn.Module):
+    """Siamese Feature + Local Cost-Volume Correlation + Multi-Scale Flow network (LSFG-inspired)."""
+
+    def __init__(self, base_ch: int = 16, scales: int = 5, b2_mid: int = 16):
+        super().__init__()
+        self.scales = scales
+        self.onnx_export = False
+        self.enc = FeatureEncoder(8)
+        if scales == 5:
+            self.b16 = ConvBlock(28, base_ch, 5, dw_dilation=2)
+            self.b8 = ConvBlock(27, base_ch, 5, dw_dilation=2)
+            self.b4 = ConvBlock(27, base_ch, 5)
+        elif scales == 4:
+            self.b8 = ConvBlock(28, base_ch, 5, dw_dilation=2)
+            self.b4 = ConvBlock(27, base_ch, 5)
+        else:
+            self.b4 = ConvBlock(28, base_ch, 5)
+        self.b2 = ConvBlock(18, b2_mid, 5)
+        self.refine = ConvBlock(12, base_ch, 4)
+
+    def forward(self, prev: torch.Tensor, cur: torch.Tensor, t: torch.Tensor, return_aux: bool = False):
+        b, _, h, w = prev.shape
+        a4 = F.avg_pool2d(prev, 4)
+        b4 = F.avg_pool2d(cur, 4)
+
+        if self.scales == 5:
+            a16 = F.avg_pool2d(prev, 16)
+            b16 = F.avg_pool2d(cur, 16)
+            fa16, fb16 = self.enc(a16), self.enc(b16)
+            t_map16 = t.view(b, 1, 1, 1).expand(b, 1, a16.shape[2], a16.shape[3])
+            p16 = self.b16(torch.cat([
+                a16, b16, (a16 - b16).abs(), t_map16,
+                local_corr(fa16, fb16, 1), local_corr(fa16, fb16, 2),
+            ], dim=1))
+
+            a8 = F.avg_pool2d(prev, 8)
+            b8 = F.avg_pool2d(cur, 8)
+            fa8, fb8 = self.enc(a8), self.enc(b8)
+            p8_up = F.interpolate(p16, size=a8.shape[-2:], mode="bilinear", align_corners=False)
+            f01_8 = p8_up[:, 0:2] * 2.0
+            f10_8 = p8_up[:, 2:4] * 2.0
+            w_a8 = warp(a8, f01_8, self.onnx_export)
+            w_b8 = warp(b8, f10_8, self.onnx_export)
+            w_fa8 = warp(fa8, f01_8, self.onnx_export)
+            w_fb8 = warp(fb8, f10_8, self.onnx_export)
+            t_map8 = t.view(b, 1, 1, 1).expand(b, 1, a8.shape[2], a8.shape[3])
+            d8 = self.b8(torch.cat([
+                a8, b8, w_a8, w_b8, f01_8, f10_8, p8_up[:, 4:5], t_map8,
+                local_corr(w_fa8, w_fb8, 1),
+            ], dim=1))
+            p8 = torch.cat([f01_8 + d8[:, 0:2], f10_8 + d8[:, 2:4], p8_up[:, 4:5] + d8[:, 4:5]], dim=1)
+
+            fa4, fb4 = self.enc(a4), self.enc(b4)
+            p4_up = F.interpolate(p8, size=a4.shape[-2:], mode="bilinear", align_corners=False)
+            f01_4 = p4_up[:, 0:2] * 2.0
+            f10_4 = p4_up[:, 2:4] * 2.0
+            w_a4 = warp(a4, f01_4, self.onnx_export)
+            w_b4 = warp(b4, f10_4, self.onnx_export)
+            w_fa4 = warp(fa4, f01_4, self.onnx_export)
+            w_fb4 = warp(fb4, f10_4, self.onnx_export)
+            t_map4 = t.view(b, 1, 1, 1).expand(b, 1, a4.shape[2], a4.shape[3])
+            d4 = self.b4(torch.cat([
+                a4, b4, w_a4, w_b4, f01_4, f10_4, p4_up[:, 4:5], t_map4,
+                local_corr(w_fa4, w_fb4, 1),
+            ], dim=1))
+            p4 = torch.cat([f01_4 + d4[:, 0:2], f10_4 + d4[:, 2:4], p4_up[:, 4:5] + d4[:, 4:5]], dim=1)
+        elif self.scales == 4:
+            a8 = F.avg_pool2d(prev, 8)
+            b8 = F.avg_pool2d(cur, 8)
+            fa8, fb8 = self.enc(a8), self.enc(b8)
+            t_map8 = t.view(b, 1, 1, 1).expand(b, 1, a8.shape[2], a8.shape[3])
+            p8 = self.b8(torch.cat([
+                a8, b8, (a8 - b8).abs(), t_map8,
+                local_corr(fa8, fb8, 1), local_corr(fa8, fb8, 2),
+            ], dim=1))
+
+            fa4, fb4 = self.enc(a4), self.enc(b4)
+            p4_up = F.interpolate(p8, size=a4.shape[-2:], mode="bilinear", align_corners=False)
+            f01_4 = p4_up[:, 0:2] * 2.0
+            f10_4 = p4_up[:, 2:4] * 2.0
+            w_a4 = warp(a4, f01_4, self.onnx_export)
+            w_b4 = warp(b4, f10_4, self.onnx_export)
+            w_fa4 = warp(fa4, f01_4, self.onnx_export)
+            w_fb4 = warp(fb4, f10_4, self.onnx_export)
+            t_map4 = t.view(b, 1, 1, 1).expand(b, 1, a4.shape[2], a4.shape[3])
+            d4 = self.b4(torch.cat([
+                a4, b4, w_a4, w_b4, f01_4, f10_4, p4_up[:, 4:5], t_map4,
+                local_corr(w_fa4, w_fb4, 1),
+            ], dim=1))
+            p4 = torch.cat([f01_4 + d4[:, 0:2], f10_4 + d4[:, 2:4], p4_up[:, 4:5] + d4[:, 4:5]], dim=1)
+        else:
+            fa4, fb4 = self.enc(a4), self.enc(b4)
+            t_map4 = t.view(b, 1, 1, 1).expand(b, 1, a4.shape[2], a4.shape[3])
+            p4 = self.b4(torch.cat([
+                a4, b4, (a4 - b4).abs(), t_map4,
+                local_corr(fa4, fb4, 1), local_corr(fa4, fb4, 2),
+            ], dim=1))
+
+        a2 = F.avg_pool2d(prev, 2)
+        b2 = F.avg_pool2d(cur, 2)
+        p2_up = F.interpolate(p4, size=a2.shape[-2:], mode="bilinear", align_corners=False)
+        f01_2 = p2_up[:, 0:2] * 2.0
+        f10_2 = p2_up[:, 2:4] * 2.0
+        w_a2 = warp(a2, f01_2, self.onnx_export)
+        w_b2 = warp(b2, f10_2, self.onnx_export)
+        t_map2 = t.view(b, 1, 1, 1).expand(b, 1, a2.shape[2], a2.shape[3])
+        d2 = self.b2(torch.cat([a2, b2, w_a2, w_b2, f01_2, f10_2, p2_up[:, 4:5], t_map2], dim=1))
+        f01_2 = f01_2 + d2[:, 0:2]
+        f10_2 = f10_2 + d2[:, 2:4]
+        mask_2 = p2_up[:, 4:5] + d2[:, 4:5]
+
+        f01 = F.interpolate(f01_2, size=(h, w), mode="bilinear", align_corners=False) * 2.0
+        f10 = F.interpolate(f10_2, size=(h, w), mode="bilinear", align_corners=False) * 2.0
+        mask_logit = F.interpolate(mask_2, size=(h, w), mode="bilinear", align_corners=False)
+
+        w_a = warp(prev, f01, self.onnx_export)
+        w_b = warp(cur, f10, self.onnx_export)
+        t_map = t.view(b, 1, 1, 1).expand(b, 1, h, w)
+        ref = self.refine(torch.cat([w_a, w_b, f01, f10, torch.sigmoid(mask_logit), t_map], dim=1))
+        mask = torch.sigmoid(mask_logit + ref[:, 0:1])
+        out = torch.clamp(w_a * mask + w_b * (1.0 - mask), 0.0, 1.0)
+        if return_aux:
+            return out, f01, f10
+        return out
+
+
 def build_or_open_ssd_cache(all_dirs: list[Path], cache_dir: Path) -> tuple[Path, tuple[int, ...]]:
     bin_path = cache_dir / "_cache_uint8.bin"
     meta_path = cache_dir / "_cache_meta.json"
@@ -386,6 +544,7 @@ def main() -> None:
     ap.add_argument("--crop", type=int, default=0)
     ap.add_argument("--base-ch", type=int, default=16)
     ap.add_argument("--b2-mid", type=int, default=16)
+    ap.add_argument("--arch", choices=["corr", "lite"], default="corr", help="corr = FlowCorrLite (Siamese+Correlation), lite = FlowMaskLite")
     ap.add_argument("--scales", type=int, choices=[3, 4, 5], default=5)
     ap.add_argument("--workers", type=int, default=-1, help="DataLoader workers (-1 = auto)")
     ap.add_argument("--cache-ssd", action="store_true", help="Pack PNGs once into a fast uint8 SSD memmap")
@@ -418,16 +577,20 @@ def main() -> None:
     if args.init_ckpt is not None:
         init_ckpt = torch.load(args.init_ckpt, map_location="cpu", weights_only=True)
         sd = init_ckpt["state"]
+        has_enc = any(k.startswith("enc.") for k in sd.keys())
+        args.arch = str(init_ckpt.get("arch", "corr" if has_enc else "lite"))
         has_b16 = any(k.startswith("b16.") for k in sd.keys())
         has_b8 = any(k.startswith("b8.") for k in sd.keys())
         args.scales = int(init_ckpt.get("scales", 5 if has_b16 else (4 if has_b8 else 3)))
         args.base_ch = int(init_ckpt.get("base_ch", sd["refine.net.0.bias"].numel()))
         args.b2_mid = int(init_ckpt.get("b2_mid", sd["b2.net.0.bias"].numel()))
-        model = FlowMaskLite(base_ch=args.base_ch, scales=args.scales, b2_mid=args.b2_mid)
+        cls = FlowCorrLite if args.arch == "corr" else FlowMaskLite
+        model = cls(base_ch=args.base_ch, scales=args.scales, b2_mid=args.b2_mid)
         model.load_state_dict(sd)
-        print(f"Fine-tuning from {args.init_ckpt} (scales={args.scales}, base_ch={args.base_ch}, b2_mid={args.b2_mid})", flush=True)
+        print(f"Fine-tuning [{args.arch}] from {args.init_ckpt} (scales={args.scales}, base_ch={args.base_ch}, b2_mid={args.b2_mid})", flush=True)
     else:
-        model = FlowMaskLite(base_ch=args.base_ch, scales=args.scales, b2_mid=args.b2_mid)
+        cls = FlowCorrLite if args.arch == "corr" else FlowMaskLite
+        model = cls(base_ch=args.base_ch, scales=args.scales, b2_mid=args.b2_mid)
 
     all_dirs = sorted(p.parent for p in args.data.glob("**/frame0.png") if (p.parent / "frame1.png").exists() and (p.parent / "frame2.png").exists())
     assert all_dirs, f"No triplet folders found in {args.data}"
@@ -447,7 +610,7 @@ def main() -> None:
     n_params = sum(p.numel() for p in model.parameters())
     gpu_name = torch.cuda.get_device_name(0) if dev.type == "cuda" else "CPU"
     print(
-        f"Device: {gpu_name} | Scales: {args.scales} | Params: {n_params:,} | "
+        f"Device: {gpu_name} | Arch: {args.arch} | Scales: {args.scales} | Params: {n_params:,} | "
         f"Triplets: {len(train_idx)} train / {len(val_idx)} val",
         flush=True,
     )
@@ -530,7 +693,7 @@ def main() -> None:
         if is_best:
             best_val = val_avg
             torch.save(
-                {"state": model.state_dict(), "base_ch": args.base_ch, "b2_mid": args.b2_mid, "scales": args.scales},
+                {"state": model.state_dict(), "arch": args.arch, "base_ch": args.base_ch, "b2_mid": args.b2_mid, "scales": args.scales},
                 args.out / "best.pt",
             )
         if preview_batch is not None and (ep == 1 or ep % 5 == 0 or is_best):

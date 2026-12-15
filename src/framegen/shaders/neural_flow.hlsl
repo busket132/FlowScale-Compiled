@@ -116,6 +116,36 @@ void main(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3 gid
         return;
     }
 
+    if (mode == 8)
+    {
+        const uint os = gid.z;
+        if (os >= 2) return;
+        const uint oc0 = os * 4;
+        const float2 texel = 1.0 / float2(dstSize);
+        const float2 uv0 = (float2(dt.xy) + 0.5) * texel;
+        min16float4 acc = min16float4(weights[bOff + os]);
+        for (int ky = -1; ky <= 1; ++ky)
+        {
+            for (int kx = -1; kx <= 1; ++kx)
+            {
+                float2 suv = clamp(uv0 + float2(kx, ky) * texel, 0.5 * texel, 1.0 - 0.5 * texel);
+                float3 rgb = (tParam < 0.5) ? prevTex.SampleLevel(samLinear, suv, 0).rgb : curTex.SampleLevel(samLinear, suv, 0).rgb;
+                min16float4 v = min16float4(rgb, 0.0);
+                const uint kIdx = uint((ky + 1) * 3 + (kx + 1));
+                acc.x += dot(v, min16float4(weights[wOff + (oc0 + 0) * 9 + kIdx]));
+                acc.y += dot(v, min16float4(weights[wOff + (oc0 + 1) * 9 + kIdx]));
+                acc.z += dot(v, min16float4(weights[wOff + (oc0 + 2) * 9 + kIdx]));
+                acc.w += dot(v, min16float4(weights[wOff + (oc0 + 3) * 9 + kIdx]));
+            }
+        }
+        if (dt.x < dstSize.x && dt.y < dstSize.y)
+        {
+            acc = max(acc, acc * min16float(0.1));
+            dstArr[uint3(dt.xy, os)] = float4(acc);
+        }
+        return;
+    }
+
     if (dt.x >= dstSize.x || dt.y >= dstSize.y) return;
 
     const float2 uv = (float2(dt.xy) + 0.5) / float2(dstSize);
@@ -219,6 +249,91 @@ void main(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3 gid
         float4 d1 = srcArr.Load(int4(p, 1, 0));
         dstArr[uint3(dt.xy, 0)] = float4(p0.xy * 2.0 + d0.xy, p0.zw * 2.0 + d0.zw);
         dstArr[uint3(dt.xy, 1)] = float4(p1.x + d1.x, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    if (mode == 11)
+    {
+        // L2-normalize 8ch (2 slices) feature map from srcArr[0..1] into dstArr[0..1] (tParam<0.5) or [2..3] (tParam>=0.5)
+        float4 f0 = srcArr.Load(int4(p, 0, 0));
+        float4 f1 = srcArr.Load(int4(p, 1, 0));
+        float invN = rsqrt(dot(f0, f0) + dot(f1, f1) + 1e-4);
+        uint baseSlice = (tParam < 0.5) ? 0u : 2u;
+        dstArr[uint3(dt.xy, baseSlice + 0)] = f0 * invN;
+        dstArr[uint3(dt.xy, baseSlice + 1)] = f1 * invN;
+        return;
+    }
+
+    if (mode == 9)
+    {
+        // prep_corr_coarse: RGB + |a-b| + t (10ch) + local_corr(fa,fb,1) (9ch) + local_corr(fa,fb,2) (9ch) = 28ch (7 slices)
+        float3 a = prevTex.SampleLevel(samLinear, uv, 0).rgb;
+        float3 b = curTex.SampleLevel(samLinear, uv, 0).rgb;
+        float3 d = abs(a - b);
+        float4 fa0 = auxArr.Load(int4(p, 0, 0));
+        float4 fa1 = auxArr.Load(int4(p, 1, 0));
+        float c1[9];
+        float c2[9];
+        [unroll] for (int dy = -1; dy <= 1; ++dy)
+        {
+            [unroll] for (int dx = -1; dx <= 1; ++dx)
+            {
+                int idx = (dy + 1) * 3 + (dx + 1);
+                float4 fb0_1 = ReadCh4(auxArr, p + int2(dx, dy), maxP, 2);
+                float4 fb1_1 = ReadCh4(auxArr, p + int2(dx, dy), maxP, 3);
+                c1[idx] = dot(fa0, fb0_1) + dot(fa1, fb1_1);
+                float4 fb0_2 = ReadCh4(auxArr, p + int2(dx * 2, dy * 2), maxP, 2);
+                float4 fb1_2 = ReadCh4(auxArr, p + int2(dx * 2, dy * 2), maxP, 3);
+                c2[idx] = dot(fa0, fb0_2) + dot(fa1, fb1_2);
+            }
+        }
+        dstArr[uint3(dt.xy, 0)] = float4(a, b.r);
+        dstArr[uint3(dt.xy, 1)] = float4(b.gb, d.rg);
+        dstArr[uint3(dt.xy, 2)] = float4(d.b, tParam, c1[0], c1[1]);
+        dstArr[uint3(dt.xy, 3)] = float4(c1[2], c1[3], c1[4], c1[5]);
+        dstArr[uint3(dt.xy, 4)] = float4(c1[6], c1[7], c1[8], c2[0]);
+        dstArr[uint3(dt.xy, 5)] = float4(c2[1], c2[2], c2[3], c2[4]);
+        dstArr[uint3(dt.xy, 6)] = float4(c2[5], c2[6], c2[7], c2[8]);
+        return;
+    }
+
+    if (mode == 10)
+    {
+        // prep_corr_prior: [a, b, w_a, w_b, f01, f10, mask, t] (18ch) + corr(w_fa, w_fb, 1) (9ch) = 27ch (7 slices)
+        // srcArr = prior (w_prev), auxArr = enc features (0..1 = fa, 2..3 = fb) at dstSize
+        float2 suv = ScaleSrcUv(uv);
+        float3 a = prevTex.SampleLevel(samLinear, uv, 0).rgb;
+        float3 b = curTex.SampleLevel(samLinear, uv, 0).rgb;
+        float4 p0 = srcArr.SampleLevel(samLinear, float3(suv, 0.0), 0);
+        float4 p1 = srcArr.SampleLevel(samLinear, float3(suv, 1.0), 0);
+        float2 f01 = p0.xy * 2.0;
+        float2 f10 = p0.zw * 2.0;
+        float mask = p1.x;
+        float3 wa = prevTex.SampleLevel(samLinear, uv + f01 * dstTexel, 0).rgb;
+        float3 wb = curTex.SampleLevel(samLinear, uv + f10 * dstTexel, 0).rgb;
+
+        float2 uvFa = clamp((uv + f01 * dstTexel) * float2(dstSize) / float2(arrSize), 0.5 / float2(arrSize), (float2(dstSize) - 0.5) / float2(arrSize));
+        float4 wfa0 = auxArr.SampleLevel(samLinear, float3(uvFa, 0.0), 0);
+        float4 wfa1 = auxArr.SampleLevel(samLinear, float3(uvFa, 1.0), 0);
+        float c1[9];
+        [unroll] for (int dy = -1; dy <= 1; ++dy)
+        {
+            [unroll] for (int dx = -1; dx <= 1; ++dx)
+            {
+                int idx = (dy + 1) * 3 + (dx + 1);
+                float2 uvFb = clamp((uv + (f10 + float2(dx, dy)) * dstTexel) * float2(dstSize) / float2(arrSize), 0.5 / float2(arrSize), (float2(dstSize) - 0.5) / float2(arrSize));
+                float4 wfb0 = auxArr.SampleLevel(samLinear, float3(uvFb, 2.0), 0);
+                float4 wfb1 = auxArr.SampleLevel(samLinear, float3(uvFb, 3.0), 0);
+                c1[idx] = dot(wfa0, wfb0) + dot(wfa1, wfb1);
+            }
+        }
+        dstArr[uint3(dt.xy, 0)] = float4(a, b.r);
+        dstArr[uint3(dt.xy, 1)] = float4(b.gb, wa.rg);
+        dstArr[uint3(dt.xy, 2)] = float4(wa.b, wb);
+        dstArr[uint3(dt.xy, 3)] = float4(f01, f10);
+        dstArr[uint3(dt.xy, 4)] = float4(mask, tParam, c1[0], c1[1]);
+        dstArr[uint3(dt.xy, 5)] = float4(c1[2], c1[3], c1[4], c1[5]);
+        dstArr[uint3(dt.xy, 6)] = float4(c1[6], c1[7], c1[8], 0.0);
         return;
     }
 

@@ -286,9 +286,9 @@ private:
     CShader neuralFlow_, neuralWarp_;
     CPtr<ID3D11Buffer> neuralCb_, neuralWarpCb_, neuralWeights_;
     CPtr<ID3D11ShaderResourceView> neuralWeightsSrv_;
-    CPtr<ID3D11Texture2D> neuralFeatA_, neuralFeatB_, neuralPrior_, neuralFlowOut_, neuralMaskOut_;
-    CPtr<ID3D11ShaderResourceView> neuralFeatASrv_, neuralFeatBSrv_, neuralPriorSrv_, neuralFlowOutSrv_, neuralMaskOutSrv_;
-    CPtr<ID3D11UnorderedAccessView> neuralFeatAUav_, neuralFeatBUav_, neuralFlowOutUav_, neuralMaskOutUav_;
+    CPtr<ID3D11Texture2D> neuralFeatA_, neuralFeatB_, neuralPrior_, neuralEnc_, neuralFlowOut_, neuralMaskOut_;
+    CPtr<ID3D11ShaderResourceView> neuralFeatASrv_, neuralFeatBSrv_, neuralPriorSrv_, neuralEncSrv_, neuralFlowOutSrv_, neuralMaskOutSrv_;
+    CPtr<ID3D11UnorderedAccessView> neuralFeatAUav_, neuralFeatBUav_, neuralEncUav_, neuralFlowOutUav_, neuralMaskOutUav_;
 #if defined(FS_SURFACE_LIVE_AB)
     CShader surfaceLiveBlend_;
 #endif
