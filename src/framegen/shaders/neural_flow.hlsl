@@ -135,22 +135,37 @@ void main(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3 gid
 
     if (mode == 2)
     {
-        const uint is = dt.z;
-        if (is >= (inCh + 3) / 4) return;
+        // Fused DWConv3x3 + PWConv1x1 (+ optional LeakyReLU) in registers, saving 5 VRAM roundtrips/dispatches.
+        const uint os = dt.z;
+        const uint slices = (outCh + 3) / 4;
+        if (os >= slices) return;
+        const uint oc0 = os * 4;
         const int dil = max(1, int(dilation));
-        min16float4 acc = min16float4(weights[bOff + is]);
-        const uint base = wOff + is * 9;
+        min16float4 acc = min16float4(weights[bOff2 + os]);
 
-        [unroll] for (int ky = -1; ky <= 1; ++ky)
+        for (uint is = 0; is < slices; ++is)
         {
-            [unroll] for (int kx = -1; kx <= 1; ++kx)
+            min16float4 dw = min16float4(weights[bOff + is]);
+            const uint dwBase = wOff + is * 9;
+
+            [unroll] for (int ky = -1; ky <= 1; ++ky)
             {
-                const uint kIdx = uint((ky + 1) * 3 + (kx + 1));
-                min16float4 v = min16float4(ReadCh4(srcArr, p + int2(kx, ky) * dil, maxP, is));
-                acc += v * min16float4(weights[base + kIdx]);
+                [unroll] for (int kx = -1; kx <= 1; ++kx)
+                {
+                    const uint kIdx = uint((ky + 1) * 3 + (kx + 1));
+                    min16float4 v = min16float4(ReadCh4(srcArr, p + int2(kx, ky) * dil, maxP, is));
+                    dw += v * min16float4(weights[dwBase + kIdx]);
+                }
             }
+
+            if (oc0 + 0 < outCh) acc.x += dot(dw, min16float4(weights[wOff2 + (oc0 + 0) * slices + is]));
+            if (oc0 + 1 < outCh) acc.y += dot(dw, min16float4(weights[wOff2 + (oc0 + 1) * slices + is]));
+            if (oc0 + 2 < outCh) acc.z += dot(dw, min16float4(weights[wOff2 + (oc0 + 2) * slices + is]));
+            if (oc0 + 3 < outCh) acc.w += dot(dw, min16float4(weights[wOff2 + (oc0 + 3) * slices + is]));
         }
-        dstArr[uint3(dt.xy, is)] = float4(acc);
+
+        if (act == 1) acc = max(acc, acc * min16float(0.1));
+        dstArr[uint3(dt.xy, os)] = float4(acc);
         return;
     }
 

@@ -2619,28 +2619,18 @@ bool FrameGen::DispatchNeuralHlsl(double t, ID3D11UnorderedAccessView* destinati
         dispatchFlow(c0, midSlices, srv(aIsSrc), nullptr, uav(!aIsSrc), false);
         aIsSrc = !aIsSrc;
 
-        // net.2: DWConv3x3(dwDil) (cmid)
+        // net.2 + net.3: Fused DWConv3x3(dwDil) + PWConv1x1 + LeakyReLU
         NeuralFlowCb c1{};
         c1.dstSize[0] = dw; c1.dstSize[1] = dh;
         c1.srcSize[0] = dw; c1.srcSize[1] = dh;
         c1.fullSize[0] = w_; c1.fullSize[1] = h_;
         c1.arrSize[0] = w2; c1.arrSize[1] = h2;
-        c1.mode = 2; c1.inCh = cmid; c1.outCh = cmid; c1.act = 0; c1.dilation = dwDil;
+        c1.mode = 2; c1.inCh = cmid; c1.outCh = cmid; c1.act = 1; c1.dilation = dwDil;
         c1.bOff = off; off += midSlices;
         c1.wOff = off; off += midSlices * 9u;
+        c1.bOff2 = off; off += midSlices;
+        c1.wOff2 = off; off += cmid * midSlices;
         dispatchFlow(c1, midSlices, srv(aIsSrc), nullptr, uav(!aIsSrc), false);
-        aIsSrc = !aIsSrc;
-
-        // net.3: PWConv1x1 (cmid -> cmid) + LeakyReLU
-        NeuralFlowCb c2{};
-        c2.dstSize[0] = dw; c2.dstSize[1] = dh;
-        c2.srcSize[0] = dw; c2.srcSize[1] = dh;
-        c2.fullSize[0] = w_; c2.fullSize[1] = h_;
-        c2.arrSize[0] = w2; c2.arrSize[1] = h2;
-        c2.mode = 7; c2.inCh = cmid; c2.outCh = cmid; c2.act = 1;
-        c2.bOff = off; off += midSlices;
-        c2.wOff = off; off += cmid * midSlices;
-        dispatchFlow(c2, midSlices, srv(aIsSrc), nullptr, uav(!aIsSrc), false);
         aIsSrc = !aIsSrc;
 
         // net.5: Conv3x3 (cmid -> cout)
