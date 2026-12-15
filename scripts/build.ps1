@@ -12,6 +12,12 @@ if (-not $env:VCPKG_ROOT) {
 
 $preset = if ($Neural) { "windows-release-neural" } else { "windows-release" }
 
+$buildDir = if ($Neural) { "build-neural" } else { "build" }
+$packageName = if ($Neural) { "FlowScale-portable-neural" } else { "FlowScale-portable" }
+if ($Neural) {
+    powershell -ExecutionPolicy Bypass -File "$PSScriptRoot\fetch-onnxruntime.ps1"
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
 Write-Host "== Configure ($preset)" -ForegroundColor Cyan
 cmake --preset $preset
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -20,6 +26,11 @@ Write-Host "== Build" -ForegroundColor Cyan
 cmake --build --preset $preset --config Release
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+Write-Host "== Test math and compile runtime shaders" -ForegroundColor Cyan
+ctest --test-dir $buildDir -C Release --no-tests=error --output-on-failure
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
 Write-Host "== Collect package" -ForegroundColor Cyan
-powershell -ExecutionPolicy Bypass -File "$PSScriptRoot\package.ps1" -BuildDir build\Release -Name FlowScale-portable
-Write-Host "Done (run dist\FlowScale-portable.zip contents)" -ForegroundColor Green
+powershell -ExecutionPolicy Bypass -File "$PSScriptRoot\package.ps1" -BuildDir "$buildDir\Release" -Name $packageName
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+Write-Host "Done (run dist\$packageName.zip contents)" -ForegroundColor Green

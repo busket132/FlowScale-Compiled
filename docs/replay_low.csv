@@ -1,0 +1,7 @@
+schedule,min_period_multiplier,capacity_drops,late_drops,recoveries,gen,gap_p95,gap_p99,endpoint_age_p50,endpoint_age_p95
+recorded,1.000,0,22,196,2617,13.861,17.973,26.610,34.729
+candidate,1.000,0,8,90,2625,13.788,16.548,26.847,33.090
+recorded,1.100,0,62,196,2592,13.894,18.054,26.668,34.850
+candidate,1.100,0,50,91,2602,13.788,16.548,26.932,33.113
+recorded,1.250,0,138,196,2560,13.920,18.054,26.984,34.977
+candidate,1.250,0,128,93,2563,13.800,16.547,27.127,33.186

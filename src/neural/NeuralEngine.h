@@ -12,7 +12,9 @@
 #include "core/Settings.h"
 #include "util/Common.h"
 
+#ifdef FS_WITH_NEURAL
 struct OrtSession;      // opaque (ORT C++ API hidden from the rest of the build)
+#endif
 
 namespace fs {
 
@@ -48,7 +50,12 @@ public:
     const std::wstring& ProviderName() const { return provider_; }
 
 private:
+#ifdef FS_WITH_NEURAL
     std::unique_ptr<OrtSession> upscale_, interp_;
+#else
+    void* upscale_ = nullptr;
+    void* interp_ = nullptr;
+#endif
     std::wstring provider_ = L"cpu";
     bool dmlAvailable_ = false;
 };

@@ -3,13 +3,14 @@
 // The UI is NOT native widgets: the window background, sidebar, section
 // panels, sliders, switches and the accent Scale button are all painted
 // every frame with D2D (anti-aliased rounded rects) and DWrite text.
-// Only the combos (target / FG mode / quality) and the FPS-cap
+// Only the combos (GPU / FG mode / quality / pacing / overlay detail) and the FPS-cap
 // edit remain native, restyled dark via owner-draw + DarkMode_Explorer.
 #pragma once
 #include "core/Engine.h"
 #include "core/Profile.h"
 #include <d2d1_1.h>
 #include <dwrite.h>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -26,17 +27,23 @@ private:
 
     // ---- geometry (physical pixels, computed by Layout) ----
     struct Geo {
-        RECT scaleBtn{}, refresh{}, plus{}, minus{};
-        RECT slArt{};                                   // artifact-suppression slider
-        RECT swHud{}, swPred{};                           // switch rects
-        std::vector<RECT> profileRows;                   // [0] = "Default"
+        RECT scaleBtn{}, plus{}, minus{};
+        RECT slFlowScale{};                             // optical flow scale slider (25%-100%)
+        RECT swHud{}, swDiagnostics{}, swNeuralHlsl{}, swNeuralPerf{}; // switch rects
+#if defined(FS_SURFACE_LIVE_AB)
+        RECT swSurfaceLiveAb{};
+#endif
+        std::vector<RECT> profileRows;                   // built-in presets, then user presets
     } geo_;
 
     // Virtual (painted) hit ids.
     enum {
-        HIT_NONE = 0, HIT_SCALE, HIT_REFRESH, HIT_PLUS, HIT_MINUS,
-        HIT_SL_ART,
-        HIT_SW_HUD, HIT_SW_PRED,
+        HIT_NONE = 0, HIT_SCALE, HIT_PLUS, HIT_MINUS,
+        HIT_SL_FLOW_SCALE,
+        HIT_SW_HUD, HIT_SW_DIAGNOSTICS, HIT_SW_NEURAL_HLSL, HIT_SW_NEURAL_PERF,
+#if defined(FS_SURFACE_LIVE_AB)
+        HIT_SW_SURFACE_LIVE_AB,
+#endif
         HIT_PROFILE = 100,                               // + row index
     };
 
@@ -62,14 +69,18 @@ private:
     void    SyncComboSelections();
     void    CollectSettings(Settings& s) const;
     void    ApplySettingsLive();
-    void    RefreshTargetList();
+    bool    SaveCurrentPreset();
+    Settings LoadPreset(int index) const;
+    void    TrackActiveWindow();
     void    RefreshGpuList();
     void    RefreshProfileRows();
-    void    SelectProfile(int idx);                      // 0 = Default
-    void    SaveCurrentAsProfile();
+    void    SelectProfile(int idx);
+    void    BeginSavePreset();
+    void    CommitSavePreset();
+    void    CancelSavePreset();
     void    DeleteSelectedProfile();
 
-    void    BeginCountdown();                            // 5..1 then StartEngine
+    void    BeginCountdown();                            // 2..1 then StartEngine
     void    CancelCountdown(const wchar_t* why);
     void    CountTick();
     void    StartEngine();
@@ -82,7 +93,7 @@ private:
 
     static constexpr wchar_t kClass[] = L"FlowScaleMainWnd";
     // Logical (96 dpi) design size of the client area.
-    static constexpr int kClientW = 760, kClientH = 744, kSidebarW = 224;
+    static constexpr int kClientW = 760, kClientH = 820, kSidebarW = 224;
 
     // ---- window / DPI ----
     HWND     hwnd_ = nullptr;
@@ -92,12 +103,15 @@ private:
     float Dpf(float v) const { return v * float(dpi_) / 96.f; }
 
     // ---- native controls ----
-    enum { IDC_TARGET = 101, IDC_GPU, IDC_FGMODE, IDC_QUAL, IDC_FPS_CAP, IDC_PRESENT_MODE };
-    std::vector<TargetWindow> targets_;
+    enum { IDC_GPU = 101, IDC_FGMODE, IDC_FPS_CAP, IDC_PRESENT_MODE, IDC_PACING, IDC_OVERLAY_MODE, IDC_PRESET_NAME };
+    std::optional<TargetWindow> activeTarget_;
     std::vector<GpuAdapterInfo> gpuAdapters_;
     ProfileStore profiles_;
-    std::vector<std::wstring> profileNames_;             // [0] = L"Default"
+    bool presetDirty_ = false;
+    std::vector<std::wstring> profileNames_;             // built-ins first, then saved user presets
     int  selProfile_ = 0;
+    int  profileScrollOffset_ = 0;
+    HWND presetNameEdit_ = nullptr;
     HFONT gfont_ = nullptr;                              // Segoe UI for native ctrls
     HBRUSH gdiPanelBrush_ = nullptr;                     // dark ctl background
 
@@ -110,6 +124,9 @@ private:
     std::vector<std::pair<unsigned, CPtr<ID2D1SolidColorBrush>>> brushCache_;
 
     // ---- state ----
+#if defined(FS_SURFACE_LIVE_AB)
+    bool     surfaceLiveAb_ = false;                     // independent of presets
+#endif
     Settings ui_;                                        // slider/toggle/checkbox values
     int      hover_ = HIT_NONE;
     int      drag_ = 0;                                  // slider hit id being dragged
@@ -118,7 +135,7 @@ private:
     bool     building_ = false;                          // suppress live-apply while syncing
     bool     startFailed_ = false;                       // retain startup error until next attempt
     std::wstring statusText_ = L"Stopped";
-    static constexpr UINT_PTR kTimerStatus = 4, kTimerCount = 5;
+    static constexpr UINT_PTR kTimerStatus = 4, kTimerCount = 5, kTimerTrack = 6;
 };
 
 } // namespace fs

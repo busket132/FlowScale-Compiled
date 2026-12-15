@@ -5,22 +5,37 @@
 
 namespace fs {
 
-enum class FgMode    { Off, X2, X3, X4 };
+enum class FgMode    { Off, X2, X3, X4, Adaptive };
 enum class FgQuality { Performance, Balanced, Quality };
-enum class PresentMode { VSync, ImmediateTearing };
+enum class PresentMode { VSync, ImmediateTearing, Default };
+enum class PacingPreset { Responsive, Balanced, Smooth };
+enum class OverlayMode { Basic, Extended };
 
 struct Settings {
     FgMode     fgMode     = FgMode::X2;   // FG is the primary feature; x2 is the default
     FgQuality  fgQuality  = FgQuality::Balanced;
-    // ImmediateTearing presents without waiting for VBlank. On a VRR display
-    // this enables variable-refresh presentation; on fixed-refresh displays
-    // visible tearing is possible. DXGI capability is checked at runtime.
-    PresentMode presentMode = PresentMode::ImmediateTearing;
-    bool       predictive = false;        // extrapolate motion for a short interval beyond the newest source frame (lower latency)
+    // Pace the default output at vertical refresh. ImmediateTearing remains
+    // available for VRR displays; unsynchronized Default is an explicit opt-in.
+    PresentMode presentMode = PresentMode::VSync;
+    PacingPreset pacingPreset = PacingPreset::Balanced;
+    OverlayMode overlayMode = OverlayMode::Basic;
+    bool       predictive = false;        // adds one evenly spaced generated frame per source interval
+    bool       generatedOnlyOutput = false; // diagnostic: submit only FrameGen-rendered textures
+    bool       captureDiagnostics = false;  // dump one source pair, generated samples and flow maps
+    bool       neuralHlsl = true;           // use native HLSL neural interpolation (FlowMaskLite)
+    float      flowScale = 0.75f;           // 0.25..1.00: neural flow grid scale (like lsfg-vk)
+    bool       neuralPerformance = false;   // skip heaviest 1/2-res block for higher FPS
+#if defined(FS_SURFACE_LIVE_AB)
+    bool       surfaceLiveAb = false;  // session-only UI choice; never saved in a preset
+#endif
+    int        gridDensity = 0; // 0 auto, 1 half, 2 three quarters, 3 full
     float      artifactSuppression = 0.50f; // 0..1: clamps flow + occlusion strength
     bool       showHud    = true;
     int        fpsCap     = 0;            // 0 = display refresh; else hard present cap
     uint64_t   gpuAdapterLuid = 0;        // 0 = automatic (prefer discrete NVIDIA)
+    
+    // Mobile GPU optimization (auto-detected for RTX 3070 Laptop, can be forced)
+    bool       mobileOptimization = false;  // Aggressive grid/search reduction for laptops
 
     // Target descriptor (what we capture).
     HWND       targetHwnd = nullptr;
@@ -34,6 +49,8 @@ struct Settings {
     // ---- conversions for the UI layer ----
     static const wchar_t* FgModeName(FgMode m);
     static const wchar_t* FgQualityName(FgQuality q);
+    static const wchar_t* PacingPresetName(PacingPreset p);
+    static const wchar_t* OverlayModeName(OverlayMode m);
 };
 
 } // namespace fs

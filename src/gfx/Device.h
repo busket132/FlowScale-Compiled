@@ -32,6 +32,7 @@ public:
 
     std::wstring AdapterName() const;
     uint64_t AdapterLuid() const;
+    bool IsIntegratedGpu() const;
     static std::vector<GpuAdapterInfo> EnumerateAdapters();
 
 private:

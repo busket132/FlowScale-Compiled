@@ -10,10 +10,13 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
-      build_neural:
-        description: "Also build the ONNX Runtime neural variant"
+      build_rife:
+        description: "Also build Windows x64 with RIFE DirectML"
         type: boolean
         default: true
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -25,16 +28,15 @@ jobs:
     uses: ./.github/workflows/build-windows.yml
     with:
       neural: false
-      artifact_name: FlowScale-win64
+      surface_probe: ${{ github.ref == 'refs/heads/test/surface-separation' }}
+      surface_live_ab: ${{ github.ref == 'refs/heads/test/surface-separation-live' }}
+      artifact_name: ${{ github.ref == 'refs/heads/test/surface-separation-live' && 'FlowScale-win64-surface-live-ab' || github.ref == 'refs/heads/test/surface-separation' && 'FlowScale-win64-surface-probe' || 'FlowScale-win64' }}
 
-  windows-neural:
-    name: Windows x64 (ONNX neural)
-    # Runs on every push/PR; on manual dispatch it follows the checkbox.
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_neural }}
-    uses: ./.github/workflows/build-windows.yml
-    with:
-      neural: true
-      artifact_name: FlowScale-win64-neural
+  windows-rife:
+    name: Windows x64 (RIFE DirectML)
+    # Matches the previous neural job: every push/PR, optional for manual CI.
+    if: ${{ github.ref != 'refs/heads/test/surface-separation' && github.ref != 'refs/heads/test/surface-separation-live' && (github.event_name != 'workflow_dispatch' || inputs.build_rife) }}
+    uses: ./.github/workflows/rife-windows.yml
 
   linux-tests:
     name: Linux (portable math tests + Windows-TU syntax check)
@@ -55,3 +57,11 @@ jobs:
       # target on the fast Linux runner, before the Windows jobs waste minutes.
       - name: Windows-TU syntax check (stub SDK)
         run: bash scripts/syntax-check.sh
+
+      - name: Live Surface A/B Windows-TU syntax check (stub SDK)
+        if: github.ref == 'refs/heads/test/surface-separation-live'
+        run: |
+          g++ -fsyntax-only -std=c++20 -Wno-unknown-pragmas \
+            -DNOMINMAX -DWIN32_LEAN_AND_MEAN -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 \
+            '-DFS_VERSION="0.1.0"' -DFS_SURFACE_PROBE=1 -DFS_SURFACE_LIVE_AB=1 -Itools/win-stubs/include -Isrc \
+            src/app/MainWindow.cpp src/core/Engine.cpp src/framegen/FrameGen.cpp

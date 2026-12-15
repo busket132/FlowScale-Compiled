@@ -1,4 +1,13 @@
 build/
+build-neural/
+vcpkg-tool/
+__pycache__/
+*.pyc
+*.log
+*.pdb
+*.obj
+*.err
+/diagnostics/
 build-tests/
 out/
 dist/
@@ -14,3 +23,12 @@ vcpkg_installed/
 !docs/**/*.onnx
 bin/models/*
 !bin/models/README.md
+# Model_training local artifacts
+Model_training/.venv/
+Model_training/videos/
+Model_training/dataset_triplets/
+Model_training/runs/
+Model_training/cookies.txt
+Model_training/*.bin
+Model_training/*.jpg
+Model_training/*.png

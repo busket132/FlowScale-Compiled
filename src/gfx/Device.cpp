@@ -214,4 +214,11 @@ uint64_t Device::AdapterLuid() const {
     return PackLuid(d.AdapterLuid);
 }
 
+bool Device::IsIntegratedGpu() const {
+    if (!adapter_) return false;
+    DXGI_ADAPTER_DESC1 d{};
+    if (FAILED(adapter_->GetDesc1(&d))) return false;
+    return d.VendorId == 0x8086 || d.DedicatedVideoMemory < (512ull << 20);
+}
+
 } // namespace fs

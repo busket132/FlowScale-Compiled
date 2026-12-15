@@ -1,0 +1,496 @@
+#!/usr/bin/env python3
+"""Lightweight Flow+Occlusion Mask interpolator training for FlowScale (triplet dataset).
+
+Optimized for RTX 3070:
+  - F.grid_sample during training (zero GatherElements overhead) + GatherElements on ONNX export
+  - uint8 -> GPU transfer (4x less PCIe/pin_memory traffic, BGR->RGB & /255 on GPU)
+  - Zero per-step CPU-GPU sync (GPU loss accumulation)
+  - Optional --cache-ssd: one-time pack of PNG triplets into a single uint8 memmap (~10.4 GB for 5k clips)
+  - cudnn.benchmark = True
+
+Supports:
+  --scales 4 (default): 1/8 (dilated DWConv) -> 1/4 -> 1/2 -> 1/1 (~60-80 px receptive field)
+  --scales 3:           1/4 -> 1/2 -> 1/1 (~20 px receptive field)
+
+Usage:
+    python train_triplets.py --data ".\\dataset_triplets" --epochs 40 --bs 32 --lr 6e-4 --crop 256 --cache-ssd
+    python train_triplets.py --export-only --ckpt runs/flowmask/best.pt --onnx runs/flowmask/neural_fg.onnx
+"""
+
+import argparse
+import json
+import math
+import random
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import Image
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import DataLoader, Dataset
+from tqdm import tqdm
+
+_GRID_CACHE: dict[tuple[int, int, str, torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_grid(h: int, w: int, device: torch.device, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+    key = (h, w, str(device), dtype)
+    cached = _GRID_CACHE.get(key)
+    if cached is None:
+        gy, gx = torch.meshgrid(
+            torch.arange(h, device=device, dtype=dtype),
+            torch.arange(w, device=device, dtype=dtype),
+            indexing="ij",
+        )
+        cached = (gx.unsqueeze(0), gy.unsqueeze(0))
+        _GRID_CACHE[key] = cached
+    return cached
+
+
+def warp(x: torch.Tensor, flow: torch.Tensor, onnx_safe: bool = False) -> torch.Tensor:
+    """Fast native grid_sample during training; GatherElements for DirectML-safe ONNX export."""
+    b, c, h, w = x.shape
+    gx, gy = _get_grid(h, w, x.device, flow.dtype)
+
+    if not onnx_safe:
+        nx = (gx + flow[:, 0]) * (2.0 / max(1, w - 1)) - 1.0
+        ny = (gy + flow[:, 1]) * (2.0 / max(1, h - 1)) - 1.0
+        grid = torch.stack((nx, ny), dim=-1)
+        return F.grid_sample(x, grid, mode="bilinear", padding_mode="border", align_corners=True)
+
+    px = (gx + flow[:, 0]).clamp(0.0, float(w - 1))
+    py = (gy + flow[:, 1]).clamp(0.0, float(h - 1))
+
+    x0 = px.floor().long()
+    y0 = py.floor().long()
+    x1 = (x0 + 1).clamp(max=w - 1)
+    y1 = (y0 + 1).clamp(max=h - 1)
+
+    wx = (px - x0.to(px.dtype)).unsqueeze(1)
+    wy = (py - y0.to(py.dtype)).unsqueeze(1)
+
+    x_flat = x.reshape(b, c, h * w)
+
+    def sample(yy: torch.Tensor, xx: torch.Tensor) -> torch.Tensor:
+        idx = (yy * w + xx).reshape(b, 1, h * w).expand(b, c, h * w)
+        return torch.gather(x_flat, 2, idx).reshape(b, c, h, w)
+
+    v00 = sample(y0, x0)
+    v01 = sample(y0, x1)
+    v10 = sample(y1, x0)
+    v11 = sample(y1, x1)
+    return (v00 * (1.0 - wx) + v01 * wx) * (1.0 - wy) + (v10 * (1.0 - wx) + v11 * wx) * wy
+
+
+class ConvBlock(nn.Module):
+    def __init__(self, cin: int, cmid: int, cout: int, dw_dilation: int = 1):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Conv2d(cin, cmid, 3, padding=1),
+            nn.LeakyReLU(0.1, inplace=True),
+            nn.Conv2d(cmid, cmid, 3, padding=dw_dilation, dilation=dw_dilation, groups=cmid),
+            nn.Conv2d(cmid, cmid, 1),
+            nn.LeakyReLU(0.1, inplace=True),
+            nn.Conv2d(cmid, cout, 3, padding=1),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
+
+
+class FlowMaskLite(nn.Module):
+    """Fast multi-scale bidirectional flow + occlusion mask network for iGPU/HLSL & ONNX."""
+
+    def __init__(self, base_ch: int = 16, scales: int = 5, b2_mid: int = 16):
+        super().__init__()
+        self.scales = scales
+        self.onnx_export = False
+        if scales == 5:
+            self.b16 = ConvBlock(10, base_ch, 5, dw_dilation=2)
+            self.b8 = ConvBlock(18, base_ch, 5, dw_dilation=2)
+            self.b4 = ConvBlock(18, base_ch, 5)
+        elif scales == 4:
+            self.b8 = ConvBlock(10, base_ch, 5, dw_dilation=2)
+            self.b4 = ConvBlock(18, base_ch, 5)
+        else:
+            self.b4 = ConvBlock(10, base_ch, 5)
+        self.b2 = ConvBlock(18, b2_mid, 5)
+        self.refine = ConvBlock(12, base_ch, 4)
+
+    def forward(self, prev: torch.Tensor, cur: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+        b, _, h, w = prev.shape
+        a4 = F.avg_pool2d(prev, 4)
+        b4 = F.avg_pool2d(cur, 4)
+
+        if self.scales == 5:
+            a16 = F.avg_pool2d(prev, 16)
+            b16 = F.avg_pool2d(cur, 16)
+            t_map16 = t.view(b, 1, 1, 1).expand(b, 1, a16.shape[2], a16.shape[3])
+            p16 = self.b16(torch.cat([a16, b16, (a16 - b16).abs(), t_map16], dim=1))
+
+            a8 = F.avg_pool2d(prev, 8)
+            b8 = F.avg_pool2d(cur, 8)
+            p8_up = F.interpolate(p16, size=a8.shape[-2:], mode="bilinear", align_corners=False)
+            f01_8 = p8_up[:, 0:2] * 2.0
+            f10_8 = p8_up[:, 2:4] * 2.0
+            w_a8 = warp(a8, f01_8, self.onnx_export)
+            w_b8 = warp(b8, f10_8, self.onnx_export)
+            t_map8 = t.view(b, 1, 1, 1).expand(b, 1, a8.shape[2], a8.shape[3])
+            d8 = self.b8(torch.cat([a8, b8, w_a8, w_b8, f01_8, f10_8, p8_up[:, 4:5], t_map8], dim=1))
+            p8 = torch.cat([f01_8 + d8[:, 0:2], f10_8 + d8[:, 2:4], p8_up[:, 4:5] + d8[:, 4:5]], dim=1)
+
+            p4_up = F.interpolate(p8, size=a4.shape[-2:], mode="bilinear", align_corners=False)
+            f01_4 = p4_up[:, 0:2] * 2.0
+            f10_4 = p4_up[:, 2:4] * 2.0
+            w_a4 = warp(a4, f01_4, self.onnx_export)
+            w_b4 = warp(b4, f10_4, self.onnx_export)
+            t_map4 = t.view(b, 1, 1, 1).expand(b, 1, a4.shape[2], a4.shape[3])
+            d4 = self.b4(torch.cat([a4, b4, w_a4, w_b4, f01_4, f10_4, p4_up[:, 4:5], t_map4], dim=1))
+            p4 = torch.cat([f01_4 + d4[:, 0:2], f10_4 + d4[:, 2:4], p4_up[:, 4:5] + d4[:, 4:5]], dim=1)
+        elif self.scales == 4:
+            a8 = F.avg_pool2d(prev, 8)
+            b8 = F.avg_pool2d(cur, 8)
+            t_map8 = t.view(b, 1, 1, 1).expand(b, 1, a8.shape[2], a8.shape[3])
+            p8 = self.b8(torch.cat([a8, b8, (a8 - b8).abs(), t_map8], dim=1))
+
+            p4_up = F.interpolate(p8, size=a4.shape[-2:], mode="bilinear", align_corners=False)
+            f01_4 = p4_up[:, 0:2] * 2.0
+            f10_4 = p4_up[:, 2:4] * 2.0
+            w_a4 = warp(a4, f01_4, self.onnx_export)
+            w_b4 = warp(b4, f10_4, self.onnx_export)
+            t_map4 = t.view(b, 1, 1, 1).expand(b, 1, a4.shape[2], a4.shape[3])
+            d4 = self.b4(torch.cat([a4, b4, w_a4, w_b4, f01_4, f10_4, p4_up[:, 4:5], t_map4], dim=1))
+            p4 = torch.cat([f01_4 + d4[:, 0:2], f10_4 + d4[:, 2:4], p4_up[:, 4:5] + d4[:, 4:5]], dim=1)
+        else:
+            t_map4 = t.view(b, 1, 1, 1).expand(b, 1, a4.shape[2], a4.shape[3])
+            p4 = self.b4(torch.cat([a4, b4, (a4 - b4).abs(), t_map4], dim=1))
+
+        a2 = F.avg_pool2d(prev, 2)
+        b2 = F.avg_pool2d(cur, 2)
+        p2_up = F.interpolate(p4, size=a2.shape[-2:], mode="bilinear", align_corners=False)
+        f01_2 = p2_up[:, 0:2] * 2.0
+        f10_2 = p2_up[:, 2:4] * 2.0
+        w_a2 = warp(a2, f01_2, self.onnx_export)
+        w_b2 = warp(b2, f10_2, self.onnx_export)
+        t_map2 = t.view(b, 1, 1, 1).expand(b, 1, a2.shape[2], a2.shape[3])
+        d2 = self.b2(torch.cat([a2, b2, w_a2, w_b2, f01_2, f10_2, p2_up[:, 4:5], t_map2], dim=1))
+        f01_2 = f01_2 + d2[:, 0:2]
+        f10_2 = f10_2 + d2[:, 2:4]
+        mask_2 = p2_up[:, 4:5] + d2[:, 4:5]
+
+        f01 = F.interpolate(f01_2, size=(h, w), mode="bilinear", align_corners=False) * 2.0
+        f10 = F.interpolate(f10_2, size=(h, w), mode="bilinear", align_corners=False) * 2.0
+        mask_logit = F.interpolate(mask_2, size=(h, w), mode="bilinear", align_corners=False)
+
+        w_a = warp(prev, f01, self.onnx_export)
+        w_b = warp(cur, f10, self.onnx_export)
+        t_map = t.view(b, 1, 1, 1).expand(b, 1, h, w)
+        ref = self.refine(torch.cat([w_a, w_b, f01, f10, torch.sigmoid(mask_logit), t_map], dim=1))
+        mask = torch.sigmoid(mask_logit + ref[:, 0:1])
+        res = 0.1 * torch.tanh(ref[:, 1:4])
+        blended = w_a * mask + w_b * (1.0 - mask)
+        return torch.clamp(blended + res, 0.0, 1.0)
+
+
+def build_or_open_ssd_cache(all_dirs: list[Path], cache_dir: Path) -> tuple[Path, tuple[int, ...]]:
+    bin_path = cache_dir / "_cache_uint8.bin"
+    meta_path = cache_dir / "_cache_meta.json"
+    if bin_path.exists() and meta_path.exists():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if meta.get("count") == len(all_dirs):
+            return bin_path, tuple(meta["shape"])
+
+    sample = cv2.imdecode(np.fromfile(str(all_dirs[0] / "frame0.png"), dtype=np.uint8), cv2.IMREAD_COLOR)
+    h, w, c = sample.shape
+    shape = (len(all_dirs), 3, h, w, c)
+    gb = (np.prod(shape) / (1024 ** 3))
+    print(f"Building SSD uint8 memmap cache ({len(all_dirs)} triplets, {gb:.2f} GB) -> {bin_path}", flush=True)
+    mm = np.memmap(bin_path, dtype=np.uint8, mode="w+", shape=shape)
+    for i, d in enumerate(tqdm(all_dirs, desc="Caching triplets", unit="clip", dynamic_ncols=True)):
+        for j, name in enumerate(("frame0.png", "frame1.png", "frame2.png")):
+            img = cv2.imdecode(np.fromfile(str(d / name), dtype=np.uint8), cv2.IMREAD_COLOR)
+            mm[i, j] = img
+    mm.flush()
+    del mm
+    meta_path.write_text(json.dumps({"count": len(all_dirs), "shape": list(shape)}), encoding="utf-8")
+    return bin_path, shape
+
+
+class TripletDataset(Dataset):
+    def __init__(
+        self,
+        dirs: list[Path],
+        indices: list[int],
+        crop: int = 256,
+        train: bool = True,
+        cache_bin: Path | None = None,
+        cache_shape: tuple[int, ...] | None = None,
+    ):
+        self.dirs = dirs
+        self.indices = indices
+        self.crop = crop
+        self.train = train
+        self.cache_bin = cache_bin
+        self.cache_shape = cache_shape
+        self._mm = None
+
+    def __len__(self) -> int:
+        return len(self.indices)
+
+    @staticmethod
+    def _load_png(path: Path) -> torch.Tensor:
+        buf = np.fromfile(str(path), dtype=np.uint8)
+        bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+        if bgr is None:
+            raise ValueError(f"Could not decode image: {path}")
+        return torch.from_numpy(bgr).permute(2, 0, 1)
+
+    def _get_triplet(self, idx: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        real_idx = self.indices[idx]
+        if self.cache_bin is not None and self.cache_shape is not None:
+            if self._mm is None:
+                self._mm = np.memmap(self.cache_bin, dtype=np.uint8, mode="r", shape=self.cache_shape)
+            arr = self._mm[real_idx]  # [3, H, W, 3] BGR uint8
+            f0 = torch.from_numpy(np.array(arr[0])).permute(2, 0, 1)
+            f1 = torch.from_numpy(np.array(arr[1])).permute(2, 0, 1)
+            f2 = torch.from_numpy(np.array(arr[2])).permute(2, 0, 1)
+            return f0, f1, f2
+        d = self.dirs[real_idx]
+        return (
+            self._load_png(d / "frame0.png"),
+            self._load_png(d / "frame1.png"),
+            self._load_png(d / "frame2.png"),
+        )
+
+    def __getitem__(self, idx: int):
+        f0, f1, f2 = self._get_triplet(idx)
+
+        _, h, w = f0.shape
+        if self.crop > 0 and h >= self.crop and w >= self.crop:
+            if self.train:
+                y0 = random.randint(0, h - self.crop)
+                x0 = random.randint(0, w - self.crop)
+            else:
+                y0 = (h - self.crop) // 2
+                x0 = (w - self.crop) // 2
+            f0 = f0[:, y0:y0 + self.crop, x0:x0 + self.crop]
+            f1 = f1[:, y0:y0 + self.crop, x0:x0 + self.crop]
+            f2 = f2[:, y0:y0 + self.crop, x0:x0 + self.crop]
+
+        if self.train:
+            if random.random() < 0.5:
+                f0, f1, f2 = f0.flip(-1), f1.flip(-1), f2.flip(-1)
+            if random.random() < 0.5:
+                f0, f1, f2 = f0.flip(-2), f1.flip(-2), f2.flip(-2)
+            if random.random() < 0.5:
+                f0, f2 = f2, f0
+
+        if self.train:
+            r = random.random()
+            if r < 0.10:
+                return f0, f2, torch.tensor(0.0, dtype=torch.float32), f0
+            if r < 0.20:
+                return f0, f2, torch.tensor(1.0, dtype=torch.float32), f2
+        return f0, f2, torch.tensor(0.5, dtype=torch.float32), f1
+
+
+def setup_cv_worker(_worker_id: int) -> None:
+    cv2.setNumThreads(1)
+
+
+def to_device_batch(batch, dev: torch.device):
+    prev, cur, t, gt = batch
+    def prep(x: torch.Tensor) -> torch.Tensor:
+        # BGR uint8 -> RGB float32 [0, 1] on GPU
+        return x.to(dev, non_blocking=True)[:, [2, 1, 0], :, :].float().mul_(1.0 / 255.0)
+    return prep(prev), prep(cur), t.to(dev, non_blocking=True), prep(gt)
+
+
+def charbonnier_edge_loss(pred: torch.Tensor, gt: torch.Tensor) -> torch.Tensor:
+    diff = pred - gt
+    loss = torch.sqrt(diff * diff + 1e-6).mean()
+    p, g = pred, gt
+    for w in (0.20, 0.15, 0.10):
+        gx_p = p[:, :, :, 1:] - p[:, :, :, :-1]
+        gx_g = g[:, :, :, 1:] - g[:, :, :, :-1]
+        gy_p = p[:, :, 1:, :] - p[:, :, :-1, :]
+        gy_g = g[:, :, 1:, :] - g[:, :, :-1, :]
+        loss = loss + w * ((gx_p - gx_g).abs().mean() + (gy_p - gy_g).abs().mean())
+        p = F.avg_pool2d(p, 2)
+        g = F.avg_pool2d(g, 2)
+    return loss
+
+
+def save_preview(prev: torch.Tensor, pred: torch.Tensor, gt: torch.Tensor, cur: torch.Tensor, path: Path) -> None:
+    strip = torch.cat([prev[0], pred[0], gt[0], cur[0]], dim=2).clamp(0.0, 1.0)
+    arr = (strip.permute(1, 2, 0).detach().cpu().numpy() * 255.0).astype(np.uint8)
+    Image.fromarray(arr).save(path)
+
+
+def export_onnx(model: FlowMaskLite, out_path: Path, h: int, w: int, opset: int = 16) -> None:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    model_cpu = model.to("cpu").eval()
+    model_cpu.onnx_export = True
+    prev = torch.randn(1, 3, h, w, dtype=torch.float32)
+    cur = torch.randn(1, 3, h, w, dtype=torch.float32)
+    t = torch.tensor([0.5], dtype=torch.float32)
+    torch.onnx.export(
+        model_cpu,
+        (prev, cur, t),
+        str(out_path),
+        input_names=["prev_frame", "cur_frame", "t"],
+        output_names=["interpolated_frame"],
+        opset_version=opset,
+        do_constant_folding=True,
+        export_params=True,
+    )
+    model_cpu.onnx_export = False
+    print(f"Exported ONNX ({w}x{h}) -> {out_path} ({out_path.stat().st_size / 1024:.1f} KB)")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data", type=Path, default=Path("dataset_triplets"))
+    ap.add_argument("--epochs", type=int, default=50)
+    ap.add_argument("--bs", type=int, default=16)
+    ap.add_argument("--lr", type=float, default=4e-4)
+    ap.add_argument("--crop", type=int, default=0)
+    ap.add_argument("--base-ch", type=int, default=32)
+    ap.add_argument("--b2-mid", type=int, default=16)
+    ap.add_argument("--scales", type=int, choices=[3, 4, 5], default=5)
+    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--cache-ssd", action="store_true", help="Pack PNGs once into a fast uint8 SSD memmap")
+    ap.add_argument("--out", type=Path, default=Path("runs/flowmask"))
+    ap.add_argument("--export-h", type=int, default=360)
+    ap.add_argument("--export-w", type=int, default=640)
+    ap.add_argument("--opset", type=int, default=16)
+    ap.add_argument("--export-only", action="store_true")
+    ap.add_argument("--ckpt", type=Path, default=None)
+    ap.add_argument("--onnx", type=Path, default=None)
+    args = ap.parse_args()
+    cv2.setNumThreads(1)
+
+    if args.export_only:
+        ckpt = torch.load(args.ckpt or (args.out / "best.pt"), map_location="cpu", weights_only=True)
+        sd = ckpt["state"]
+        has_b16 = any(k.startswith("b16.") for k in sd.keys())
+        has_b8 = any(k.startswith("b8.") for k in sd.keys())
+        scales = int(ckpt.get("scales", 5 if has_b16 else (4 if has_b8 else 3)))
+        base_ch = int(ckpt.get("base_ch", sd["refine.net.0.bias"].numel()))
+        b2_mid = int(ckpt.get("b2_mid", sd["b2.net.0.bias"].numel()))
+        model = FlowMaskLite(base_ch=base_ch, scales=scales, b2_mid=b2_mid)
+        model.load_state_dict(sd)
+        export_onnx(model, args.onnx or (args.out / "neural_fg.onnx"), args.export_h, args.export_w, args.opset)
+        return
+
+    torch.backends.cudnn.benchmark = True
+    torch.set_float32_matmul_precision("high")
+    model = FlowMaskLite(base_ch=args.base_ch, scales=args.scales, b2_mid=args.b2_mid)
+
+    all_dirs = sorted(p.parent for p in args.data.glob("**/frame0.png") if (p.parent / "frame1.png").exists() and (p.parent / "frame2.png").exists())
+    assert all_dirs, f"No triplet folders found in {args.data}"
+    rng = random.Random(42)
+    rng.shuffle(all_dirs)
+
+    cache_bin, cache_shape = (None, None)
+    if args.cache_ssd:
+        cache_bin, cache_shape = build_or_open_ssd_cache(all_dirs, args.data)
+
+    val_n = max(1, int(0.05 * len(all_dirs)))
+    val_idx = list(range(val_n))
+    train_idx = list(range(val_n, len(all_dirs)))
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = model.to(dev)
+    n_params = sum(p.numel() for p in model.parameters())
+    gpu_name = torch.cuda.get_device_name(0) if dev.type == "cuda" else "CPU"
+    print(
+        f"Device: {gpu_name} | Scales: {args.scales} | Params: {n_params:,} | "
+        f"Triplets: {len(train_idx)} train / {len(val_idx)} val",
+        flush=True,
+    )
+
+    dl_kw = {"prefetch_factor": 4, "persistent_workers": True} if args.workers > 0 else {}
+    train_dl = DataLoader(
+        TripletDataset(all_dirs, train_idx, args.crop, True, cache_bin, cache_shape),
+        batch_size=args.bs, shuffle=True, num_workers=args.workers,
+        pin_memory=(dev.type == "cuda"), drop_last=True, worker_init_fn=setup_cv_worker, **dl_kw,
+    )
+    val_dl = DataLoader(
+        TripletDataset(all_dirs, val_idx, args.crop, False, cache_bin, cache_shape),
+        batch_size=args.bs, shuffle=False, num_workers=0,
+        pin_memory=(dev.type == "cuda"),
+    )
+
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
+    scaler = torch.amp.GradScaler("cuda", enabled=(dev.type == "cuda"))
+    args.out.mkdir(parents=True, exist_ok=True)
+    best_val = 1e9
+    if not len(train_dl):
+        ap.error("No complete training batch; lower --bs or add training triplets.")
+
+    for ep in range(1, args.epochs + 1):
+        t0 = time.perf_counter()
+        model.train()
+        tr_loss = torch.zeros((), device=dev, dtype=torch.float64)
+        pbar = tqdm(train_dl, desc=f"Epoch {ep:02d}/{args.epochs}", unit="batch", dynamic_ncols=True)
+        for step, batch in enumerate(pbar, 1):
+            prev, cur, t, gt = to_device_batch(batch, dev)
+            opt.zero_grad(set_to_none=True)
+            with torch.amp.autocast("cuda", enabled=(dev.type == "cuda")):
+                pred = model(prev, cur, t)
+                loss = charbonnier_edge_loss(pred, gt)
+            scaler.scale(loss).backward()
+            scaler.step(opt)
+            scaler.update()
+            tr_loss.add_(loss.detach())
+            if step % 50 == 0 or step == len(train_dl):
+                pbar.set_postfix(loss=f"{tr_loss.item() / step:.4f}", lr=f"{opt.param_groups[0]['lr']:.1e}")
+        sched.step()
+
+        model.eval()
+        val_totals = torch.zeros(2, device=dev, dtype=torch.float64)
+        preview_batch = None
+        with torch.no_grad():
+            for batch in val_dl:
+                prev, cur, t, gt = to_device_batch(batch, dev)
+                with torch.amp.autocast("cuda", enabled=(dev.type == "cuda")):
+                    pred = model(prev, cur, t)
+                val_totals.add_(torch.stack((F.l1_loss(pred, gt), F.mse_loss(pred, gt))))
+                if preview_batch is None:
+                    preview_batch = (prev, pred, gt, cur)
+
+        tr_avg = tr_loss.item() / len(train_dl)
+        val_l1, val_mse = val_totals.tolist()
+        val_avg = val_l1 / max(1, len(val_dl))
+        mse_avg = max(1e-10, val_mse / max(1, len(val_dl)))
+        psnr = 10.0 * math.log10(1.0 / mse_avg)
+        dt = time.perf_counter() - t0
+        is_best = val_avg < best_val
+        if is_best:
+            best_val = val_avg
+            torch.save(
+                {"state": model.state_dict(), "base_ch": args.base_ch, "b2_mid": args.b2_mid, "scales": args.scales},
+                args.out / "best.pt",
+            )
+        if preview_batch is not None and (ep == 1 or ep % 5 == 0 or is_best):
+            save_preview(*preview_batch, args.out / f"preview_ep{ep:02d}.png")
+
+        tag = " [BEST]" if is_best else ""
+        print(
+            f"epoch {ep:02d}/{args.epochs} | {dt:.1f}s | train_loss {tr_avg:.4f} | "
+            f"val_l1 {val_avg:.4f} | val_psnr {psnr:.2f} dB{tag}",
+            flush=True,
+        )
+
+    ckpt = torch.load(args.out / "best.pt", map_location="cpu", weights_only=True)
+    model.load_state_dict(ckpt["state"])
+    export_onnx(model, args.out / "neural_fg.onnx", args.export_h, args.export_w, args.opset)
+
+
+if __name__ == "__main__":
+    main()

@@ -13,7 +13,6 @@ typedef enum DXGI_FEATURE {
 
 // DXGI 1.5+ flags used by the low-latency borderless-present path.
 enum : UINT {
-    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT = 0x40,
     DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING = 0x800,
     DXGI_PRESENT_ALLOW_TEARING = 0x200,
 };
@@ -38,3 +37,5 @@ struct IDXGIFactory5 : IDXGIFactory4 {
         (void)Feature; (void)pFeatureSupport; (void)FeatureSupportSize; return E_NOTIMPL;
     }
 };
+
+FS_UUID(IDXGIFactory5, 0x7632e1f5, 0x3fdb, 0x4c9e, 0x9a,0x4d,0x6a,0x3f,0x7d,0x91,0x4f,0x11)

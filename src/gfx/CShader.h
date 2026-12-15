@@ -21,7 +21,7 @@ struct ShaderParamsCB {
 
 class CShader {
 public:
-    // Compiles `file` (SM 5.0, entry `main`) and caches the binary.
+    // Loads a source-matched SM5 package or compiles the source on a miss.
     bool Compile(ID3D11Device* dev, const std::wstring& file, const char* entry = "main");
 
     // Recompiles only if the file's mtime changed. Returns:
@@ -42,6 +42,7 @@ private:
     std::filesystem::path     path_;
     std::filesystem::file_time_type mtime_{};
     std::string               lastError_;
+    std::string               entry_ = "main";
 };
 
 } // namespace fs

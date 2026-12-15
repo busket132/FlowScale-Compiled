@@ -1,0 +1,242 @@
+// Vectorized min16float4 + StructuredBuffer<float4> HLSL compute implementation of FlowMaskLite (cs_5_0).
+// Uses groupshared min16float4 10x10 tile caching, Z-slice output parallelism, hardware dot(),
+// and 1/2-grid refine sampling for high iGPU & dGPU throughput.
+
+Texture2D<float4> prevTex        : register(t0);
+Texture2D<float4> curTex         : register(t1);
+Texture2DArray<float4> srcArr    : register(t2);
+Texture2DArray<float4> auxArr    : register(t3);
+StructuredBuffer<float4> weights : register(t4);
+
+SamplerState samLinear           : register(s1);
+
+RWTexture2DArray<float4> dstArr  : register(u0);
+RWTexture2D<float4> dstFlow      : register(u1);
+RWTexture2D<float4> dstMask      : register(u2);
+
+cbuffer NeuralCb : register(b0)
+{
+    uint2 dstSize;    // target dispatch size (e.g. w8, w4, w2)
+    uint2 srcSize;    // source level size in srcArr (for sub-region UV scaling)
+    uint2 fullSize;   // full frame resolution (w_, h_)
+    uint2 arrSize;    // allocated Texture2DArray size (w2, h2)
+    uint  mode;       // 0:prep_coarse, 1:conv3x3, 2:dw3x3, 3:prep_prior, 4:add_prior, 5:prep_ref, 6:pack_out, 7:pw1x1
+    uint  inCh;
+    uint  outCh;
+    uint  act;        // 0:none, 1:leaky0.1
+    uint  wOff;       // offset in float4s
+    uint  bOff;       // offset in float4s
+    uint  wOff2;
+    uint  bOff2;
+    float tParam;
+    uint  dilation;   // 1 or 2 for mode 2 (dw3x3)
+    uint2 priorSize;  // size of neuralPrior in auxArr/srcArr
+};
+
+groupshared min16float4 sTile[100]; // 10x10 tile (800 bytes)
+
+float4 ReadCh4(Texture2DArray<float4> arr, int2 p, int2 maxP, uint slice)
+{
+    int2 cp = clamp(p, int2(0, 0), maxP);
+    return arr.Load(int4(cp, slice, 0));
+}
+
+float2 ScaleUv(float2 uv, uint2 sz)
+{
+    float2 invArr = 1.0 / float2(arrSize);
+    float2 scale = float2(sz) * invArr;
+    float2 minUv = 0.5 * invArr;
+    float2 maxUv = (float2(sz) - 0.5) * invArr;
+    return clamp(uv * scale, minUv, max(minUv, maxUv));
+}
+
+float2 ScaleSrcUv(float2 uv)
+{
+    return ScaleUv(uv, srcSize);
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
+{
+    const int2 p = int2(dt.xy);
+    const int2 maxP = int2(dstSize) - 1;
+
+    // mode 1: 3x3 convolution using min16float4 dot() + groupshared 10x10 tile.
+    if (mode == 1)
+    {
+        const uint os = gid.z;
+        const uint outSlices = (outCh + 3) / 4;
+        const uint oc0 = os * 4;
+        min16float4 acc = (os < outSlices) ? min16float4(weights[bOff + os]) : min16float4(0, 0, 0, 0);
+
+        const uint inSlices = (inCh + 3) / 4;
+        const int2 tileOrigin = int2(gid.xy) * 8 - 1;
+        const int2 srcMaxP = int2(srcSize) - 1;
+
+        for (uint is = 0; is < inSlices; ++is)
+        {
+            if (gidx < 64)
+            {
+                int2 lp = int2(gidx % 10, gidx / 10);
+                sTile[gidx] = min16float4(ReadCh4(srcArr, tileOrigin + lp, srcMaxP, is));
+            }
+            if (gidx < 36)
+            {
+                uint idx2 = gidx + 64;
+                int2 lp2 = int2(idx2 % 10, idx2 / 10);
+                sTile[idx2] = min16float4(ReadCh4(srcArr, tileOrigin + lp2, srcMaxP, is));
+            }
+            GroupMemoryBarrierWithGroupSync();
+
+            const uint row0 = wOff + ((oc0 + 0) * inSlices + is) * 9;
+            const uint row1 = wOff + ((oc0 + 1) * inSlices + is) * 9;
+            const uint row2 = wOff + ((oc0 + 2) * inSlices + is) * 9;
+            const uint row3 = wOff + ((oc0 + 3) * inSlices + is) * 9;
+
+            [unroll] for (uint ky = 0; ky < 3; ++ky)
+            {
+                [unroll] for (uint kx = 0; kx < 3; ++kx)
+                {
+                    const uint kIdx = ky * 3 + kx;
+                    min16float4 v = sTile[(gt.y + ky) * 10 + (gt.x + kx)];
+                    if (oc0 + 0 < outCh) acc.x += dot(v, min16float4(weights[row0 + kIdx]));
+                    if (oc0 + 1 < outCh) acc.y += dot(v, min16float4(weights[row1 + kIdx]));
+                    if (oc0 + 2 < outCh) acc.z += dot(v, min16float4(weights[row2 + kIdx]));
+                    if (oc0 + 3 < outCh) acc.w += dot(v, min16float4(weights[row3 + kIdx]));
+                }
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+
+        if (dt.x < dstSize.x && dt.y < dstSize.y && os < outSlices)
+        {
+            if (act == 1) acc = max(acc, acc * min16float(0.1));
+            dstArr[uint3(dt.xy, os)] = float4(acc);
+        }
+        return;
+    }
+
+    if (dt.x >= dstSize.x || dt.y >= dstSize.y) return;
+
+    const float2 uv = (float2(dt.xy) + 0.5) / float2(dstSize);
+    const float2 dstTexel = 1.0 / float2(dstSize);
+    const float2 fullTexel = 1.0 / float2(fullSize);
+
+    if (mode == 0)
+    {
+        float3 a = prevTex.SampleLevel(samLinear, uv, 0).rgb;
+        float3 b = curTex.SampleLevel(samLinear, uv, 0).rgb;
+        float3 d = abs(a - b);
+        dstArr[uint3(dt.xy, 0)] = float4(a, b.r);
+        dstArr[uint3(dt.xy, 1)] = float4(b.gb, d.rg);
+        dstArr[uint3(dt.xy, 2)] = float4(d.b, tParam, 0.0, 0.0);
+        return;
+    }
+
+    if (mode == 2)
+    {
+        const uint is = dt.z;
+        if (is >= (inCh + 3) / 4) return;
+        const int dil = max(1, int(dilation));
+        min16float4 acc = min16float4(weights[bOff + is]);
+        const uint base = wOff + is * 9;
+
+        [unroll] for (int ky = -1; ky <= 1; ++ky)
+        {
+            [unroll] for (int kx = -1; kx <= 1; ++kx)
+            {
+                const uint kIdx = uint((ky + 1) * 3 + (kx + 1));
+                min16float4 v = min16float4(ReadCh4(srcArr, p + int2(kx, ky) * dil, maxP, is));
+                acc += v * min16float4(weights[base + kIdx]);
+            }
+        }
+        dstArr[uint3(dt.xy, is)] = float4(acc);
+        return;
+    }
+
+    if (mode == 7)
+    {
+        const uint os = dt.z;
+        if (os >= (outCh + 3) / 4) return;
+        const uint oc0 = os * 4;
+        const uint inSlices = (inCh + 3) / 4;
+        min16float4 acc = min16float4(weights[bOff + os]);
+
+        for (uint is = 0; is < inSlices; ++is)
+        {
+            min16float4 v = min16float4(srcArr.Load(int4(p, is, 0)));
+            if (oc0 + 0 < outCh) acc.x += dot(v, min16float4(weights[wOff + (oc0 + 0) * inSlices + is]));
+            if (oc0 + 1 < outCh) acc.y += dot(v, min16float4(weights[wOff + (oc0 + 1) * inSlices + is]));
+            if (oc0 + 2 < outCh) acc.z += dot(v, min16float4(weights[wOff + (oc0 + 2) * inSlices + is]));
+            if (oc0 + 3 < outCh) acc.w += dot(v, min16float4(weights[wOff + (oc0 + 3) * inSlices + is]));
+        }
+        if (act == 1) acc = max(acc, acc * min16float(0.1));
+        dstArr[uint3(dt.xy, os)] = float4(acc);
+        return;
+    }
+
+    if (mode == 3)
+    {
+        float2 suv = ScaleSrcUv(uv);
+        float3 a = prevTex.SampleLevel(samLinear, uv, 0).rgb;
+        float3 b = curTex.SampleLevel(samLinear, uv, 0).rgb;
+        float4 p0 = srcArr.SampleLevel(samLinear, float3(suv, 0.0), 0);
+        float4 p1 = srcArr.SampleLevel(samLinear, float3(suv, 1.0), 0);
+        float2 f01 = p0.xy * 2.0;
+        float2 f10 = p0.zw * 2.0;
+        float mask = p1.x;
+        float3 wa = prevTex.SampleLevel(samLinear, uv + f01 * dstTexel, 0).rgb;
+        float3 wb = curTex.SampleLevel(samLinear, uv + f10 * dstTexel, 0).rgb;
+        dstArr[uint3(dt.xy, 0)] = float4(a, b.r);
+        dstArr[uint3(dt.xy, 1)] = float4(b.gb, wa.rg);
+        dstArr[uint3(dt.xy, 2)] = float4(wa.b, wb);
+        dstArr[uint3(dt.xy, 3)] = float4(f01, f10);
+        dstArr[uint3(dt.xy, 4)] = float4(mask, tParam, 0.0, 0.0);
+        return;
+    }
+
+    if (mode == 4)
+    {
+        float2 suv = ScaleSrcUv(uv);
+        float4 p0 = auxArr.SampleLevel(samLinear, float3(suv, 0.0), 0);
+        float4 p1 = auxArr.SampleLevel(samLinear, float3(suv, 1.0), 0);
+        float4 d0 = srcArr.Load(int4(p, 0, 0));
+        float4 d1 = srcArr.Load(int4(p, 1, 0));
+        dstArr[uint3(dt.xy, 0)] = float4(p0.xy * 2.0 + d0.xy, p0.zw * 2.0 + d0.zw);
+        dstArr[uint3(dt.xy, 1)] = float4(p1.x + d1.x, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    if (mode == 5)
+    {
+        float2 suv = ScaleUv(uv, priorSize);
+        float4 p0 = srcArr.SampleLevel(samLinear, float3(suv, 0.0), 0);
+        float4 p1 = srcArr.SampleLevel(samLinear, float3(suv, 1.0), 0);
+        float2 flowScale = float2(fullSize) / float2(priorSize);
+        float2 f01 = p0.xy * flowScale * (2.0 * tParam);
+        float2 f10 = p0.zw * flowScale * (2.0 * (1.0 - tParam));
+        float mask = 1.0 / (1.0 + exp(-p1.x));
+        float3 wa = prevTex.SampleLevel(samLinear, uv + f01 * fullTexel, 0).rgb;
+        float3 wb = curTex.SampleLevel(samLinear, uv + f10 * fullTexel, 0).rgb;
+        dstArr[uint3(dt.xy, 0)] = float4(wa, wb.r);
+        dstArr[uint3(dt.xy, 1)] = float4(wb.gb, f01);
+        dstArr[uint3(dt.xy, 2)] = float4(f10, mask, tParam);
+        return;
+    }
+
+    if (mode == 6)
+    {
+        float2 puv = ScaleUv(uv, priorSize);
+        float2 suv = ScaleSrcUv(uv);
+        float4 p0 = auxArr.SampleLevel(samLinear, float3(puv, 0.0), 0);
+        float4 p1 = auxArr.SampleLevel(samLinear, float3(puv, 1.0), 0);
+        float4 ref = srcArr.SampleLevel(samLinear, float3(suv, 0.0), 0);
+        float2 flowScale = float2(fullSize) / float2(priorSize);
+        float2 f01 = p0.xy * flowScale * (2.0 * tParam);
+        float2 f10 = p0.zw * flowScale * (2.0 * (1.0 - tParam));
+        float mask = 1.0 / (1.0 + exp(-(p1.x + ref.x)));
+        float3 res = 0.1 * tanh(ref.yzw);
+        dstFlow[dt.xy] = float4(f01, f10);
+        dstMask[dt.xy] = float4(mask, res);
+    }
+}

@@ -1,0 +1,111 @@
+name: FlowScale RIFE DirectML
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-rife:
+    name: Windows x64 (RIFE DirectML)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      VCPKG_ROOT: ${{ github.workspace }}/vcpkg-tool
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/vcpkg-bcache
+      VCPKG_COMMIT: 520c3b781ac2abf391887d286d569f74ae6bf752
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check RIFE model
+        run: |
+          $model = 'docs/rife-model/rife46_flow.onnx'
+          if (-not (Test-Path -LiteralPath $model -PathType Leaf)) {
+            throw 'Add the supplied docs/rife-model/rife46_flow.onnx file to this commit'
+          }
+          if ((Get-FileHash -LiteralPath $model -Algorithm SHA256).Hash -ne
+              '6d5b49b817cb233120784f42baa16b5eeb769cb7919cd69327ceecbebd14f0f9') {
+            throw 'RIFE model SHA-256 mismatch (a Git LFS pointer is not a model)'
+          }
+
+      - uses: actions/cache@v4
+        with:
+          path: vcpkg-tool
+          key: vcpkg-tool-${{ env.VCPKG_COMMIT }}
+      - uses: actions/cache@v4
+        with:
+          path: vcpkg-bcache
+          key: vcpkg-x64-windows-${{ hashFiles('vcpkg.json') }}-v2
+
+      - name: Prepare pinned vcpkg
+        run: |
+          New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+          if (-not (Test-Path "$env:VCPKG_ROOT/vcpkg.exe")) {
+            if (Test-Path $env:VCPKG_ROOT) { Remove-Item -Recurse -Force $env:VCPKG_ROOT }
+            git clone --filter=blob:none --no-checkout https://github.com/microsoft/vcpkg $env:VCPKG_ROOT
+            if ($LASTEXITCODE -ne 0) { throw 'vcpkg clone failed' }
+            git -C $env:VCPKG_ROOT checkout $env:VCPKG_COMMIT
+            if ($LASTEXITCODE -ne 0) { throw 'vcpkg checkout failed' }
+            & "$env:VCPKG_ROOT/bootstrap-vcpkg.bat" -disableMetrics
+            if ($LASTEXITCODE -ne 0) { throw 'vcpkg bootstrap failed' }
+          }
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure RIFE with ONNX Runtime DirectML
+        run: |
+          ninja --version
+          if ($LASTEXITCODE -ne 0) { throw 'Ninja is unavailable' }
+          $ort = & ./scripts/fetch-rife-directml.ps1
+          if (-not (Test-Path -LiteralPath (Join-Path $ort 'lib/DirectML.dll') -PathType Leaf)) {
+            throw 'The verified DirectML runtime is missing'
+          }
+          $cmakeArgs = @(
+            '-S', '.', '-B', 'build-rife', '-G', 'Ninja Multi-Config',
+            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake",
+            '-DVCPKG_TARGET_TRIPLET=x64-windows', '-DFLOWSCALE_BUILD_TESTS=ON',
+            '-DFLOWSCALE_RIFE_QUALITY=ON', '-DFLOWSCALE_WITH_NEURAL=OFF', '-DFLOWSCALE_CONTOUR_AB=OFF',
+            "-DONNXRUNTIME_ROOT_DIR=$ort"
+          )
+          cmake @cmakeArgs
+
+      - name: Build
+        run: cmake --build build-rife --config Release --parallel
+
+      - name: Unit tests and runtime HLSL compilation (SM5)
+        run: ctest --test-dir build-rife -C Release --no-tests=error --output-on-failure
+
+      - name: Check and package portable RIFE build
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP 'FlowScale-rife-stage'
+          cmake --install build-rife --config Release --prefix "$stage"
+          if ($LASTEXITCODE -ne 0) { throw 'CMake install failed' }
+          $models = Join-Path $stage 'models'
+          New-Item -ItemType Directory -Force -Path $models, 'dist' | Out-Null
+          foreach ($name in @('rife46_flow.onnx', 'LICENSE-ncnn-port.txt', 'LICENSE-Practical-RIFE.txt')) {
+            Copy-Item -LiteralPath (Join-Path 'docs/rife-model' $name) -Destination $models
+          }
+          Copy-Item -LiteralPath '_deps/rife-directml/notices' -Destination (Join-Path $stage 'docs') -Recurse
+          foreach ($name in @('FlowScale.exe', 'onnxruntime.dll', 'DirectML.dll',
+                               'onnxruntime_providers_shared.dll', 'shaders/framegen/rife_native.hlsl',
+                               'models/rife46_flow.onnx', 'docs/notices/DirectML-LICENSE.txt')) {
+            $file = Get-Item -LiteralPath (Join-Path $stage $name)
+            if ($file.Length -le 0) { throw "Missing or empty runtime file: $name" }
+          }
+          $archive = Join-Path (Resolve-Path 'dist').Path 'FlowScale-win64-rife.zip'
+          [IO.Compression.ZipFile]::CreateFromDirectory($stage, $archive)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FlowScale-win64-rife
+          path: dist/FlowScale-win64-rife.zip
+          if-no-files-found: error
+          retention-days: 14

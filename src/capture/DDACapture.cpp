@@ -41,7 +41,6 @@ bool DDACapture::Start(Device& dev, HWND hwnd) {
     ThrowIfFailed(dev.Dev()->CreateTexture2D(&td, nullptr, staged_.GetAddressOf()), "DDA staged tex");
 
     ctx_ = dev.Ctx();   // borrowed; PollFrame runs on the present thread that owns it
-    haveFrame_ = false;
     LOGI("DDA capturing monitor %ux%u", width_, height_);
     return true;
 }
@@ -52,7 +51,7 @@ bool DDACapture::PollFrame(ID3D11Texture2D* out, double* captureTimeOut) {
     DXGI_OUTDUPL_FRAME_INFO info{};
     CPtr<IDXGIResource> res;
     HRESULT hr = dup_->AcquireNextFrame(0, &info, res.GetAddressOf());
-    if (hr == DXGI_ERROR_WAIT_TIMEOUT) return haveFrame_ && false;  // nothing new
+    if (hr == DXGI_ERROR_WAIT_TIMEOUT) return false;
     if (hr == DXGI_ERROR_ACCESS_LOST) {        // mode change / fullscreen transition
         LOGW("DDA access lost; engine will restart capture");
         dup_.Reset();
@@ -61,26 +60,28 @@ bool DDACapture::PollFrame(ID3D11Texture2D* out, double* captureTimeOut) {
     ThrowIfFailed(hr, "AcquireNextFrame");
 
     const bool newContent = info.LastPresentTime.QuadPart != 0 || info.AccumulatedFrames > 0;
-    if (newContent) {
-        if (captureTimeOut) {
-            *captureTimeOut = info.LastPresentTime.QuadPart != 0
-                ? Timer::FromQpcTicks(info.LastPresentTime.QuadPart) : Timer::Now();
-        }
+    auto* destination = out ? out : staged_.Get();
+    bool copied = false;
+    if (newContent && res && destination) {
         CPtr<ID3D11Texture2D> desktop;
-        if (SUCCEEDED(res->QueryInterface(IID_PPV_ARGS(desktop.GetAddressOf())))) {
-            ctx_->CopyResource(out ? out : staged_.Get(), desktop.Get());
-            haveFrame_ = true;
+        if (SUCCEEDED(res->QueryInterface(IID_PPV_ARGS(desktop.GetAddressOf()))) && desktop) {
+            ctx_->CopyResource(destination, desktop.Get());
+            copied = true;
         }
     }
     ThrowIfFailed(dup_->ReleaseFrame(), "ReleaseFrame");
-    return newContent && haveFrame_;
+    // Never timestamp stale destination pixels on a failed acquisition conversion.
+    if (copied && captureTimeOut) {
+        *captureTimeOut = info.LastPresentTime.QuadPart != 0
+            ? Timer::FromQpcTicks(info.LastPresentTime.QuadPart) : Timer::Now();
+    }
+    return copied;
 }
 
 void DDACapture::Stop() {
     dup_.Reset();
     staged_.Reset();
     ctx_ = nullptr;
-    haveFrame_ = false;
 }
 
 } // namespace fs

@@ -22,7 +22,6 @@ private:
     CPtr<ID3D11Texture2D>        staged_;
     CPtr<ID3D11DeviceContext>    ctx_;    // borrowed from Device; present-thread use only
     uint32_t width_ = 0, height_ = 0;
-    bool haveFrame_ = false;
 };
 
 } // namespace fs

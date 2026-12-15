@@ -1,6 +1,13 @@
 // windowsx.h stub — the control macros FlowScale uses.
 #pragma once
 #include <windows.h>
+#ifndef GET_X_LPARAM
+#define GET_X_LPARAM(lp) ((int)(short)LOWORD(lp))
+#define GET_Y_LPARAM(lp) ((int)(short)HIWORD(lp))
+#endif
+#ifndef GET_WHEEL_DELTA_WPARAM
+#define GET_WHEEL_DELTA_WPARAM(wp) ((short)HIWORD(wp))
+#endif
 #define ComboBox_AddString(hwndCtl, lpsz)   ((int)(DWORD_PTR)SNDMSG((hwndCtl), CB_ADDSTRING_, (WPARAM)0, (LPARAM)(lpsz)))
 #define ComboBox_DeleteString(hwndCtl, i)   ((int)(DWORD_PTR)SNDMSG((hwndCtl), CB_DELETESTRING_, (WPARAM)(i), 0))
 #define ComboBox_ResetContent(hwndCtl)      ((int)(DWORD_PTR)SNDMSG((hwndCtl), CB_RESETCONTENT_, 0, 0))

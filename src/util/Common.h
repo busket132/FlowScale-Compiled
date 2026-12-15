@@ -24,7 +24,7 @@ inline void ThrowIfFailed(HRESULT hr, const char* what) {
 template <typename T>
 inline void SafeRelease(T*& p) { if (p) { p->Release(); p = nullptr; } }
 
-// Returns %APPDATA%\FlowScale, created on first call.
+// Returns %LOCALAPPDATA%\FlowScale, created on first call.
 std::wstring AppDataDir();
 // Returns <exe dir>\shaders (portable layout used by the shipped build).
 std::wstring ShaderDir();

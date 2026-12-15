@@ -17,7 +17,7 @@ variants to a GitHub Release.
    ```powershell
    git clone https://github.com/microsoft/vcpkg C:\vcpkg
    C:\vcpkg\bootstrap-vcpkg.bat
-   setx VCPKG_ROOT C:\vcpkg
+   $env:VCPKG_ROOT = "C:\vcpkg"
    ```
 
 ## Build (standard, no neural engine)
@@ -38,11 +38,11 @@ Two ways to provide ONNX Runtime — **the prebuilt route is what CI uses**:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\fetch-onnxruntime.ps1   # downloads + SHA-256 verifies ONNX Runtime into _deps\
-cmake -B build -G "Visual Studio 17 2022" -A x64 `
+cmake -B build-neural -G "Visual Studio 17 2022" -A x64 `
     -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake" `
     -DFLOWSCALE_WITH_NEURAL=ON `
     -DONNXRUNTIME_ROOT_DIR="$PWD\_deps\onnxruntime-win-x64-1.30.1"
-cmake --build build --config Release
+cmake --build build-neural --config Release
 ```
 
 `fetch-onnxruntime.ps1` pins version **1.30.1** (edit `-Version` to bump; add its SHA-256 to
@@ -88,7 +88,8 @@ bash scripts/syntax-check.sh --neural   # + neural TU with real ONNX Runtime hea
 ## Packaging
 
 ```powershell
-powershell -File scripts\build.ps1          # configure + build + collect a zip under dist\
+powershell -File scripts\build.ps1          # dist\FlowScale-portable.zip
+powershell -File scripts\build.ps1 -Neural  # dist\FlowScale-portable-neural.zip
 ```
 
 ## Troubleshooting
@@ -101,3 +102,15 @@ powershell -File scripts\build.ps1          # configure + build + collect a zip 
 | Executable blocked by SmartScreen | Unsigned dev build — *More info → Run anyway*, or sign it yourself |
 | Blank presenter window | Game must be *windowed/borderless* (not exclusive fullscreen); FlowScale cannot capture exclusive-fullscreen swapchains — the game's own settings must be windowed, exactly like any capture-based scaler |
 | Anti-cheat complains | Use offline/single-player titles; FlowScale injects nothing, but capture-based tools are still flagged by a few AC kernels |
+
+### Starting without live shader compilation
+
+The Windows CI shader tests already compile all compute entry points with
+D3DCompiler SM5/O3. The tested results are packaged next to their HLSL sources
+as `.fscso` files. Scale loads a shader package only if its saved HLSL bytes
+match the actual source and D3D11 accepts its bytecode. Missing, stale or
+rejected packages fall back to source compilation. Do not copy only the EXE
+out of the ZIP; keep the accompanying shader directory. Builds or installs
+without packages still work. No cache writes occur in the app.
+`flowscale.log` records per-shader load/compile time and a `Startup ms:`
+line separating device, capture, output, and FrameGen from the countdown.

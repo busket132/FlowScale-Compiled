@@ -22,8 +22,10 @@
       "name": "windows-release-neural",
       "inherits": "windows-release",
       "displayName": "Windows x64 Release + ONNX neural engine",
+      "binaryDir": "${sourceDir}/build-neural",
       "cacheVariables": {
-        "FLOWSCALE_WITH_NEURAL": "ON"
+        "FLOWSCALE_WITH_NEURAL": "ON",
+        "ONNXRUNTIME_ROOT_DIR": "${sourceDir}/_deps/onnxruntime-win-x64-1.30.1"
       }
     }
   ],
