@@ -69,8 +69,9 @@ def main() -> None:
 
     ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=True)
     sd = ckpt["state"]
+    has_synth = any(k.startswith("synth.") for k in sd.keys())
     has_enc = any(k.startswith("enc.") for k in sd.keys())
-    arch = str(ckpt.get("arch", "corr" if has_enc else "lite"))
+    arch = str(ckpt.get("arch", "synth" if has_synth else ("corr" if has_enc else "lite")))
     has_b32 = any(k.startswith("b32.") for k in sd.keys())
     has_b16 = any(k.startswith("b16.") for k in sd.keys())
     has_b8 = any(k.startswith("b8.") for k in sd.keys())
@@ -79,7 +80,7 @@ def main() -> None:
     b2_mid = int(ckpt.get("b2_mid", sd["b2.net.0.bias"].numel()))
 
     chunks: list[np.ndarray] = []
-    if arch == "corr":
+    if arch in ("corr", "synth"):
         chunks.append(pack_conv3x3(sd["enc.net.0.weight"].numpy(), sd["enc.net.0.bias"].numpy()))
         chunks.append(pack_conv3x3(sd["enc.net.2.weight"].numpy(), sd["enc.net.2.bias"].numpy()))
 
@@ -92,6 +93,9 @@ def main() -> None:
     else:
         prefixes = ("b4", "b2", "refine")
 
+    if arch == "synth":
+        prefixes = prefixes + ("synth",)
+
     for p in prefixes:
         chunks.append(pack_conv3x3(sd[f"{p}.net.0.weight"].numpy(), sd[f"{p}.net.0.bias"].numpy()))
         chunks.append(pack_dw3x3(sd[f"{p}.net.2.weight"].numpy(), sd[f"{p}.net.2.bias"].numpy()))
@@ -99,7 +103,7 @@ def main() -> None:
         chunks.append(pack_conv3x3(sd[f"{p}.net.5.weight"].numpy(), sd[f"{p}.net.5.bias"].numpy()))
 
     vec4s = np.concatenate(chunks, axis=0).astype(np.float32)
-    version = 4 if arch == "corr" else 3
+    version = 5 if arch == "synth" else (4 if arch == "corr" else 3)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with open(args.out, "wb") as f:
         f.write(b"FSNW")

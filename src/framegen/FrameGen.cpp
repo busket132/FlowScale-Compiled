@@ -2491,14 +2491,15 @@ bool FrameGen::InitNeuralHlsl() {
     const uint32_t baseCh    = hdr[2];
     const uint32_t b2MidCh   = hdr[3];
     const uint32_t vec4Count = hdr[4];
-    if ((version != 3 && version != 4) || (scales < 3 || scales > 6) || baseCh == 0 || baseCh > 32 ||
+    if ((version != 3 && version != 4 && version != 5) || (scales < 3 || scales > 6) || baseCh == 0 || baseCh > 32 ||
         b2MidCh == 0 || b2MidCh > 32 || vec4Count == 0) {
         LOGW("Neural HLSL: unsupported FSNW header (v=%u scales=%u base=%u b2=%u vec4=%u). Re-export with latest export_hlsl_weights.py",
              version, scales, baseCh, b2MidCh, vec4Count);
         return false;
     }
 
-    const bool isCorr = (version == 4);
+    const bool isCorr = (version == 4 || version == 5);
+    const bool isSynth = (version == 5);
     auto slices = [](uint32_t ch) -> uint32_t { return (ch + 3u) / 4u; };
     auto conv3x3Vec4s = [&](uint32_t cin, uint32_t cout) -> uint32_t {
         return slices(cout) + cout * slices(cin) * 9u;
@@ -2510,7 +2511,8 @@ bool FrameGen::InitNeuralHlsl() {
     const uint32_t encVec4s = isCorr ? (conv3x3Vec4s(3, 8) + conv3x3Vec4s(8, 8)) : 0u;
     const uint32_t c0In = isCorr ? 28u : 10u;
     const uint32_t cNIn = isCorr ? 27u : 18u;
-    const uint32_t expectedVec4 = encVec4s + ((scales == 6)
+    const uint32_t synthVec4s = isSynth ? blockVec4s(24, baseCh, 4) : 0u;
+    const uint32_t expectedVec4 = encVec4s + synthVec4s + ((scales == 6)
         ? (blockVec4s(c0In, baseCh, 5) + blockVec4s(cNIn, baseCh, 5) + blockVec4s(cNIn, baseCh, 5) + blockVec4s(cNIn, baseCh, 5) + blockVec4s(18, b2MidCh, 5) + blockVec4s(12, baseCh, 4))
         : (scales == 5)
         ? (blockVec4s(c0In, baseCh, 5) + blockVec4s(cNIn, baseCh, 5) + blockVec4s(cNIn, baseCh, 5) + blockVec4s(18, b2MidCh, 5) + blockVec4s(12, baseCh, 4))
@@ -2677,7 +2679,8 @@ bool FrameGen::DispatchNeuralHlsl(double t, ID3D11UnorderedAccessView* destinati
     uint32_t off = 0;
     bool aIsSrc = true;
     const float pyrT = 0.5f;
-    const bool isCorr = (neuralHlslVersion_ == 4);
+    const bool isCorr = (neuralHlslVersion_ == 4 || neuralHlslVersion_ == 5);
+    const bool isSynth = (neuralHlslVersion_ == 5);
     uint32_t enc0BOff = 0, enc0WOff = 0, enc1BOff = 0, enc1WOff = 0;
     if (isCorr) {
         enc0BOff = off; off += 2u;
@@ -2861,6 +2864,7 @@ bool FrameGen::DispatchNeuralHlsl(double t, ID3D11UnorderedAccessView* destinati
             aIsSrc = !aIsSrc;
             savePrior(aIsSrc, w2, h2);
             neuralPriorW_ = w2; neuralPriorH_ = h2;
+            if (isSynth) runEncLevel(w2, h2);
         } else {
             skipBlock(18, neuralB2MidCh_, 5, off);
             neuralPriorW_ = w4; neuralPriorH_ = h4;
@@ -2885,27 +2889,53 @@ bool FrameGen::DispatchNeuralHlsl(double t, ID3D11UnorderedAccessView* destinati
         skipBlock(18, neuralB2MidCh_, 5, off);
     }
 
-    // Per-output-frame refine + pack + warp (runs at exact tParam)
-    NeuralFlowCb prepRef{};
-    prepRef.dstSize[0] = w4; prepRef.dstSize[1] = h4;
-    prepRef.srcSize[0] = neuralPriorW_; prepRef.srcSize[1] = neuralPriorH_;
-    prepRef.priorSize[0] = neuralPriorW_; prepRef.priorSize[1] = neuralPriorH_;
-    prepRef.fullSize[0] = w_; prepRef.fullSize[1] = h_;
-    prepRef.arrSize[0] = w2; prepRef.arrSize[1] = h2;
-    prepRef.mode = 5; prepRef.tParam = tParam;
-    dispatchFlow(prepRef, 1, neuralPriorSrv_.Get(), nullptr, neuralFeatAUav_.Get(), false);
-    aIsSrc = true;
-    runBlock(w4, h4, 12, neuralBaseCh_, 4, off, 1, aIsSrc);
+    // Per-output-frame SynthesisHead (v5 normal mode) or lightweight refine (v3/v4 or Performance mode)
+    if (isSynth && !neuralPerformance_) {
+        skipBlock(12, neuralBaseCh_, 4, off);
 
-    NeuralFlowCb pack{};
-    pack.dstSize[0] = w2; pack.dstSize[1] = h2;
-    pack.srcSize[0] = w4; pack.srcSize[1] = h4;
-    pack.priorSize[0] = neuralPriorW_; pack.priorSize[1] = neuralPriorH_;
-    pack.fullSize[0] = w_; pack.fullSize[1] = h_;
-    pack.arrSize[0] = w2; pack.arrSize[1] = h2;
-    pack.mode = 6; pack.tParam = tParam;
-    dispatchFlow(pack, 1, aIsSrc ? neuralFeatASrv_.Get() : neuralFeatBSrv_.Get(),
-                 neuralPriorSrv_.Get(), nullptr, true);
+        NeuralFlowCb prepSyn{};
+        prepSyn.dstSize[0] = w2; prepSyn.dstSize[1] = h2;
+        prepSyn.srcSize[0] = neuralPriorW_; prepSyn.srcSize[1] = neuralPriorH_;
+        prepSyn.priorSize[0] = neuralPriorW_; prepSyn.priorSize[1] = neuralPriorH_;
+        prepSyn.fullSize[0] = w_; prepSyn.fullSize[1] = h_;
+        prepSyn.arrSize[0] = w2; prepSyn.arrSize[1] = h2;
+        prepSyn.mode = 12; prepSyn.tParam = tParam;
+        dispatchFlow(prepSyn, 1, neuralPriorSrv_.Get(), neuralEncSrv_.Get(), neuralFeatAUav_.Get(), false);
+        aIsSrc = true;
+        runBlock(w2, h2, 24, neuralBaseCh_, 4, off, 1, aIsSrc);
+
+        NeuralFlowCb packSyn{};
+        packSyn.dstSize[0] = w2; packSyn.dstSize[1] = h2;
+        packSyn.srcSize[0] = w2; packSyn.srcSize[1] = h2;
+        packSyn.priorSize[0] = neuralPriorW_; packSyn.priorSize[1] = neuralPriorH_;
+        packSyn.fullSize[0] = w_; packSyn.fullSize[1] = h_;
+        packSyn.arrSize[0] = w2; packSyn.arrSize[1] = h2;
+        packSyn.mode = 13; packSyn.tParam = tParam;
+        dispatchFlow(packSyn, 1, aIsSrc ? neuralFeatASrv_.Get() : neuralFeatBSrv_.Get(),
+                     neuralPriorSrv_.Get(), nullptr, true);
+    } else {
+        NeuralFlowCb prepRef{};
+        prepRef.dstSize[0] = w4; prepRef.dstSize[1] = h4;
+        prepRef.srcSize[0] = neuralPriorW_; prepRef.srcSize[1] = neuralPriorH_;
+        prepRef.priorSize[0] = neuralPriorW_; prepRef.priorSize[1] = neuralPriorH_;
+        prepRef.fullSize[0] = w_; prepRef.fullSize[1] = h_;
+        prepRef.arrSize[0] = w2; prepRef.arrSize[1] = h2;
+        prepRef.mode = 5; prepRef.tParam = tParam;
+        dispatchFlow(prepRef, 1, neuralPriorSrv_.Get(), nullptr, neuralFeatAUav_.Get(), false);
+        aIsSrc = true;
+        runBlock(w4, h4, 12, neuralBaseCh_, 4, off, 1, aIsSrc);
+
+        NeuralFlowCb pack{};
+        pack.dstSize[0] = w2; pack.dstSize[1] = h2;
+        pack.srcSize[0] = w4; pack.srcSize[1] = h4;
+        pack.priorSize[0] = neuralPriorW_; pack.priorSize[1] = neuralPriorH_;
+        pack.fullSize[0] = w_; pack.fullSize[1] = h_;
+        pack.arrSize[0] = w2; pack.arrSize[1] = h2;
+        pack.mode = 6; pack.tParam = tParam;
+        dispatchFlow(pack, 1, aIsSrc ? neuralFeatASrv_.Get() : neuralFeatBSrv_.Get(),
+                     neuralPriorSrv_.Get(), nullptr, true);
+        if (isSynth) skipBlock(24, neuralBaseCh_, 4, off);
+    }
 
     // Full-res hardware SampleLevel warp
     NeuralWarpCb wcb{};

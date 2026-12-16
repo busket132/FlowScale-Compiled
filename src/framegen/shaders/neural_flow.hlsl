@@ -55,6 +55,37 @@ float2 ScaleSrcUv(float2 uv)
     return ScaleUv(uv, srcSize);
 }
 
+// Anti-aliased box downsample matching PyTorch F.avg_pool2d when sampling mip-0 fullSize textures at coarse dstSize.
+float3 SampleBox(Texture2D<float4> tex, float2 uv, float2 dstTexel)
+{
+    const float ratio = float(fullSize.x) / float(max(1u, dstSize.x));
+    if (ratio <= 2.5)
+    {
+        return tex.SampleLevel(samLinear, uv, 0).rgb;
+    }
+    if (ratio <= 10.0)
+    {
+        const float2 o = dstTexel * 0.25;
+        return 0.25 * (
+            tex.SampleLevel(samLinear, uv + float2(-o.x, -o.y), 0).rgb +
+            tex.SampleLevel(samLinear, uv + float2( o.x, -o.y), 0).rgb +
+            tex.SampleLevel(samLinear, uv + float2(-o.x,  o.y), 0).rgb +
+            tex.SampleLevel(samLinear, uv + float2( o.x,  o.y), 0).rgb
+        );
+    }
+    float3 acc = 0.0;
+    [unroll] for (int iy = 0; iy < 4; ++iy)
+    {
+        float oy = (float(iy) - 1.5) * 0.25 * dstTexel.y;
+        [unroll] for (int ix = 0; ix < 4; ++ix)
+        {
+            float ox = (float(ix) - 1.5) * 0.25 * dstTexel.x;
+            acc += tex.SampleLevel(samLinear, uv + float2(ox, oy), 0).rgb;
+        }
+    }
+    return acc * 0.0625;
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
 {
@@ -129,7 +160,7 @@ void main(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3 gid
             for (int kx = -1; kx <= 1; ++kx)
             {
                 float2 suv = clamp(uv0 + float2(kx, ky) * texel, 0.5 * texel, 1.0 - 0.5 * texel);
-                float3 rgb = (tParam < 0.5) ? prevTex.SampleLevel(samLinear, suv, 0).rgb : curTex.SampleLevel(samLinear, suv, 0).rgb;
+                float3 rgb = (tParam < 0.5) ? SampleBox(prevTex, suv, texel) : SampleBox(curTex, suv, texel);
                 min16float4 v = min16float4(rgb, 0.0);
                 const uint kIdx = uint((ky + 1) * 3 + (kx + 1));
                 acc.x += dot(v, min16float4(weights[wOff + (oc0 + 0) * 9 + kIdx]));
@@ -154,8 +185,8 @@ void main(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3 gid
 
     if (mode == 0)
     {
-        float3 a = prevTex.SampleLevel(samLinear, uv, 0).rgb;
-        float3 b = curTex.SampleLevel(samLinear, uv, 0).rgb;
+        float3 a = SampleBox(prevTex, uv, dstTexel);
+        float3 b = SampleBox(curTex, uv, dstTexel);
         float3 d = abs(a - b);
         dstArr[uint3(dt.xy, 0)] = float4(a, b.r);
         dstArr[uint3(dt.xy, 1)] = float4(b.gb, d.rg);
@@ -223,15 +254,15 @@ void main(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3 gid
     if (mode == 3)
     {
         float2 suv = ScaleSrcUv(uv);
-        float3 a = prevTex.SampleLevel(samLinear, uv, 0).rgb;
-        float3 b = curTex.SampleLevel(samLinear, uv, 0).rgb;
+        float3 a = SampleBox(prevTex, uv, dstTexel);
+        float3 b = SampleBox(curTex, uv, dstTexel);
         float4 p0 = srcArr.SampleLevel(samLinear, float3(suv, 0.0), 0);
         float4 p1 = srcArr.SampleLevel(samLinear, float3(suv, 1.0), 0);
         float2 f01 = p0.xy * 2.0;
         float2 f10 = p0.zw * 2.0;
         float mask = p1.x;
-        float3 wa = prevTex.SampleLevel(samLinear, uv + f01 * dstTexel, 0).rgb;
-        float3 wb = curTex.SampleLevel(samLinear, uv + f10 * dstTexel, 0).rgb;
+        float3 wa = SampleBox(prevTex, uv + f01 * dstTexel, dstTexel);
+        float3 wb = SampleBox(curTex, uv + f10 * dstTexel, dstTexel);
         dstArr[uint3(dt.xy, 0)] = float4(a, b.r);
         dstArr[uint3(dt.xy, 1)] = float4(b.gb, wa.rg);
         dstArr[uint3(dt.xy, 2)] = float4(wa.b, wb);
@@ -267,8 +298,8 @@ void main(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3 gid
     if (mode == 9)
     {
         // prep_corr_coarse: RGB + |a-b| + t (10ch) + local_corr(fa,fb,1) (9ch) + local_corr(fa,fb,2) (9ch) = 28ch (7 slices)
-        float3 a = prevTex.SampleLevel(samLinear, uv, 0).rgb;
-        float3 b = curTex.SampleLevel(samLinear, uv, 0).rgb;
+        float3 a = SampleBox(prevTex, uv, dstTexel);
+        float3 b = SampleBox(curTex, uv, dstTexel);
         float3 d = abs(a - b);
         float4 fa0 = auxArr.Load(int4(p, 0, 0));
         float4 fa1 = auxArr.Load(int4(p, 1, 0));
@@ -302,15 +333,15 @@ void main(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3 gid
         // prep_corr_prior: [a, b, w_a, w_b, f01, f10, mask, t] (18ch) + corr(w_fa, w_fb, 1) (9ch) = 27ch (7 slices)
         // srcArr = prior (w_prev), auxArr = enc features (0..1 = fa, 2..3 = fb) at dstSize
         float2 suv = ScaleSrcUv(uv);
-        float3 a = prevTex.SampleLevel(samLinear, uv, 0).rgb;
-        float3 b = curTex.SampleLevel(samLinear, uv, 0).rgb;
+        float3 a = SampleBox(prevTex, uv, dstTexel);
+        float3 b = SampleBox(curTex, uv, dstTexel);
         float4 p0 = srcArr.SampleLevel(samLinear, float3(suv, 0.0), 0);
         float4 p1 = srcArr.SampleLevel(samLinear, float3(suv, 1.0), 0);
         float2 f01 = p0.xy * 2.0;
         float2 f10 = p0.zw * 2.0;
         float mask = p1.x;
-        float3 wa = prevTex.SampleLevel(samLinear, uv + f01 * dstTexel, 0).rgb;
-        float3 wb = curTex.SampleLevel(samLinear, uv + f10 * dstTexel, 0).rgb;
+        float3 wa = SampleBox(prevTex, uv + f01 * dstTexel, dstTexel);
+        float3 wb = SampleBox(curTex, uv + f10 * dstTexel, dstTexel);
 
         float2 uvFa = clamp((uv + f01 * dstTexel) * float2(dstSize) / float2(arrSize), 0.5 / float2(arrSize), (float2(dstSize) - 0.5) / float2(arrSize));
         float4 wfa0 = auxArr.SampleLevel(samLinear, float3(uvFa, 0.0), 0);
@@ -361,8 +392,8 @@ void main(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3 gid
         float2 f01Full = f01Prior * flowScale;
         float2 f10Full = f10Prior * flowScale;
         float mask = 1.0 / (1.0 + exp(-p1.x));
-        float3 wa = prevTex.SampleLevel(samLinear, uv + f01Full * fullTexel, 0).rgb;
-        float3 wb = curTex.SampleLevel(samLinear, uv + f10Full * fullTexel, 0).rgb;
+        float3 wa = SampleBox(prevTex, uv + f01Full * fullTexel, dstTexel);
+        float3 wb = SampleBox(curTex, uv + f10Full * fullTexel, dstTexel);
         dstArr[uint3(dt.xy, 0)] = float4(wa, wb.r);
         dstArr[uint3(dt.xy, 1)] = float4(wb.gb, f01Prior);
         dstArr[uint3(dt.xy, 2)] = float4(f10Prior, mask, tParam);
@@ -393,5 +424,86 @@ void main(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3 gid
         // Pure flow+mask blend (zero RGB residual hallucination -> no brightness mess at x2/x3/x4)
         dstFlow[dt.xy] = float4(f01, f10);
         dstMask[dt.xy] = float4(mask, 0.0, 0.0, 0.0);
+    }
+
+    if (mode == 12)
+    {
+        // prep_synth at w2 x h2: [w_a2(3), w_b2(3), w_fa2(8), w_fb2(8), mask_sig(1), occ(1)] = 24ch (6 slices)
+        // srcArr = neuralPrior (p0, p1), auxArr = neuralEnc (0..1 = fa2, 2..3 = fb2 at w2 x h2)
+        float2 advUv = uv;
+        if (abs(tParam - 0.5) > 0.01)
+        {
+            const float2 dtScale = (0.5 - tParam) / float2(priorSize);
+            [unroll] for (int iter = 0; iter < 2; ++iter)
+            {
+                float4 pTmp = srcArr.SampleLevel(samLinear, float3(ScaleUv(advUv, priorSize), 0.0), 0);
+                advUv = saturate(uv + (pTmp.zw - pTmp.xy) * dtScale);
+            }
+        }
+        float2 puv = ScaleUv(advUv, priorSize);
+        float4 p0 = srcArr.SampleLevel(samLinear, float3(puv, 0.0), 0);
+        float4 p1 = srcArr.SampleLevel(samLinear, float3(puv, 1.0), 0);
+        float2 flowScale = float2(fullSize) / float2(priorSize);
+        float2 f01Full = p0.xy * flowScale * (2.0 * tParam);
+        float2 f10Full = p0.zw * flowScale * (2.0 * (1.0 - tParam));
+        float2 uvA = clamp(uv + f01Full * fullTexel, 0.5 * fullTexel, 1.0 - 0.5 * fullTexel);
+        float2 uvB = clamp(uv + f10Full * fullTexel, 0.5 * fullTexel, 1.0 - 0.5 * fullTexel);
+
+        float3 wa = SampleBox(prevTex, uvA, dstTexel);
+        float3 wb = SampleBox(curTex, uvB, dstTexel);
+
+        float2 uvFa = clamp(uvA * float2(dstSize) / float2(arrSize), 0.5 / float2(arrSize), (float2(dstSize) - 0.5) / float2(arrSize));
+        float2 uvFb = clamp(uvB * float2(dstSize) / float2(arrSize), 0.5 / float2(arrSize), (float2(dstSize) - 0.5) / float2(arrSize));
+        float4 wfa0 = auxArr.SampleLevel(samLinear, float3(uvFa, 0.0), 0);
+        float4 wfa1 = auxArr.SampleLevel(samLinear, float3(uvFa, 1.0), 0);
+        float4 wfb0 = auxArr.SampleLevel(samLinear, float3(uvFb, 2.0), 0);
+        float4 wfb1 = auxArr.SampleLevel(samLinear, float3(uvFb, 3.0), 0);
+
+        float maskSig = 1.0 / (1.0 + exp(-p1.x));
+        float err = dot(abs(wa - wb), float3(0.3333, 0.3333, 0.3333));
+        float occ = smoothstep(0.03, 0.14, err);
+
+        dstArr[uint3(dt.xy, 0)] = float4(wa, wb.r);
+        dstArr[uint3(dt.xy, 1)] = float4(wb.gb, wfa0.xy);
+        dstArr[uint3(dt.xy, 2)] = float4(wfa0.zw, wfa1.xy);
+        dstArr[uint3(dt.xy, 3)] = float4(wfa1.zw, wfb0.xy);
+        dstArr[uint3(dt.xy, 4)] = float4(wfb0.zw, wfb1.xy);
+        dstArr[uint3(dt.xy, 5)] = float4(wfb1.zw, maskSig, occ);
+        return;
+    }
+
+    if (mode == 13)
+    {
+        // pack_synth at w2 x h2: srcArr = synth out (dmask, dr, dg, db), auxArr = neuralPrior (p0, p1)
+        float2 advUv = uv;
+        if (abs(tParam - 0.5) > 0.01)
+        {
+            const float2 dtScale = (0.5 - tParam) / float2(priorSize);
+            [unroll] for (int iter = 0; iter < 2; ++iter)
+            {
+                float4 pTmp = auxArr.SampleLevel(samLinear, float3(ScaleUv(advUv, priorSize), 0.0), 0);
+                advUv = saturate(uv + (pTmp.zw - pTmp.xy) * dtScale);
+            }
+        }
+        float2 puv = ScaleUv(advUv, priorSize);
+        float4 p0 = auxArr.SampleLevel(samLinear, float3(puv, 0.0), 0);
+        float4 p1 = auxArr.SampleLevel(samLinear, float3(puv, 1.0), 0);
+        float4 syn = srcArr.Load(int4(p, 0, 0));
+        float2 flowScale = float2(fullSize) / float2(priorSize);
+        float2 f01 = p0.xy * flowScale * (2.0 * tParam);
+        float2 f10 = p0.zw * flowScale * (2.0 * (1.0 - tParam));
+        float mask = 1.0 / (1.0 + exp(-(p1.x + syn.x)));
+
+        float2 uvA = clamp(uv + f01 * fullTexel, 0.5 * fullTexel, 1.0 - 0.5 * fullTexel);
+        float2 uvB = clamp(uv + f10 * fullTexel, 0.5 * fullTexel, 1.0 - 0.5 * fullTexel);
+        float3 wa = SampleBox(prevTex, uvA, dstTexel);
+        float3 wb = SampleBox(curTex, uvB, dstTexel);
+        float err = dot(abs(wa - wb), float3(0.3333, 0.3333, 0.3333));
+        float occ = smoothstep(0.03, 0.14, err);
+        float3 res = 0.25 * tanh(syn.yzw) * occ;
+
+        dstFlow[dt.xy] = float4(f01, f10);
+        dstMask[dt.xy] = float4(mask, res);
+        return;
     }
 }
