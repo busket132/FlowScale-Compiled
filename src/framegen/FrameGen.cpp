@@ -2385,13 +2385,12 @@ void FrameGen::RebuildNeuralGridTextures() {
     neuralFlowOut_.Reset(); neuralFlowOutSrv_.Reset(); neuralFlowOutUav_.Reset();
     neuralMaskOut_.Reset(); neuralMaskOutSrv_.Reset(); neuralMaskOutUav_.Reset();
 
-    const uint32_t capW = std::max(128u, static_cast<uint32_t>(std::lround(640.0f * neuralFlowScale_)));
-    const uint32_t capH = std::max(72u, static_cast<uint32_t>(std::lround(360.0f * neuralFlowScale_)));
-    const uint32_t maxW = std::min(capW, std::max(16u, (w_ + 1u) / 2u));
-    const uint32_t maxH = std::min(capH, std::max(16u, (h_ + 1u) / 2u));
-    const float scale = std::min(float(maxW) / float(w_), float(maxH) / float(h_));
-    neuralArrW_ = std::max(64u, (static_cast<uint32_t>(std::lround(float(w_) * scale)) + 7u) & ~7u);
-    neuralArrH_ = std::max(32u, (static_cast<uint32_t>(std::lround(float(h_) * scale)) + 7u) & ~7u);
+    // Scale neural pyramid relative to screen resolution (half-res at 100% flow scale,
+    // matching b2 = 1/2 input resolution: 960x544 @ 1080p, 1280x720 @ 1440p, 1920x1080 @ 4K).
+    const float targetW = std::clamp(float((w_ + 1u) / 2u) * neuralFlowScale_, 64.0f, 2048.0f);
+    const float targetH = std::clamp(float((h_ + 1u) / 2u) * neuralFlowScale_, 32.0f, 1152.0f);
+    neuralArrW_ = std::max(64u, (static_cast<uint32_t>(std::lround(targetW)) + 7u) & ~7u);
+    neuralArrH_ = std::max(32u, (static_cast<uint32_t>(std::lround(targetH)) + 7u) & ~7u);
 
     auto makeArr = [&](uint32_t arrSlices, CPtr<ID3D11Texture2D>& tex,
                        CPtr<ID3D11ShaderResourceView>& srv,
