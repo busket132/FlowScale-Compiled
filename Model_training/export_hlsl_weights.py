@@ -71,9 +71,10 @@ def main() -> None:
     sd = ckpt["state"]
     has_enc = any(k.startswith("enc.") for k in sd.keys())
     arch = str(ckpt.get("arch", "corr" if has_enc else "lite"))
+    has_b32 = any(k.startswith("b32.") for k in sd.keys())
     has_b16 = any(k.startswith("b16.") for k in sd.keys())
     has_b8 = any(k.startswith("b8.") for k in sd.keys())
-    scales = int(ckpt.get("scales", 5 if has_b16 else (4 if has_b8 else 3)))
+    scales = int(ckpt.get("scales", 6 if has_b32 else (5 if has_b16 else (4 if has_b8 else 3))))
     base_ch = int(ckpt.get("base_ch", sd["refine.net.0.bias"].numel()))
     b2_mid = int(ckpt.get("b2_mid", sd["b2.net.0.bias"].numel()))
 
@@ -82,7 +83,9 @@ def main() -> None:
         chunks.append(pack_conv3x3(sd["enc.net.0.weight"].numpy(), sd["enc.net.0.bias"].numpy()))
         chunks.append(pack_conv3x3(sd["enc.net.2.weight"].numpy(), sd["enc.net.2.bias"].numpy()))
 
-    if scales == 5:
+    if scales == 6:
+        prefixes = ("b32", "b16", "b8", "b4", "b2", "refine")
+    elif scales == 5:
         prefixes = ("b16", "b8", "b4", "b2", "refine")
     elif scales == 4:
         prefixes = ("b8", "b4", "b2", "refine")

@@ -28,6 +28,10 @@ DEFAULT_QUERIES = [
     ("cyberpunk_2077_60fps", "https://www.youtube.com/watch?v=9FRCMEQ7-fA&t=2s"),
     ("forza_horizon_5_60fps", "https://youtu.be/Y2E8wythLMw"),
     ("anime_3d_60fps", "https://www.youtube.com/watch?v=dv_G1OzoTO0"),
+    ("titanfall_2_60fps", "https://www.youtube.com/watch?v=KfeipRwP8vo"),
+    ("mirrors_edge_60fps", "https://www.youtube.com/watch?v=9Dbnww1L2q0"),
+    ("ghost_runner_60fps", "https://www.youtube.com/watch?v=KAdYpKH8CXc"),
+    ("rocket_league_60fps", "https://www.youtube.com/watch?v=pMzzjLmK_1M"),
 ]
 
 

@@ -2491,7 +2491,7 @@ bool FrameGen::InitNeuralHlsl() {
     const uint32_t baseCh    = hdr[2];
     const uint32_t b2MidCh   = hdr[3];
     const uint32_t vec4Count = hdr[4];
-    if ((version != 3 && version != 4) || (scales < 3 || scales > 5) || baseCh == 0 || baseCh > 32 ||
+    if ((version != 3 && version != 4) || (scales < 3 || scales > 6) || baseCh == 0 || baseCh > 32 ||
         b2MidCh == 0 || b2MidCh > 32 || vec4Count == 0) {
         LOGW("Neural HLSL: unsupported FSNW header (v=%u scales=%u base=%u b2=%u vec4=%u). Re-export with latest export_hlsl_weights.py",
              version, scales, baseCh, b2MidCh, vec4Count);
@@ -2510,7 +2510,9 @@ bool FrameGen::InitNeuralHlsl() {
     const uint32_t encVec4s = isCorr ? (conv3x3Vec4s(3, 8) + conv3x3Vec4s(8, 8)) : 0u;
     const uint32_t c0In = isCorr ? 28u : 10u;
     const uint32_t cNIn = isCorr ? 27u : 18u;
-    const uint32_t expectedVec4 = encVec4s + ((scales == 5)
+    const uint32_t expectedVec4 = encVec4s + ((scales == 6)
+        ? (blockVec4s(c0In, baseCh, 5) + blockVec4s(cNIn, baseCh, 5) + blockVec4s(cNIn, baseCh, 5) + blockVec4s(cNIn, baseCh, 5) + blockVec4s(18, b2MidCh, 5) + blockVec4s(12, baseCh, 4))
+        : (scales == 5)
         ? (blockVec4s(c0In, baseCh, 5) + blockVec4s(cNIn, baseCh, 5) + blockVec4s(cNIn, baseCh, 5) + blockVec4s(18, b2MidCh, 5) + blockVec4s(12, baseCh, 4))
         : (scales == 4)
         ? (blockVec4s(c0In, baseCh, 5) + blockVec4s(cNIn, baseCh, 5) + blockVec4s(18, b2MidCh, 5) + blockVec4s(12, baseCh, 4))
@@ -2577,6 +2579,7 @@ bool FrameGen::DispatchNeuralHlsl(double t, ID3D11UnorderedAccessView* destinati
     const uint32_t w4 = std::max(1u, w2 / 2u), h4 = std::max(1u, h2 / 2u);
     const uint32_t w8 = std::max(1u, w2 / 4u), h8 = std::max(1u, h2 / 4u);
     const uint32_t w16 = std::max(1u, w2 / 8u), h16 = std::max(1u, h2 / 8u);
+    const uint32_t w32 = std::max(1u, w2 / 16u), h32 = std::max(1u, h2 / 16u);
 
     ID3D11SamplerState* sams[2] = {samPoint_.Get(), samLinear_.Get()};
     ctx->CSSetSamplers(0, 2, sams);
@@ -2718,17 +2721,52 @@ bool FrameGen::DispatchNeuralHlsl(double t, ID3D11UnorderedAccessView* destinati
     const uint32_t cNIn = isCorr ? 27u : 18u;
 
     if (!neuralPyramidValid_) {
-        if (neuralScales_ == 5) {
-            if (isCorr) runEncLevel(w16, h16);
-            NeuralFlowCb prep16{};
-            prep16.dstSize[0] = w16; prep16.dstSize[1] = h16;
-            prep16.fullSize[0] = w_; prep16.fullSize[1] = h_;
-            prep16.arrSize[0] = w2; prep16.arrSize[1] = h2;
-            prep16.mode = isCorr ? 9 : 0; prep16.tParam = pyrT;
-            dispatchFlow(prep16, 1, nullptr, isCorr ? neuralEncSrv_.Get() : nullptr, neuralFeatAUav_.Get(), false);
-            aIsSrc = true;
-            runBlock(w16, h16, c0In, neuralBaseCh_, 5, off, 2, aIsSrc);
-            savePrior(aIsSrc, w16, h16);
+        if (neuralScales_ >= 5) {
+            if (neuralScales_ == 6) {
+                if (isCorr) runEncLevel(w32, h32);
+                NeuralFlowCb prep32{};
+                prep32.dstSize[0] = w32; prep32.dstSize[1] = h32;
+                prep32.fullSize[0] = w_; prep32.fullSize[1] = h_;
+                prep32.arrSize[0] = w2; prep32.arrSize[1] = h2;
+                prep32.mode = isCorr ? 9 : 0; prep32.tParam = pyrT;
+                dispatchFlow(prep32, 1, nullptr, isCorr ? neuralEncSrv_.Get() : nullptr, neuralFeatAUav_.Get(), false);
+                aIsSrc = true;
+                runBlock(w32, h32, c0In, neuralBaseCh_, 5, off, 2, aIsSrc);
+                savePrior(aIsSrc, w32, h32);
+
+                if (isCorr) runEncLevel(w16, h16);
+                NeuralFlowCb prep16{};
+                prep16.dstSize[0] = w16; prep16.dstSize[1] = h16;
+                prep16.srcSize[0] = w32; prep16.srcSize[1] = h32;
+                prep16.fullSize[0] = w_; prep16.fullSize[1] = h_;
+                prep16.arrSize[0] = w2; prep16.arrSize[1] = h2;
+                prep16.mode = isCorr ? 10 : 3; prep16.tParam = pyrT;
+                dispatchFlow(prep16, 1, neuralPriorSrv_.Get(), isCorr ? neuralEncSrv_.Get() : nullptr, neuralFeatAUav_.Get(), false);
+                aIsSrc = true;
+                runBlock(w16, h16, cNIn, neuralBaseCh_, 5, off, 2, aIsSrc);
+
+                NeuralFlowCb add16{};
+                add16.dstSize[0] = w16; add16.dstSize[1] = h16;
+                add16.srcSize[0] = w32; add16.srcSize[1] = h32;
+                add16.fullSize[0] = w_; add16.fullSize[1] = h_;
+                add16.arrSize[0] = w2; add16.arrSize[1] = h2;
+                add16.mode = 4;
+                dispatchFlow(add16, 1, aIsSrc ? neuralFeatASrv_.Get() : neuralFeatBSrv_.Get(),
+                             neuralPriorSrv_.Get(), aIsSrc ? neuralFeatBUav_.Get() : neuralFeatAUav_.Get(), false);
+                aIsSrc = !aIsSrc;
+                savePrior(aIsSrc, w16, h16);
+            } else {
+                if (isCorr) runEncLevel(w16, h16);
+                NeuralFlowCb prep16{};
+                prep16.dstSize[0] = w16; prep16.dstSize[1] = h16;
+                prep16.fullSize[0] = w_; prep16.fullSize[1] = h_;
+                prep16.arrSize[0] = w2; prep16.arrSize[1] = h2;
+                prep16.mode = isCorr ? 9 : 0; prep16.tParam = pyrT;
+                dispatchFlow(prep16, 1, nullptr, isCorr ? neuralEncSrv_.Get() : nullptr, neuralFeatAUav_.Get(), false);
+                aIsSrc = true;
+                runBlock(w16, h16, c0In, neuralBaseCh_, 5, off, 2, aIsSrc);
+                savePrior(aIsSrc, w16, h16);
+            }
 
             if (isCorr) runEncLevel(w8, h8);
             NeuralFlowCb prep8{};
@@ -2829,7 +2867,12 @@ bool FrameGen::DispatchNeuralHlsl(double t, ID3D11UnorderedAccessView* destinati
         }
         neuralPyramidValid_ = true;
     } else {
-        if (neuralScales_ == 5) {
+        if (neuralScales_ == 6) {
+            skipBlock(c0In, neuralBaseCh_, 5, off);
+            skipBlock(cNIn, neuralBaseCh_, 5, off);
+            skipBlock(cNIn, neuralBaseCh_, 5, off);
+            skipBlock(cNIn, neuralBaseCh_, 5, off);
+        } else if (neuralScales_ == 5) {
             skipBlock(c0In, neuralBaseCh_, 5, off);
             skipBlock(cNIn, neuralBaseCh_, 5, off);
             skipBlock(cNIn, neuralBaseCh_, 5, off);

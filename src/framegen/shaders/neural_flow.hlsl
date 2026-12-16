@@ -339,7 +339,18 @@ void main(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3 gid
 
     if (mode == 5)
     {
-        float2 suv = ScaleUv(uv, priorSize);
+        // Advect t=0.5 prior flow/mask to exact time tParam for x3/x4 (eliminates boundary shift at t=0.25/0.75)
+        float2 advUv = uv;
+        if (abs(tParam - 0.5) > 0.01)
+        {
+            const float2 dtScale = (0.5 - tParam) / float2(priorSize);
+            [unroll] for (int iter = 0; iter < 2; ++iter)
+            {
+                float4 pTmp = srcArr.SampleLevel(samLinear, float3(ScaleUv(advUv, priorSize), 0.0), 0);
+                advUv = saturate(uv + (pTmp.zw - pTmp.xy) * dtScale);
+            }
+        }
+        float2 suv = ScaleUv(advUv, priorSize);
         float4 p0 = srcArr.SampleLevel(samLinear, float3(suv, 0.0), 0);
         float4 p1 = srcArr.SampleLevel(samLinear, float3(suv, 1.0), 0);
         float2 flowScale = float2(fullSize) / float2(priorSize);
@@ -360,7 +371,17 @@ void main(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3 gid
 
     if (mode == 6)
     {
-        float2 puv = ScaleUv(uv, priorSize);
+        float2 advUv = uv;
+        if (abs(tParam - 0.5) > 0.01)
+        {
+            const float2 dtScale = (0.5 - tParam) / float2(priorSize);
+            [unroll] for (int iter = 0; iter < 2; ++iter)
+            {
+                float4 pTmp = auxArr.SampleLevel(samLinear, float3(ScaleUv(advUv, priorSize), 0.0), 0);
+                advUv = saturate(uv + (pTmp.zw - pTmp.xy) * dtScale);
+            }
+        }
+        float2 puv = ScaleUv(advUv, priorSize);
         float2 suv = ScaleSrcUv(uv);
         float4 p0 = auxArr.SampleLevel(samLinear, float3(puv, 0.0), 0);
         float4 p1 = auxArr.SampleLevel(samLinear, float3(puv, 1.0), 0);

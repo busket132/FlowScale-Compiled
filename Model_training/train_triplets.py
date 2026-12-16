@@ -242,7 +242,12 @@ class FlowCorrLite(nn.Module):
         self.scales = scales
         self.onnx_export = False
         self.enc = FeatureEncoder(8)
-        if scales == 5:
+        if scales == 6:
+            self.b32 = ConvBlock(28, base_ch, 5, dw_dilation=2)
+            self.b16 = ConvBlock(27, base_ch, 5, dw_dilation=2)
+            self.b8 = ConvBlock(27, base_ch, 5, dw_dilation=2)
+            self.b4 = ConvBlock(27, base_ch, 5)
+        elif scales == 5:
             self.b16 = ConvBlock(28, base_ch, 5, dw_dilation=2)
             self.b8 = ConvBlock(27, base_ch, 5, dw_dilation=2)
             self.b4 = ConvBlock(27, base_ch, 5)
@@ -259,15 +264,37 @@ class FlowCorrLite(nn.Module):
         a4 = F.avg_pool2d(prev, 4)
         b4 = F.avg_pool2d(cur, 4)
 
-        if self.scales == 5:
+        if self.scales >= 5:
             a16 = F.avg_pool2d(prev, 16)
             b16 = F.avg_pool2d(cur, 16)
             fa16, fb16 = self.enc(a16), self.enc(b16)
             t_map16 = t.view(b, 1, 1, 1).expand(b, 1, a16.shape[2], a16.shape[3])
-            p16 = self.b16(torch.cat([
-                a16, b16, (a16 - b16).abs(), t_map16,
-                local_corr(fa16, fb16, 1), local_corr(fa16, fb16, 2),
-            ], dim=1))
+            if self.scales == 6:
+                a32 = F.avg_pool2d(prev, 32)
+                b32 = F.avg_pool2d(cur, 32)
+                fa32, fb32 = self.enc(a32), self.enc(b32)
+                t_map32 = t.view(b, 1, 1, 1).expand(b, 1, a32.shape[2], a32.shape[3])
+                p32 = self.b32(torch.cat([
+                    a32, b32, (a32 - b32).abs(), t_map32,
+                    local_corr(fa32, fb32, 1), local_corr(fa32, fb32, 2),
+                ], dim=1))
+                p16_up = F.interpolate(p32, size=a16.shape[-2:], mode="bilinear", align_corners=False)
+                f01_16 = p16_up[:, 0:2] * 2.0
+                f10_16 = p16_up[:, 2:4] * 2.0
+                w_a16 = warp(a16, f01_16, self.onnx_export)
+                w_b16 = warp(b16, f10_16, self.onnx_export)
+                w_fa16 = warp(fa16, f01_16, self.onnx_export)
+                w_fb16 = warp(fb16, f10_16, self.onnx_export)
+                d16 = self.b16(torch.cat([
+                    a16, b16, w_a16, w_b16, f01_16, f10_16, p16_up[:, 4:5], t_map16,
+                    local_corr(w_fa16, w_fb16, 1),
+                ], dim=1))
+                p16 = torch.cat([f01_16 + d16[:, 0:2], f10_16 + d16[:, 2:4], p16_up[:, 4:5] + d16[:, 4:5]], dim=1)
+            else:
+                p16 = self.b16(torch.cat([
+                    a16, b16, (a16 - b16).abs(), t_map16,
+                    local_corr(fa16, fb16, 1), local_corr(fa16, fb16, 2),
+                ], dim=1))
 
             a8 = F.avg_pool2d(prev, 8)
             b8 = F.avg_pool2d(cur, 8)
@@ -545,7 +572,7 @@ def main() -> None:
     ap.add_argument("--base-ch", type=int, default=16)
     ap.add_argument("--b2-mid", type=int, default=16)
     ap.add_argument("--arch", choices=["corr", "lite"], default="corr", help="corr = FlowCorrLite (Siamese+Correlation), lite = FlowMaskLite")
-    ap.add_argument("--scales", type=int, choices=[3, 4, 5], default=5)
+    ap.add_argument("--scales", type=int, choices=[3, 4, 5, 6], default=6)
     ap.add_argument("--workers", type=int, default=-1, help="DataLoader workers (-1 = auto)")
     ap.add_argument("--cache-ssd", action="store_true", help="Pack PNGs once into a fast uint8 SSD memmap")
     ap.add_argument("--out", type=Path, default=Path("runs/flowmask"))
@@ -562,12 +589,16 @@ def main() -> None:
     if args.export_only:
         ckpt = torch.load(args.ckpt or (args.out / "best.pt"), map_location="cpu", weights_only=True)
         sd = ckpt["state"]
+        has_enc = any(k.startswith("enc.") for k in sd.keys())
+        arch = str(ckpt.get("arch", "corr" if has_enc else "lite"))
+        has_b32 = any(k.startswith("b32.") for k in sd.keys())
         has_b16 = any(k.startswith("b16.") for k in sd.keys())
         has_b8 = any(k.startswith("b8.") for k in sd.keys())
-        scales = int(ckpt.get("scales", 5 if has_b16 else (4 if has_b8 else 3)))
+        scales = int(ckpt.get("scales", 6 if has_b32 else (5 if has_b16 else (4 if has_b8 else 3))))
         base_ch = int(ckpt.get("base_ch", sd["refine.net.0.bias"].numel()))
         b2_mid = int(ckpt.get("b2_mid", sd["b2.net.0.bias"].numel()))
-        model = FlowMaskLite(base_ch=base_ch, scales=scales, b2_mid=b2_mid)
+        cls = FlowCorrLite if arch == "corr" else FlowMaskLite
+        model = cls(base_ch=base_ch, scales=scales, b2_mid=b2_mid)
         model.load_state_dict(sd)
         export_onnx(model, args.onnx or (args.out / "neural_fg.onnx"), args.export_h, args.export_w, args.opset)
         return
@@ -579,9 +610,10 @@ def main() -> None:
         sd = init_ckpt["state"]
         has_enc = any(k.startswith("enc.") for k in sd.keys())
         args.arch = str(init_ckpt.get("arch", "corr" if has_enc else "lite"))
+        has_b32 = any(k.startswith("b32.") for k in sd.keys())
         has_b16 = any(k.startswith("b16.") for k in sd.keys())
         has_b8 = any(k.startswith("b8.") for k in sd.keys())
-        args.scales = int(init_ckpt.get("scales", 5 if has_b16 else (4 if has_b8 else 3)))
+        args.scales = int(init_ckpt.get("scales", 6 if has_b32 else (5 if has_b16 else (4 if has_b8 else 3))))
         args.base_ch = int(init_ckpt.get("base_ch", sd["refine.net.0.bias"].numel()))
         args.b2_mid = int(init_ckpt.get("b2_mid", sd["b2.net.0.bias"].numel()))
         cls = FlowCorrLite if args.arch == "corr" else FlowMaskLite
