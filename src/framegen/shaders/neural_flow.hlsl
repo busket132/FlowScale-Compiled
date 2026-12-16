@@ -74,6 +74,28 @@ float3 SampleFastBox(Texture2D<float4> tex, float2 uv, float2 dstTexel)
     );
 }
 
+
+// Anti-aliased 4x4 box ONLY for coarse b32/b16 (ratio > 16.0, tiny grids -> <0.02 ms, prevents wall/ledge aliasing)
+float3 SampleBoxCoarse(Texture2D<float4> tex, float2 uv, float2 dstTexel)
+{
+    const float ratio = float(fullSize.x) / float(max(1u, dstSize.x));
+    if (ratio <= 16.0)
+    {
+        return SampleFastBox(tex, uv, dstTexel);
+    }
+    float3 acc = 0.0;
+    [unroll] for (int iy = 0; iy < 4; ++iy)
+    {
+        float oy = (float(iy) - 1.5) * 0.25 * dstTexel.y;
+        [unroll] for (int ix = 0; ix < 4; ++ix)
+        {
+            float ox = (float(ix) - 1.5) * 0.25 * dstTexel.x;
+            acc += tex.SampleLevel(samLinear, uv + float2(ox, oy), 0).rgb;
+        }
+    }
+    return acc * 0.0625;
+}
+
 // ============================================================================
 // 1) mainConv3x3 (mode 1): 3x3 Conv + groupshared 10x10 sTile + tile early-out
 // ============================================================================
@@ -385,8 +407,8 @@ void mainCorr(uint3 dt : SV_DispatchThreadID)
 
     if (mode == 9)
     {
-        float3 a = SampleFastBox(prevTex, uv, dstTexel);
-        float3 b = SampleFastBox(curTex, uv, dstTexel);
+        float3 a = SampleBoxCoarse(prevTex, uv, dstTexel);
+        float3 b = SampleBoxCoarse(curTex, uv, dstTexel);
         float3 d = abs(a - b);
         float4 fa0 = auxArr.Load(int4(p, 0, 0));
         float4 fa1 = auxArr.Load(int4(p, 1, 0));
@@ -417,15 +439,15 @@ void mainCorr(uint3 dt : SV_DispatchThreadID)
 
     // mode 10: prep_corr_prior
     float2 suv = ScaleSrcUv(uv);
-    float3 a = SampleFastBox(prevTex, uv, dstTexel);
-    float3 b = SampleFastBox(curTex, uv, dstTexel);
+    float3 a = SampleBoxCoarse(prevTex, uv, dstTexel);
+    float3 b = SampleBoxCoarse(curTex, uv, dstTexel);
     float4 p0 = srcArr.SampleLevel(samLinear, float3(suv, 0.0), 0);
     float4 p1 = srcArr.SampleLevel(samLinear, float3(suv, 1.0), 0);
     float2 f01 = p0.xy * 2.0;
     float2 f10 = p0.zw * 2.0;
     float mask = p1.x;
-    float3 wa = SampleFastBox(prevTex, uv + f01 * dstTexel, dstTexel);
-    float3 wb = SampleFastBox(curTex, uv + f10 * dstTexel, dstTexel);
+    float3 wa = SampleBoxCoarse(prevTex, uv + f01 * dstTexel, dstTexel);
+    float3 wb = SampleBoxCoarse(curTex, uv + f10 * dstTexel, dstTexel);
 
     float2 uvFa = clamp(uv + f01 * dstTexel, 0.5 * dstTexel, 1.0 - 0.5 * dstTexel);
     float4 wfa0 = auxArr.SampleLevel(samLinear, float3(uvFa, 0.0), 0);
@@ -544,7 +566,7 @@ void main(uint3 dt : SV_DispatchThreadID)
         float3 wb = SampleFastBox(curTex, uv + f10 * dstTexel, dstTexel);
         float diff = dot(abs(a - b), float3(0.3333, 0.3333, 0.3333));
         float flowMag = abs(f01.x) + abs(f01.y) + abs(f10.x) + abs(f10.y);
-        float active = (diff > 0.008 || flowMag > 0.25) ? 1.0 : 0.0;
+        float active = (diff > 0.003 || flowMag > 0.05) ? 1.0 : 0.0;
         dstArr[uint3(dt.xy, 0)] = float4(a, b.r);
         dstArr[uint3(dt.xy, 1)] = float4(b.gb, wa.rg);
         dstArr[uint3(dt.xy, 2)] = float4(wa.b, wb);

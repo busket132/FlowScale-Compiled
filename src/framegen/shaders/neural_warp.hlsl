@@ -83,31 +83,17 @@ void main(uint3 dt : SV_DispatchThreadID)
     const float mismatch = smoothstep(0.05, 0.18, err);
     mask = saturate((mask - 0.5) * lerp(1.0, 3.0, mismatch) + 0.5);
 
-    // Source-side static HUD ghost killer (runs ONLY on the ~2% mismatch pixels where err > 0.04):
-    // If uvA landed on a static HUD pixel (prev==cur at uvA), discard wa and take wb (and vice versa).
-    float resSuppress = 1.0;
-    if (err > 0.04)
-    {
-        const float3 waCur  = curTex.SampleLevel(samLinear, uvA, 0).rgb;
-        const float3 wbPrev = prevTex.SampleLevel(samLinear, uvB, 0).rgb;
-        const float aIsStatic = smoothstep(0.035, 0.008, dot(abs(wa - waCur), float3(0.3333, 0.3333, 0.3333)));
-        const float bIsStatic = smoothstep(0.035, 0.008, dot(abs(wb - wbPrev), float3(0.3333, 0.3333, 0.3333)));
-        const float onlyA = aIsStatic * (1.0 - bIsStatic);
-        const float onlyB = bIsStatic * (1.0 - aIsStatic);
-        mask = lerp(mask, 0.0, onlyA);
-        mask = lerp(mask, 1.0, onlyB);
-        resSuppress = 1.0 - max(onlyA, onlyB);
-    }
+    // On-pixel static, semi-transparent HUD & thin crosshair lock:
+    // Uses per-channel max (catches colored 1px cyan/red reticles over equal-luma walls)
+    // and max(waErr, wbErr) so a 1px crosshair bar isn't eaten when one warp tap slides along it.
+    const float3 d0v = abs(a0 - b0);
+    const float diff0 = max(d0v.r, max(d0v.g, d0v.b));
+    const float3 ea = abs(wa - a0);
+    const float3 eb = abs(wb - b0);
+    const float warpErr = max(max(ea.r, max(ea.g, ea.b)), max(eb.r, max(eb.g, eb.b)));
+    const float staticUi = smoothstep(0.11, 0.03, diff0) * smoothstep(max(0.04, diff0 * 1.8), max(0.09, diff0 * 2.8), warpErr);
 
-    // On-pixel static & semi-transparent HUD lock
-    const float diff0 = dot(abs(a0 - b0), float3(0.3333, 0.3333, 0.3333));
-    const float warpErr = min(
-        dot(abs(wa - a0), float3(0.3333, 0.3333, 0.3333)),
-        dot(abs(wb - b0), float3(0.3333, 0.3333, 0.3333))
-    );
-    const float staticUi = smoothstep(0.095, 0.025, diff0) * smoothstep(max(0.025, diff0 * 1.6), max(0.055, diff0 * 2.4), warpErr);
-
-    const float resScale = saturate(min(tParam, 1.0 - tParam) * 4.0) * resSuppress;
+    const float resScale = saturate(min(tParam, 1.0 - tParam) * 4.0);
     const float3 neuralCol = saturate(wa * mask + wb * (1.0 - mask) + mr.yzw * resScale);
     const float3 col = lerp(neuralCol, lerp(a0, b0, tParam), staticUi);
     dstOut[dt.xy] = float4(col, 1.0);

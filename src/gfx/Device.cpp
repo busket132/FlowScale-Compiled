@@ -146,6 +146,18 @@ bool Device::Init(bool debugLayer, uint64_t preferredLuid) {
 
     CPtr<IDXGIDevice> dxgiDev;
     if (SUCCEEDED(dev_.As(&dxgiDev))) {
+        int grantedPrio = 0;
+        for (int p : {7, 5, 3}) {
+            if (SUCCEEDED(dxgiDev->SetGPUThreadPriority(p))) {
+                grantedPrio = p;
+                break;
+            }
+        }
+        if (grantedPrio > 0) {
+            LOGI("D3D11 GPU thread priority set to +%d (preempts 3D game queue)", grantedPrio);
+        } else {
+            LOGW("D3D11 SetGPUThreadPriority failed (running at default priority 0)");
+        }
         CPtr<IDXGIAdapter> baseAdapter;
         if (SUCCEEDED(dxgiDev->GetAdapter(baseAdapter.GetAddressOf())) && baseAdapter)
             baseAdapter.As(&adapter_);
