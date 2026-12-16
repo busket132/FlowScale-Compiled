@@ -189,40 +189,8 @@ void main(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3 gid
         return;
     }
 
-    // mode 8: fused 8-channel enc.0 (3->8 Conv3x3 + LeakyReLU, z=1 -> 2x fewer texture reads)
-    if (mode == 8)
-    {
-        if (dt.x >= dstSize.x || dt.y >= dstSize.y) return;
-        const float2 texel = 1.0 / float2(dstSize);
-        const float2 uv0 = (float2(dt.xy) + 0.5) * texel;
-        min16float4 acc0 = min16float4(weights[bOff + 0]);
-        min16float4 acc1 = min16float4(weights[bOff + 1]);
-        [unroll] for (int ky = -1; ky <= 1; ++ky)
-        {
-            [unroll] for (int kx = -1; kx <= 1; ++kx)
-            {
-                float2 suv = clamp(uv0 + float2(kx, ky) * texel, 0.5 * texel, 1.0 - 0.5 * texel);
-                float3 rgb = (tParam < 0.5) ? SampleBoxEnc(prevTex, suv, texel) : SampleBoxEnc(curTex, suv, texel);
-                min16float4 v = min16float4(rgb, 0.0);
-                const uint kIdx = uint((ky + 1) * 3 + (kx + 1));
-                acc0.x += dot(v, min16float4(weights[wOff + 0 * 9 + kIdx]));
-                acc0.y += dot(v, min16float4(weights[wOff + 1 * 9 + kIdx]));
-                acc0.z += dot(v, min16float4(weights[wOff + 2 * 9 + kIdx]));
-                acc0.w += dot(v, min16float4(weights[wOff + 3 * 9 + kIdx]));
-                acc1.x += dot(v, min16float4(weights[wOff + 4 * 9 + kIdx]));
-                acc1.y += dot(v, min16float4(weights[wOff + 5 * 9 + kIdx]));
-                acc1.z += dot(v, min16float4(weights[wOff + 6 * 9 + kIdx]));
-                acc1.w += dot(v, min16float4(weights[wOff + 7 * 9 + kIdx]));
-            }
-        }
-        acc0 = max(acc0, acc0 * min16float(0.1));
-        acc1 = max(acc1, acc1 * min16float(0.1));
-        dstArr[uint3(dt.xy, 0)] = float4(acc0);
-        dstArr[uint3(dt.xy, 1)] = float4(acc1);
-        return;
-    }
-
     // mode 14: fused enc.1 (8->8 Conv3x3 + LeakyReLU + L2-normalize, z=1 -> eliminates mode 11 dispatch!)
+    // Placed immediately after mode 1 so GroupMemoryBarrierWithGroupSync stays in uniform (non-varying) control flow.
     if (mode == 14)
     {
         min16float4 acc0 = min16float4(weights[bOff + 0]);
@@ -274,6 +242,39 @@ void main(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3 gid
             dstArr[uint3(dt.xy, 0)] = f0 * invN;
             dstArr[uint3(dt.xy, 1)] = f1 * invN;
         }
+        return;
+    }
+
+    // mode 8: fused 8-channel enc.0 (3->8 Conv3x3 + LeakyReLU, z=1 -> 2x fewer texture reads)
+    if (mode == 8)
+    {
+        if (dt.x >= dstSize.x || dt.y >= dstSize.y) return;
+        const float2 texel = 1.0 / float2(dstSize);
+        const float2 uv0 = (float2(dt.xy) + 0.5) * texel;
+        min16float4 acc0 = min16float4(weights[bOff + 0]);
+        min16float4 acc1 = min16float4(weights[bOff + 1]);
+        [unroll] for (int ky = -1; ky <= 1; ++ky)
+        {
+            [unroll] for (int kx = -1; kx <= 1; ++kx)
+            {
+                float2 suv = clamp(uv0 + float2(kx, ky) * texel, 0.5 * texel, 1.0 - 0.5 * texel);
+                float3 rgb = (tParam < 0.5) ? SampleBoxEnc(prevTex, suv, texel) : SampleBoxEnc(curTex, suv, texel);
+                min16float4 v = min16float4(rgb, 0.0);
+                const uint kIdx = uint((ky + 1) * 3 + (kx + 1));
+                acc0.x += dot(v, min16float4(weights[wOff + 0 * 9 + kIdx]));
+                acc0.y += dot(v, min16float4(weights[wOff + 1 * 9 + kIdx]));
+                acc0.z += dot(v, min16float4(weights[wOff + 2 * 9 + kIdx]));
+                acc0.w += dot(v, min16float4(weights[wOff + 3 * 9 + kIdx]));
+                acc1.x += dot(v, min16float4(weights[wOff + 4 * 9 + kIdx]));
+                acc1.y += dot(v, min16float4(weights[wOff + 5 * 9 + kIdx]));
+                acc1.z += dot(v, min16float4(weights[wOff + 6 * 9 + kIdx]));
+                acc1.w += dot(v, min16float4(weights[wOff + 7 * 9 + kIdx]));
+            }
+        }
+        acc0 = max(acc0, acc0 * min16float(0.1));
+        acc1 = max(acc1, acc1 * min16float(0.1));
+        dstArr[uint3(dt.xy, 0)] = float4(acc0);
+        dstArr[uint3(dt.xy, 1)] = float4(acc1);
         return;
     }
 
