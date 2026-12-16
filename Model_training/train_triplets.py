@@ -234,6 +234,40 @@ def local_corr(fa: torch.Tensor, fb: torch.Tensor, dil: int = 1) -> torch.Tensor
     return torch.cat(out, dim=1)
 
 
+def local_corr_warped(
+    fa: torch.Tensor,
+    fb: torch.Tensor,
+    f01: torch.Tensor,
+    f10: torch.Tensor,
+    onnx_export: bool = False,
+) -> torch.Tensor:
+    """3x3 local correlation matching neural_flow.hlsl mode 10:
+    samples fb at uv + (f10(p) + (dx, dy)) * dstTexel so every neighbor uses center flow f10(p)."""
+    w_fa = warp(fa, f01, onnx_export)
+    out = []
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            if dx == 0 and dy == 0:
+                w_fb = warp(fb, f10, onnx_export)
+            else:
+                off = f10.new_tensor([float(dx), float(dy)]).view(1, 2, 1, 1)
+                w_fb = warp(fb, f10 + off, onnx_export)
+            out.append((w_fa * w_fb).sum(dim=1, keepdim=True))
+    return torch.cat(out, dim=1)
+
+
+def flow_upsample_ratio(p: torch.Tensor, target_hw: tuple[int, int]) -> torch.Tensor:
+    """Upsample prior [f01, f10, mask] to target_hw and scale flow by exact dst/src ratio."""
+    sh, sw = p.shape[2], p.shape[3]
+    th, tw = target_hw
+    p_up = F.interpolate(p, size=(th, tw), mode="bilinear", align_corners=False)
+    rx = float(tw) / float(max(1, sw))
+    ry = float(th) / float(max(1, sh))
+    f01 = torch.stack([p_up[:, 0] * rx, p_up[:, 1] * ry], dim=1)
+    f10 = torch.stack([p_up[:, 2] * rx, p_up[:, 3] * ry], dim=1)
+    return torch.cat([f01, f10, p_up[:, 4:5]], dim=1)
+
+
 class FlowCorrLite(nn.Module):
     """Siamese Feature + Local Cost-Volume Correlation + Multi-Scale Flow network (LSFG-inspired)."""
 
@@ -395,52 +429,57 @@ def smoothstep_t(edge0: float, edge1: float, x: torch.Tensor) -> torch.Tensor:
 
 
 class FlowCorrSynth(FlowCorrLite):
-    """FlowCorrLite + wide-search b32 (dil=1,2,4 -> 37ch) + native 1/4-res SynthesisHead (FSNW v6).
-    Also keeps refine trained so Performance mode stays sharp on iGPUs.
+    """FlowCorrLite + wide-search b32 (dil=1,2,4,8 -> 46ch, FSNW v6) + native 1/4-res SynthesisHead.
+    Uses cascading 2x2 avg_pool2d RGB pyramid and warped local_corr matching neural_flow.hlsl 1:1.
     """
 
-    def __init__(self, base_ch: int = 16, scales: int = 6, b2_mid: int = 16, wide_b32: bool = True):
+    def __init__(self, base_ch: int = 16, scales: int = 6, b2_mid: int = 16, b32_in_ch: int = 46):
         super().__init__(base_ch=base_ch, scales=scales, b2_mid=b2_mid)
-        self.wide_b32 = bool(wide_b32 and scales == 6)
-        if self.wide_b32:
-            self.b32 = ConvBlock(37, base_ch, 5, dw_dilation=2)
+        self.b32_in_ch = int(b32_in_ch if scales == 6 else 28)
+        if scales == 6 and self.b32_in_ch != 28:
+            self.b32 = ConvBlock(self.b32_in_ch, base_ch, 5, dw_dilation=2)
         self.synth = ConvBlock(24, base_ch, 4)
-        # Start near-zero residual so warm-start from FlowCorrLite begins at full v24 PSNR
         nn.init.zeros_(self.synth.net[5].weight)
         nn.init.zeros_(self.synth.net[5].bias)
 
     def forward(self, prev: torch.Tensor, cur: torch.Tensor, t: torch.Tensor, return_aux: bool = False):
         b, _, h, w = prev.shape
-        a4 = F.avg_pool2d(prev, 4)
-        b4 = F.avg_pool2d(cur, 4)
+        # Cascading 2x2 avg_pool2d RGB pyramid (matches HLSL cached RGB pyramid 1:1)
+        a2 = F.avg_pool2d(prev, 2)
+        b2 = F.avg_pool2d(cur, 2)
+        a4 = F.avg_pool2d(a2, 2)
+        b4 = F.avg_pool2d(b2, 2)
 
         if self.scales >= 5:
-            a16 = F.avg_pool2d(prev, 16)
-            b16 = F.avg_pool2d(cur, 16)
+            a8 = F.avg_pool2d(a4, 2)
+            b8 = F.avg_pool2d(b4, 2)
+            a16 = F.avg_pool2d(a8, 2)
+            b16 = F.avg_pool2d(b8, 2)
             fa16, fb16 = self.enc(a16), self.enc(b16)
             t_map16 = t.view(b, 1, 1, 1).expand(b, 1, a16.shape[2], a16.shape[3])
+
             if self.scales == 6:
-                a32 = F.avg_pool2d(prev, 32)
-                b32 = F.avg_pool2d(cur, 32)
+                a32 = F.avg_pool2d(a16, 2)
+                b32 = F.avg_pool2d(b16, 2)
                 fa32, fb32 = self.enc(a32), self.enc(b32)
                 t_map32 = t.view(b, 1, 1, 1).expand(b, 1, a32.shape[2], a32.shape[3])
                 b32_in = [
                     a32, b32, (a32 - b32).abs(), t_map32,
                     local_corr(fa32, fb32, 1), local_corr(fa32, fb32, 2),
                 ]
-                if self.wide_b32:
+                if self.b32_in_ch >= 37:
                     b32_in.append(local_corr(fa32, fb32, 4))
+                if self.b32_in_ch >= 46:
+                    b32_in.append(local_corr(fa32, fb32, 8))
                 p32 = self.b32(torch.cat(b32_in, dim=1))
-                p16_up = F.interpolate(p32, size=a16.shape[-2:], mode="bilinear", align_corners=False)
-                f01_16 = p16_up[:, 0:2] * 2.0
-                f10_16 = p16_up[:, 2:4] * 2.0
+
+                p16_up = flow_upsample_ratio(p32, a16.shape[-2:])
+                f01_16, f10_16 = p16_up[:, 0:2], p16_up[:, 2:4]
                 w_a16 = warp(a16, f01_16, self.onnx_export)
                 w_b16 = warp(b16, f10_16, self.onnx_export)
-                w_fa16 = warp(fa16, f01_16, self.onnx_export)
-                w_fb16 = warp(fb16, f10_16, self.onnx_export)
                 d16 = self.b16(torch.cat([
                     a16, b16, w_a16, w_b16, f01_16, f10_16, p16_up[:, 4:5], t_map16,
-                    local_corr(w_fa16, w_fb16, 1),
+                    local_corr_warped(fa16, fb16, f01_16, f10_16, self.onnx_export),
                 ], dim=1))
                 p16 = torch.cat([f01_16 + d16[:, 0:2], f10_16 + d16[:, 2:4], p16_up[:, 4:5] + d16[:, 4:5]], dim=1)
             else:
@@ -449,40 +488,32 @@ class FlowCorrSynth(FlowCorrLite):
                     local_corr(fa16, fb16, 1), local_corr(fa16, fb16, 2),
                 ], dim=1))
 
-            a8 = F.avg_pool2d(prev, 8)
-            b8 = F.avg_pool2d(cur, 8)
             fa8, fb8 = self.enc(a8), self.enc(b8)
-            p8_up = F.interpolate(p16, size=a8.shape[-2:], mode="bilinear", align_corners=False)
-            f01_8 = p8_up[:, 0:2] * 2.0
-            f10_8 = p8_up[:, 2:4] * 2.0
+            p8_up = flow_upsample_ratio(p16, a8.shape[-2:])
+            f01_8, f10_8 = p8_up[:, 0:2], p8_up[:, 2:4]
             w_a8 = warp(a8, f01_8, self.onnx_export)
             w_b8 = warp(b8, f10_8, self.onnx_export)
-            w_fa8 = warp(fa8, f01_8, self.onnx_export)
-            w_fb8 = warp(fb8, f10_8, self.onnx_export)
             t_map8 = t.view(b, 1, 1, 1).expand(b, 1, a8.shape[2], a8.shape[3])
             d8 = self.b8(torch.cat([
                 a8, b8, w_a8, w_b8, f01_8, f10_8, p8_up[:, 4:5], t_map8,
-                local_corr(w_fa8, w_fb8, 1),
+                local_corr_warped(fa8, fb8, f01_8, f10_8, self.onnx_export),
             ], dim=1))
             p8 = torch.cat([f01_8 + d8[:, 0:2], f10_8 + d8[:, 2:4], p8_up[:, 4:5] + d8[:, 4:5]], dim=1)
 
             fa4, fb4 = self.enc(a4), self.enc(b4)
-            p4_up = F.interpolate(p8, size=a4.shape[-2:], mode="bilinear", align_corners=False)
-            f01_4 = p4_up[:, 0:2] * 2.0
-            f10_4 = p4_up[:, 2:4] * 2.0
+            p4_up = flow_upsample_ratio(p8, a4.shape[-2:])
+            f01_4, f10_4 = p4_up[:, 0:2], p4_up[:, 2:4]
             w_a4 = warp(a4, f01_4, self.onnx_export)
             w_b4 = warp(b4, f10_4, self.onnx_export)
-            w_fa4 = warp(fa4, f01_4, self.onnx_export)
-            w_fb4 = warp(fb4, f10_4, self.onnx_export)
             t_map4 = t.view(b, 1, 1, 1).expand(b, 1, a4.shape[2], a4.shape[3])
             d4 = self.b4(torch.cat([
                 a4, b4, w_a4, w_b4, f01_4, f10_4, p4_up[:, 4:5], t_map4,
-                local_corr(w_fa4, w_fb4, 1),
+                local_corr_warped(fa4, fb4, f01_4, f10_4, self.onnx_export),
             ], dim=1))
             p4 = torch.cat([f01_4 + d4[:, 0:2], f10_4 + d4[:, 2:4], p4_up[:, 4:5] + d4[:, 4:5]], dim=1)
         elif self.scales == 4:
-            a8 = F.avg_pool2d(prev, 8)
-            b8 = F.avg_pool2d(cur, 8)
+            a8 = F.avg_pool2d(a4, 2)
+            b8 = F.avg_pool2d(b4, 2)
             fa8, fb8 = self.enc(a8), self.enc(b8)
             t_map8 = t.view(b, 1, 1, 1).expand(b, 1, a8.shape[2], a8.shape[3])
             p8 = self.b8(torch.cat([
@@ -490,17 +521,14 @@ class FlowCorrSynth(FlowCorrLite):
                 local_corr(fa8, fb8, 1), local_corr(fa8, fb8, 2),
             ], dim=1))
             fa4, fb4 = self.enc(a4), self.enc(b4)
-            p4_up = F.interpolate(p8, size=a4.shape[-2:], mode="bilinear", align_corners=False)
-            f01_4 = p4_up[:, 0:2] * 2.0
-            f10_4 = p4_up[:, 2:4] * 2.0
+            p4_up = flow_upsample_ratio(p8, a4.shape[-2:])
+            f01_4, f10_4 = p4_up[:, 0:2], p4_up[:, 2:4]
             w_a4 = warp(a4, f01_4, self.onnx_export)
             w_b4 = warp(b4, f10_4, self.onnx_export)
-            w_fa4 = warp(fa4, f01_4, self.onnx_export)
-            w_fb4 = warp(fb4, f10_4, self.onnx_export)
             t_map4 = t.view(b, 1, 1, 1).expand(b, 1, a4.shape[2], a4.shape[3])
             d4 = self.b4(torch.cat([
                 a4, b4, w_a4, w_b4, f01_4, f10_4, p4_up[:, 4:5], t_map4,
-                local_corr(w_fa4, w_fb4, 1),
+                local_corr_warped(fa4, fb4, f01_4, f10_4, self.onnx_export),
             ], dim=1))
             p4 = torch.cat([f01_4 + d4[:, 0:2], f10_4 + d4[:, 2:4], p4_up[:, 4:5] + d4[:, 4:5]], dim=1)
         else:
@@ -511,11 +539,8 @@ class FlowCorrSynth(FlowCorrLite):
                 local_corr(fa4, fb4, 1), local_corr(fa4, fb4, 2),
             ], dim=1))
 
-        a2 = F.avg_pool2d(prev, 2)
-        b2 = F.avg_pool2d(cur, 2)
-        p2_up = F.interpolate(p4, size=a2.shape[-2:], mode="bilinear", align_corners=False)
-        f01_2 = p2_up[:, 0:2] * 2.0
-        f10_2 = p2_up[:, 2:4] * 2.0
+        p2_up = flow_upsample_ratio(p4, a2.shape[-2:])
+        f01_2, f10_2 = p2_up[:, 0:2], p2_up[:, 2:4]
         w_a2_p = warp(a2, f01_2, self.onnx_export)
         w_b2_p = warp(b2, f10_2, self.onnx_export)
         t_map2 = t.view(b, 1, 1, 1).expand(b, 1, a2.shape[2], a2.shape[3])
@@ -524,9 +549,13 @@ class FlowCorrSynth(FlowCorrLite):
         f10_2 = f10_2 + d2[:, 2:4]
         mask_2 = p2_up[:, 4:5] + d2[:, 4:5]
 
-        # SynthesisHead natively at 1/4 res reusing fa4/fb4 (exact parity with v28 neural_flow.hlsl mode 12 & 13)
-        f01_s4 = F.interpolate(f01_2, size=a4.shape[-2:], mode="bilinear", align_corners=False) * 0.5
-        f10_s4 = F.interpolate(f10_2, size=a4.shape[-2:], mode="bilinear", align_corners=False) * 0.5
+        # SynthesisHead natively at 1/4 res reusing fa4/fb4 (exact parity with neural_flow.hlsl mode 12 & 13)
+        rx4 = float(a4.shape[3]) / float(max(1, a2.shape[3]))
+        ry4 = float(a4.shape[2]) / float(max(1, a2.shape[2]))
+        f01_s4 = F.interpolate(f01_2, size=a4.shape[-2:], mode="bilinear", align_corners=False)
+        f10_s4 = F.interpolate(f10_2, size=a4.shape[-2:], mode="bilinear", align_corners=False)
+        f01_s4 = torch.stack([f01_s4[:, 0] * rx4, f01_s4[:, 1] * ry4], dim=1)
+        f10_s4 = torch.stack([f10_s4[:, 0] * rx4, f10_s4[:, 1] * ry4], dim=1)
         mask_s4 = F.interpolate(mask_2, size=a4.shape[-2:], mode="bilinear", align_corners=False)
         w_a4_s = warp(a4, f01_s4, self.onnx_export)
         w_b4_s = warp(b4, f10_s4, self.onnx_export)
@@ -542,35 +571,43 @@ class FlowCorrSynth(FlowCorrLite):
         err2 = (w_a2 - w_b2).abs().mean(dim=1, keepdim=True)
         occ2 = smoothstep_t(0.03, 0.14, err2)
         fail_fade2 = 1.0 - smoothstep_t(0.22, 0.42, err2)
-        syn_mask2 = torch.sigmoid(mask_2 + syn2[:, 0:1])
+        syn_logit2 = mask_2 + syn2[:, 0:1]
+        syn_mask2 = torch.sigmoid(syn_logit2)
         syn_res2 = 0.25 * torch.tanh(syn2[:, 1:4]) * occ2 * fail_fade2
 
-        f01 = F.interpolate(f01_2, size=(h, w), mode="bilinear", align_corners=False) * 2.0
-        f10 = F.interpolate(f10_2, size=(h, w), mode="bilinear", align_corners=False) * 2.0
+        rx_f = float(w) / float(max(1, a2.shape[3]))
+        ry_f = float(h) / float(max(1, a2.shape[2]))
+        f01_up = F.interpolate(f01_2, size=(h, w), mode="bilinear", align_corners=False)
+        f10_up = F.interpolate(f10_2, size=(h, w), mode="bilinear", align_corners=False)
+        f01 = torch.stack([f01_up[:, 0] * rx_f, f01_up[:, 1] * ry_f], dim=1)
+        f10 = torch.stack([f10_up[:, 0] * rx_f, f10_up[:, 1] * ry_f], dim=1)
         w_a = warp(prev, f01, self.onnx_export)
         w_b = warp(cur, f10, self.onnx_export)
 
+        mask_logit = F.interpolate(syn_logit2, size=(h, w), mode="bilinear", align_corners=False)
         mask_syn = F.interpolate(syn_mask2, size=(h, w), mode="bilinear", align_corners=False)
         res_syn = F.interpolate(syn_res2, size=(h, w), mode="bilinear", align_corners=False)
-        out = torch.clamp(w_a * mask_syn + w_b * (1.0 - mask_syn) + res_syn, 0.0, 1.0)
 
+        # Straight-through hard visibility selection during training? Keep soft in eval/export,
+        # and return raw w_a, w_b, mask_logit for visibility BCE + hard-warp loss.
+        out = torch.clamp(w_a * mask_syn + w_b * (1.0 - mask_syn) + res_syn, 0.0, 1.0)
         if return_aux:
-            # Also evaluate lightweight refine branch so Performance mode stays sharp
-            mask_logit = F.interpolate(mask_2, size=(h, w), mode="bilinear", align_corners=False)
-            t_map = t.view(b, 1, 1, 1).expand(b, 1, h, w)
-            ref = self.refine(torch.cat([w_a, w_b, f01, f10, torch.sigmoid(mask_logit), t_map], dim=1))
-            mask_ref = torch.sigmoid(mask_logit + ref[:, 0:1])
-            out_ref = torch.clamp(w_a * mask_ref + w_b * (1.0 - mask_ref), 0.0, 1.0)
-            return out, f01, f10, out_ref
+            return out, f01, f10, w_a, w_b, mask_logit
         return out
 
 
 def build_or_open_ssd_cache(all_dirs: list[Path], cache_dir: Path) -> tuple[Path, tuple[int, ...]]:
     bin_path = cache_dir / "_cache_uint8.bin"
     meta_path = cache_dir / "_cache_meta.json"
+    sig_first = str(all_dirs[0].relative_to(cache_dir)) if all_dirs else ""
+    sig_last = str(all_dirs[-1].relative_to(cache_dir)) if all_dirs else ""
     if bin_path.exists() and meta_path.exists():
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        if meta.get("count") == len(all_dirs):
+        if (
+            meta.get("count") == len(all_dirs)
+            and meta.get("first") == sig_first
+            and meta.get("last") == sig_last
+        ):
             return bin_path, tuple(meta["shape"])
 
     sample = cv2.imdecode(np.fromfile(str(all_dirs[0] / "frame0.png"), dtype=np.uint8), cv2.IMREAD_COLOR)
@@ -585,7 +622,7 @@ def build_or_open_ssd_cache(all_dirs: list[Path], cache_dir: Path) -> tuple[Path
             mm[i, j] = img
     mm.flush()
     del mm
-    meta_path.write_text(json.dumps({"count": len(all_dirs), "shape": list(shape)}), encoding="utf-8")
+    meta_path.write_text(json.dumps({"count": len(all_dirs), "shape": list(shape), "first": sig_first, "last": sig_last}), encoding="utf-8")
     return bin_path, shape
 
 
@@ -658,12 +695,6 @@ class TripletDataset(Dataset):
             if random.random() < 0.5:
                 f0, f2 = f2, f0
 
-        if self.train:
-            r = random.random()
-            if r < 0.10:
-                return f0, f2, torch.tensor(0.0, dtype=torch.float32), f0
-            if r < 0.20:
-                return f0, f2, torch.tensor(1.0, dtype=torch.float32), f2
         return f0, f2, torch.tensor(0.5, dtype=torch.float32), f1
 
 
@@ -680,16 +711,37 @@ def to_device_batch(batch, dev: torch.device):
 
 
 def ssim_loss(pred: torch.Tensor, gt: torch.Tensor) -> torch.Tensor:
+    pred_f = pred.float()
+    gt_f = gt.float()
     c1, c2 = 0.01 ** 2, 0.03 ** 2
-    mu_x = F.avg_pool2d(pred, 5, 1, 2)
-    mu_y = F.avg_pool2d(gt, 5, 1, 2)
+    mu_x = F.avg_pool2d(pred_f, 5, 1, 2)
+    mu_y = F.avg_pool2d(gt_f, 5, 1, 2)
     mu_x2, mu_y2, mu_xy = mu_x * mu_x, mu_y * mu_y, mu_x * mu_y
-    sig_x = (F.avg_pool2d(pred * pred, 5, 1, 2) - mu_x2).clamp(min=0.0)
-    sig_y = (F.avg_pool2d(gt * gt, 5, 1, 2) - mu_y2).clamp(min=0.0)
-    sig_xy = F.avg_pool2d(pred * gt, 5, 1, 2) - mu_xy
-    num = (2.0 * mu_xy + c1) * (2.0 * sig_xy + c2)
-    den = (mu_x2 + mu_y2 + c1) * (sig_x + sig_y + c2) + 1e-6
-    return (1.0 - (num / den)).clamp(0.0, 2.0).mean()
+    sig_x = (F.avg_pool2d(pred_f * pred_f, 5, 1, 2) - mu_x2).clamp(min=0.0)
+    sig_y = (F.avg_pool2d(gt_f * gt_f, 5, 1, 2) - mu_y2).clamp(min=0.0)
+    sig_xy = F.avg_pool2d(pred_f * gt_f, 5, 1, 2) - mu_xy
+    lum = (2.0 * mu_xy + c1) / (mu_x2 + mu_y2 + c1)
+    contrast = (2.0 * sig_xy + c2) / (sig_x + sig_y + c2)
+    return (1.0 - lum * contrast).clamp(0.0, 2.0).mean()
+
+
+def visibility_warp_loss(
+    w_a: torch.Tensor,
+    w_b: torch.Tensor,
+    mask_logit: torch.Tensor,
+    gt: torch.Tensor,
+) -> torch.Tensor:
+    """Teaches mask_logit to pick the truly visible surface instead of 50/50 averaging."""
+    with torch.no_grad():
+        ea = (w_a - gt).abs().mean(dim=1, keepdim=True)
+        eb = (w_b - gt).abs().mean(dim=1, keepdim=True)
+        target_a = (ea < eb).float()
+        conf = ((ea - eb).abs() > 0.015).float()
+    bce = F.binary_cross_entropy_with_logits(mask_logit.float(), target_a, reduction="none")
+    vis_loss = (bce * conf).sum() / conf.sum().clamp(min=1.0)
+    hard_pred = torch.where(mask_logit >= 0.0, w_a, w_b)
+    hard_l1 = torch.sqrt((hard_pred - gt).pow(2) + 1e-6).mean()
+    return 0.08 * vis_loss + 0.15 * hard_l1
 
 
 def charbonnier_edge_loss(pred: torch.Tensor, gt: torch.Tensor) -> torch.Tensor:
@@ -777,7 +829,8 @@ def main() -> None:
         base_ch = int(ckpt.get("base_ch", sd["refine.net.0.bias"].numel()))
         b2_mid = int(ckpt.get("b2_mid", sd["b2.net.0.bias"].numel()))
         cls = FlowCorrSynth if arch == "synth" else (FlowCorrLite if arch == "corr" else FlowMaskLite)
-        model = cls(base_ch=base_ch, scales=scales, b2_mid=b2_mid)
+        b32_in = int(sd["b32.net.0.weight"].shape[1]) if "b32.net.0.weight" in sd else 28
+        model = cls(base_ch=base_ch, scales=scales, b2_mid=b2_mid, b32_in_ch=b32_in) if arch == "synth" else cls(base_ch=base_ch, scales=scales, b2_mid=b2_mid)
         model.load_state_dict(sd)
         export_onnx(model, args.onnx or (args.out / "neural_fg.onnx"), args.export_h, args.export_w, args.opset)
         return
@@ -822,10 +875,11 @@ def main() -> None:
 
         if args.arch == "synth" and args.scales == 6 and "b32.net.0.weight" in sd:
             w_b32 = sd["b32.net.0.weight"]
-            if w_b32.shape[1] == 28:
-                pad = torch.zeros(w_b32.shape[0], 9, w_b32.shape[2], w_b32.shape[3], dtype=w_b32.dtype)
+            if w_b32.shape[1] < 46:
+                add_ch = 46 - w_b32.shape[1]
+                pad = torch.zeros(w_b32.shape[0], add_ch, w_b32.shape[2], w_b32.shape[3], dtype=w_b32.dtype)
                 sd["b32.net.0.weight"] = torch.cat([w_b32, pad], dim=1)
-                pruned_note += " [expanded b32 28->37ch (dil=4)]"
+                pruned_note += f" [expanded b32 {w_b32.shape[1]}->46ch (dil=1,2,4,8)]"
 
         cls = FlowCorrSynth if args.arch == "synth" else (FlowCorrLite if args.arch == "corr" else FlowMaskLite)
         model = cls(base_ch=args.base_ch, scales=args.scales, b2_mid=args.b2_mid)
@@ -907,8 +961,8 @@ def main() -> None:
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", enabled=(dev.type == "cuda")):
                 if args.arch == "synth":
-                    pred, _, _, pred_ref = model(prev, cur, t, return_aux=True)
-                    loss = charbonnier_edge_loss(pred, gt) + 0.20 * charbonnier_edge_loss(pred_ref, gt)
+                    pred, _, _, w_a, w_b, mask_logit = model(prev, cur, t, return_aux=True)
+                    loss = charbonnier_edge_loss(pred, gt) + visibility_warp_loss(w_a, w_b, mask_logit, gt)
                 else:
                     pred = model(prev, cur, t)
                     loss = charbonnier_edge_loss(pred, gt)

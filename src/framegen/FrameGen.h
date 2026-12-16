@@ -287,14 +287,23 @@ private:
     CShader neuralConv3x3_, neuralDwPw_, neuralEnc0_, neuralEnc1Norm_, neuralCorr_, neuralSynth_;
     CPtr<ID3D11Buffer> neuralCb_, neuralWarpCb_, neuralWeights_;
     CPtr<ID3D11ShaderResourceView> neuralWeightsSrv_;
-    CPtr<ID3D11Texture2D> neuralFeatA_, neuralFeatB_, neuralPrior_, neuralFlowOut_, neuralMaskOut_;
-    CPtr<ID3D11ShaderResourceView> neuralFeatASrv_, neuralFeatBSrv_, neuralPriorSrv_, neuralFlowOutSrv_, neuralMaskOutSrv_;
-    CPtr<ID3D11UnorderedAccessView> neuralFeatAUav_, neuralFeatBUav_, neuralFlowOutUav_, neuralMaskOutUav_;
+    CPtr<ID3D11Texture2D> neuralFeatA_, neuralFeatB_, neuralPriorA_, neuralPriorB_, neuralFlowOut_, neuralMaskOut_;
+    CPtr<ID3D11ShaderResourceView> neuralFeatASrv_, neuralFeatBSrv_, neuralPriorASrv_, neuralPriorBSrv_, neuralFlowOutSrv_, neuralMaskOutSrv_;
+    CPtr<ID3D11UnorderedAccessView> neuralFeatAUav_, neuralFeatBUav_, neuralPriorAUav_, neuralPriorBUav_, neuralFlowOutUav_, neuralMaskOutUav_;
     CPtr<ID3D11Texture2D> neuralEncA_[5], neuralEncB_[5];
     CPtr<ID3D11ShaderResourceView> neuralEncASrv_[5], neuralEncBSrv_[5];
     CPtr<ID3D11UnorderedAccessView> neuralEncAUav_[5], neuralEncBUav_[5];
     bool neuralEncAValid_[5]{};
     bool neuralEncBValid_[5]{};
+    CPtr<ID3D11Texture2D> neuralRgbA_[5], neuralRgbB_[5];
+    CPtr<ID3D11ShaderResourceView> neuralRgbASrv_[5], neuralRgbBSrv_[5];
+    CPtr<ID3D11UnorderedAccessView> neuralRgbAUav_[5], neuralRgbBUav_[5];
+    bool neuralRgbAValid_[5]{};
+    bool neuralRgbBValid_[5]{};
+    CPtr<ID3D11Texture2D> neuralReticle_[2];
+    CPtr<ID3D11ShaderResourceView> neuralReticleSrv_[2];
+    CPtr<ID3D11UnorderedAccessView> neuralReticleUav_[2];
+    int neuralReticleIdx_ = 0;
 #if defined(FS_SURFACE_LIVE_AB)
     CShader surfaceLiveBlend_;
 #endif
