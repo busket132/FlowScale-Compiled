@@ -103,7 +103,9 @@ def main() -> None:
         chunks.append(pack_conv3x3(sd[f"{p}.net.5.weight"].numpy(), sd[f"{p}.net.5.bias"].numpy()))
 
     vec4s = np.concatenate(chunks, axis=0).astype(np.float32)
-    version = 5 if arch == "synth" else (4 if arch == "corr" else 3)
+    b32_in = int(sd["b32.net.0.weight"].shape[1]) if "b32.net.0.weight" in sd else 0
+    is_v6 = (arch == "synth" and scales == 6 and b32_in == 37)
+    version = 6 if is_v6 else (5 if arch == "synth" else (4 if arch == "corr" else 3))
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with open(args.out, "wb") as f:
         f.write(b"FSNW")

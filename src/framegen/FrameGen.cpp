@@ -2444,8 +2444,8 @@ void FrameGen::RebuildNeuralGridTextures() {
         }
     };
 
-    makeArr(8, neuralFeatA_, neuralFeatASrv_, &neuralFeatAUav_, "neural featA");
-    makeArr(8, neuralFeatB_, neuralFeatBSrv_, &neuralFeatBUav_, "neural featB");
+    makeArr(10, neuralFeatA_, neuralFeatASrv_, &neuralFeatAUav_, "neural featA");
+    makeArr(10, neuralFeatB_, neuralFeatBSrv_, &neuralFeatBUav_, "neural featB");
     makeArr(2, neuralPrior_, neuralPriorSrv_, nullptr, "neural prior");
 
     auto makeArrSized = [&](uint32_t aw, uint32_t ah, uint32_t arrSlices, CPtr<ID3D11Texture2D>& tex,
@@ -2550,15 +2550,16 @@ bool FrameGen::InitNeuralHlsl() {
     const uint32_t baseCh    = hdr[2];
     const uint32_t b2MidCh   = hdr[3];
     const uint32_t vec4Count = hdr[4];
-    if ((version != 3 && version != 4 && version != 5) || (scales < 3 || scales > 6) || baseCh == 0 || baseCh > 32 ||
+    if ((version != 3 && version != 4 && version != 5 && version != 6) || (scales < 3 || scales > 6) || baseCh == 0 || baseCh > 32 ||
         b2MidCh == 0 || b2MidCh > 32 || vec4Count == 0) {
         LOGW("Neural HLSL: unsupported FSNW header (v=%u scales=%u base=%u b2=%u vec4=%u). Re-export with latest export_hlsl_weights.py",
              version, scales, baseCh, b2MidCh, vec4Count);
         return false;
     }
 
-    const bool isCorr = (version == 4 || version == 5);
-    const bool isSynth = (version == 5);
+    const bool isCorr = (version == 4 || version == 5 || version == 6);
+    const bool isSynth = (version == 5 || version == 6);
+    const bool isWideB32 = (version == 6 && scales == 6);
     auto slices = [](uint32_t ch) -> uint32_t { return (ch + 3u) / 4u; };
     auto conv3x3Vec4s = [&](uint32_t cin, uint32_t cout) -> uint32_t {
         return slices(cout) + cout * slices(cin) * 9u;
@@ -2568,7 +2569,7 @@ bool FrameGen::InitNeuralHlsl() {
         return (midS + cmid * inS * 9u) + (midS + midS * 9u) + (midS + cmid * midS) + (outS + cout * midS * 9u);
     };
     const uint32_t encVec4s = isCorr ? (conv3x3Vec4s(3, 8) + conv3x3Vec4s(8, 8)) : 0u;
-    const uint32_t c0In = isCorr ? 28u : 10u;
+    const uint32_t c0In = isWideB32 ? 37u : (isCorr ? 28u : 10u);
     const uint32_t cNIn = isCorr ? 27u : 18u;
     const uint32_t synthVec4s = isSynth ? blockVec4s(24, baseCh, 4) : 0u;
     const uint32_t expectedVec4 = encVec4s + synthVec4s + ((scales == 6)
@@ -2769,8 +2770,9 @@ bool FrameGen::DispatchNeuralHlsl(double t, ID3D11UnorderedAccessView* destinati
         uint32_t off = 0;
         bool aIsSrc = true;
         const float pyrT = 0.5f;
-        const bool isCorr = (neuralHlslVersion_ == 4 || neuralHlslVersion_ == 5);
-        const bool isSynth = (neuralHlslVersion_ == 5);
+        const bool isCorr = (neuralHlslVersion_ == 4 || neuralHlslVersion_ == 5 || neuralHlslVersion_ == 6);
+        const bool isSynth = (neuralHlslVersion_ == 5 || neuralHlslVersion_ == 6);
+        const bool isWideB32 = (neuralHlslVersion_ == 6 && neuralScales_ == 6);
         uint32_t enc0BOff = 0, enc0WOff = 0, enc1BOff = 0, enc1WOff = 0;
         if (isCorr) {
             enc0BOff = off; off += 2u;
@@ -2811,7 +2813,7 @@ bool FrameGen::DispatchNeuralHlsl(double t, ID3D11UnorderedAccessView* destinati
             }
         };
 
-        const uint32_t c0In = isCorr ? 28u : 10u;
+        const uint32_t c0In = isWideB32 ? 37u : (isCorr ? 28u : 10u);
         const uint32_t cNIn = isCorr ? 27u : 18u;
 
         if (neuralScales_ >= 5) {
@@ -2821,7 +2823,7 @@ bool FrameGen::DispatchNeuralHlsl(double t, ID3D11UnorderedAccessView* destinati
                 prep32.dstSize[0] = w32; prep32.dstSize[1] = h32;
                 prep32.fullSize[0] = w_; prep32.fullSize[1] = h_;
                 prep32.arrSize[0] = w2; prep32.arrSize[1] = h2;
-                prep32.mode = isCorr ? 9 : 0; prep32.tParam = pyrT;
+                prep32.mode = isCorr ? 9 : 0; prep32.tParam = pyrT; prep32.dilation = isWideB32 ? 4u : 2u;
                 dispatchFlow(prep32, 1, nullptr,
                              isCorr ? neuralEncASrv_[0].Get() : nullptr,
                              isCorr ? neuralEncBSrv_[0].Get() : nullptr,
@@ -3006,7 +3008,7 @@ bool FrameGen::DispatchNeuralHlsl(double t, ID3D11UnorderedAccessView* destinati
             packSyn.priorSize[0] = neuralPriorW_; packSyn.priorSize[1] = neuralPriorH_;
             packSyn.fullSize[0] = w_; packSyn.fullSize[1] = h_;
             packSyn.arrSize[0] = w2; packSyn.arrSize[1] = h2;
-            packSyn.mode = 13; packSyn.tParam = pyrT;
+            packSyn.mode = 13; packSyn.tParam = pyrT; packSyn.act = (neuralHlslVersion_ >= 6) ? 1u : 0u;
             dispatchFlow(packSyn, 1, aIsSrc ? neuralFeatASrv_.Get() : neuralFeatBSrv_.Get(),
                          neuralPriorSrv_.Get(), nullptr, nullptr, true);
         } else {

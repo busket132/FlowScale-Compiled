@@ -395,12 +395,15 @@ def smoothstep_t(edge0: float, edge1: float, x: torch.Tensor) -> torch.Tensor:
 
 
 class FlowCorrSynth(FlowCorrLite):
-    """FlowCorrLite + occlusion-gated Feature SynthesisHead at 1/2 res (FSNW v5).
+    """FlowCorrLite + wide-search b32 (dil=1,2,4 -> 37ch) + native 1/4-res SynthesisHead (FSNW v6).
     Also keeps refine trained so Performance mode stays sharp on iGPUs.
     """
 
-    def __init__(self, base_ch: int = 16, scales: int = 6, b2_mid: int = 16):
+    def __init__(self, base_ch: int = 16, scales: int = 6, b2_mid: int = 16, wide_b32: bool = True):
         super().__init__(base_ch=base_ch, scales=scales, b2_mid=b2_mid)
+        self.wide_b32 = bool(wide_b32 and scales == 6)
+        if self.wide_b32:
+            self.b32 = ConvBlock(37, base_ch, 5, dw_dilation=2)
         self.synth = ConvBlock(24, base_ch, 4)
         # Start near-zero residual so warm-start from FlowCorrLite begins at full v24 PSNR
         nn.init.zeros_(self.synth.net[5].weight)
@@ -421,10 +424,13 @@ class FlowCorrSynth(FlowCorrLite):
                 b32 = F.avg_pool2d(cur, 32)
                 fa32, fb32 = self.enc(a32), self.enc(b32)
                 t_map32 = t.view(b, 1, 1, 1).expand(b, 1, a32.shape[2], a32.shape[3])
-                p32 = self.b32(torch.cat([
+                b32_in = [
                     a32, b32, (a32 - b32).abs(), t_map32,
                     local_corr(fa32, fb32, 1), local_corr(fa32, fb32, 2),
-                ], dim=1))
+                ]
+                if self.wide_b32:
+                    b32_in.append(local_corr(fa32, fb32, 4))
+                p32 = self.b32(torch.cat(b32_in, dim=1))
                 p16_up = F.interpolate(p32, size=a16.shape[-2:], mode="bilinear", align_corners=False)
                 f01_16 = p16_up[:, 0:2] * 2.0
                 f10_16 = p16_up[:, 2:4] * 2.0
@@ -518,17 +524,26 @@ class FlowCorrSynth(FlowCorrLite):
         f10_2 = f10_2 + d2[:, 2:4]
         mask_2 = p2_up[:, 4:5] + d2[:, 4:5]
 
-        # SynthesisHead at 1/2 res (exact parity with neural_flow.hlsl mode 12 & 13)
-        fa2, fb2 = self.enc(a2), self.enc(b2)
+        # SynthesisHead natively at 1/4 res reusing fa4/fb4 (exact parity with v28 neural_flow.hlsl mode 12 & 13)
+        f01_s4 = F.interpolate(f01_2, size=a4.shape[-2:], mode="bilinear", align_corners=False) * 0.5
+        f10_s4 = F.interpolate(f10_2, size=a4.shape[-2:], mode="bilinear", align_corners=False) * 0.5
+        mask_s4 = F.interpolate(mask_2, size=a4.shape[-2:], mode="bilinear", align_corners=False)
+        w_a4_s = warp(a4, f01_s4, self.onnx_export)
+        w_b4_s = warp(b4, f10_s4, self.onnx_export)
+        w_fa4_s = warp(fa4, f01_s4, self.onnx_export)
+        w_fb4_s = warp(fb4, f10_s4, self.onnx_export)
+        err4 = (w_a4_s - w_b4_s).abs().mean(dim=1, keepdim=True)
+        occ4 = smoothstep_t(0.03, 0.14, err4)
+        syn4 = self.synth(torch.cat([w_a4_s, w_b4_s, w_fa4_s, w_fb4_s, torch.sigmoid(mask_s4), occ4], dim=1))
+        syn2 = F.interpolate(syn4, size=a2.shape[-2:], mode="bilinear", align_corners=False)
+
         w_a2 = warp(a2, f01_2, self.onnx_export)
         w_b2 = warp(b2, f10_2, self.onnx_export)
-        w_fa2 = warp(fa2, f01_2, self.onnx_export)
-        w_fb2 = warp(fb2, f10_2, self.onnx_export)
         err2 = (w_a2 - w_b2).abs().mean(dim=1, keepdim=True)
         occ2 = smoothstep_t(0.03, 0.14, err2)
-        syn2 = self.synth(torch.cat([w_a2, w_b2, w_fa2, w_fb2, torch.sigmoid(mask_2), occ2], dim=1))
+        fail_fade2 = 1.0 - smoothstep_t(0.22, 0.42, err2)
         syn_mask2 = torch.sigmoid(mask_2 + syn2[:, 0:1])
-        syn_res2 = 0.25 * torch.tanh(syn2[:, 1:4]) * occ2
+        syn_res2 = 0.25 * torch.tanh(syn2[:, 1:4]) * occ2 * fail_fade2
 
         f01 = F.interpolate(f01_2, size=(h, w), mode="bilinear", align_corners=False) * 2.0
         f10 = F.interpolate(f10_2, size=(h, w), mode="bilinear", align_corners=False) * 2.0
@@ -783,13 +798,41 @@ def main() -> None:
         has_b8 = any(k.startswith("b8.") for k in sd.keys())
         args.scales = int(init_ckpt.get("scales", 6 if has_b32 else (5 if has_b16 else (4 if has_b8 else 3))))
         args.base_ch = int(init_ckpt.get("base_ch", sd["refine.net.0.bias"].numel()))
-        args.b2_mid = int(init_ckpt.get("b2_mid", sd["b2.net.0.bias"].numel()))
+        ckpt_b2_mid = int(init_ckpt.get("b2_mid", sd["b2.net.0.bias"].numel()))
+        import sys
+        user_b2_mid = any(a == "--b2-mid" or a.startswith("--b2-mid=") for a in sys.argv[1:])
+        target_b2_mid = args.b2_mid if user_b2_mid else ckpt_b2_mid
+        args.b2_mid = target_b2_mid
+
+        pruned_note = ""
+        if target_b2_mid < ckpt_b2_mid:
+            # L1-importance channel pruning for b2 (keeps top target_b2_mid channels out of ckpt_b2_mid)
+            w0 = sd["b2.net.0.weight"]
+            w5 = sd["b2.net.5.weight"]
+            imp = w0.abs().sum(dim=(1, 2, 3)) * w5.abs().sum(dim=(0, 2, 3))
+            keep = torch.topk(imp, k=target_b2_mid, largest=True).indices.sort().values
+            sd["b2.net.0.weight"] = sd["b2.net.0.weight"][keep]
+            sd["b2.net.0.bias"] = sd["b2.net.0.bias"][keep]
+            sd["b2.net.2.weight"] = sd["b2.net.2.weight"][keep]
+            sd["b2.net.2.bias"] = sd["b2.net.2.bias"][keep]
+            sd["b2.net.3.weight"] = sd["b2.net.3.weight"][keep][:, keep]
+            sd["b2.net.3.bias"] = sd["b2.net.3.bias"][keep]
+            sd["b2.net.5.weight"] = sd["b2.net.5.weight"][:, keep]
+            pruned_note = f" [pruned b2_mid {ckpt_b2_mid}->{target_b2_mid}]"
+
+        if args.arch == "synth" and args.scales == 6 and "b32.net.0.weight" in sd:
+            w_b32 = sd["b32.net.0.weight"]
+            if w_b32.shape[1] == 28:
+                pad = torch.zeros(w_b32.shape[0], 9, w_b32.shape[2], w_b32.shape[3], dtype=w_b32.dtype)
+                sd["b32.net.0.weight"] = torch.cat([w_b32, pad], dim=1)
+                pruned_note += " [expanded b32 28->37ch (dil=4)]"
+
         cls = FlowCorrSynth if args.arch == "synth" else (FlowCorrLite if args.arch == "corr" else FlowMaskLite)
         model = cls(base_ch=args.base_ch, scales=args.scales, b2_mid=args.b2_mid)
         strict_load = (args.arch == ckpt_arch)
         missing, unexpected = model.load_state_dict(sd, strict=strict_load)
         extra = f" (upgraded {ckpt_arch}->{args.arch}, new params: {len(missing)})" if not strict_load else ""
-        print(f"Fine-tuning [{args.arch}] from {args.init_ckpt} (scales={args.scales}, base_ch={args.base_ch}, b2_mid={args.b2_mid}){extra}", flush=True)
+        print(f"Fine-tuning [{args.arch}] from {args.init_ckpt} (scales={args.scales}, base_ch={args.base_ch}, b2_mid={args.b2_mid}){pruned_note}{extra}", flush=True)
     else:
         cls = FlowCorrSynth if args.arch == "synth" else (FlowCorrLite if args.arch == "corr" else FlowMaskLite)
         model = cls(base_ch=args.base_ch, scales=args.scales, b2_mid=args.b2_mid)

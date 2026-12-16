@@ -434,6 +434,23 @@ void mainCorr(uint3 dt : SV_DispatchThreadID)
         dstArr[uint3(dt.xy, 4)] = float4(c1[6], c1[7], c1[8], c2[0]);
         dstArr[uint3(dt.xy, 5)] = float4(c2[1], c2[2], c2[3], c2[4]);
         dstArr[uint3(dt.xy, 6)] = float4(c2[5], c2[6], c2[7], c2[8]);
+        if (dilation >= 4)
+        {
+            float c4[9];
+            [unroll] for (int dy = -1; dy <= 1; ++dy)
+            {
+                [unroll] for (int dx = -1; dx <= 1; ++dx)
+                {
+                    int idx = (dy + 1) * 3 + (dx + 1);
+                    float4 fb0_4 = ReadCh4(auxArr2, p + int2(dx * 4, dy * 4), maxP, 0);
+                    float4 fb1_4 = ReadCh4(auxArr2, p + int2(dx * 4, dy * 4), maxP, 1);
+                    c4[idx] = dot(fa0, fb0_4) + dot(fa1, fb1_4);
+                }
+            }
+            dstArr[uint3(dt.xy, 7)] = float4(c4[0], c4[1], c4[2], c4[3]);
+            dstArr[uint3(dt.xy, 8)] = float4(c4[4], c4[5], c4[6], c4[7]);
+            dstArr[uint3(dt.xy, 9)] = float4(c4[8], 0.0, 0.0, 0.0);
+        }
         return;
     }
 
@@ -534,7 +551,9 @@ void mainSynth(uint3 dt : SV_DispatchThreadID)
     float3 wb = curTex.SampleLevel(samLinear, uvB, 0).rgb;
     float err = dot(abs(wa - wb), float3(0.3333, 0.3333, 0.3333));
     float occ = smoothstep(0.03, 0.14, err);
-    float3 res = 0.25 * tanh(syn.yzw) * occ;
+    float failFade = smoothstep(0.42, 0.22, err);
+    float resScale = (act == 1) ? 0.25 : 0.14;
+    float3 res = resScale * tanh(syn.yzw) * occ * failFade;
 
     dstFlow[dt.xy] = float4(f01, f10);
     dstMask[dt.xy] = float4(mask, res);
