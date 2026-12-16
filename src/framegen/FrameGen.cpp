@@ -2677,7 +2677,7 @@ bool FrameGen::DispatchNeuralHlsl(double t, ID3D11UnorderedAccessView* destinati
         };
 
         auto runBlock = [&](uint32_t dw, uint32_t dh, uint32_t cin, uint32_t cmid, uint32_t cout,
-                            uint32_t& off, uint32_t dwDil, bool& aIsSrc) {
+                            uint32_t& off, uint32_t dwDil, bool& aIsSrc, bool enableSkip = false) {
             auto srv = [&](bool isA) { return isA ? neuralFeatASrv_.Get() : neuralFeatBSrv_.Get(); };
             auto uav = [&](bool isA) { return isA ? neuralFeatAUav_.Get() : neuralFeatBUav_.Get(); };
             const uint32_t inSlices  = (cin + 3u) / 4u;
@@ -2690,7 +2690,7 @@ bool FrameGen::DispatchNeuralHlsl(double t, ID3D11UnorderedAccessView* destinati
             c0.srcSize[0] = dw; c0.srcSize[1] = dh;
             c0.fullSize[0] = w_; c0.fullSize[1] = h_;
             c0.arrSize[0] = w2; c0.arrSize[1] = h2;
-            c0.mode = 1; c0.inCh = cin; c0.outCh = cmid; c0.act = 1;
+            c0.mode = 1; c0.inCh = cin; c0.outCh = cmid; c0.act = enableSkip ? 2u : 1u;
             c0.bOff = off; off += midSlices;
             c0.wOff = off; off += cmid * inSlices * 9u;
             dispatchFlow(c0, midSlices, srv(aIsSrc), nullptr, nullptr, uav(!aIsSrc), false);
@@ -2702,7 +2702,7 @@ bool FrameGen::DispatchNeuralHlsl(double t, ID3D11UnorderedAccessView* destinati
             c1.srcSize[0] = dw; c1.srcSize[1] = dh;
             c1.fullSize[0] = w_; c1.fullSize[1] = h_;
             c1.arrSize[0] = w2; c1.arrSize[1] = h2;
-            c1.mode = 2; c1.inCh = cmid; c1.outCh = cmid; c1.act = 1; c1.dilation = dwDil;
+            c1.mode = 2; c1.inCh = cmid; c1.outCh = cmid; c1.act = enableSkip ? 2u : 1u; c1.dilation = dwDil;
             c1.bOff = off; off += midSlices;
             c1.wOff = off; off += midSlices * 9u;
             c1.bOff2 = off; off += midSlices;
@@ -2716,7 +2716,7 @@ bool FrameGen::DispatchNeuralHlsl(double t, ID3D11UnorderedAccessView* destinati
             c3.srcSize[0] = dw; c3.srcSize[1] = dh;
             c3.fullSize[0] = w_; c3.fullSize[1] = h_;
             c3.arrSize[0] = w2; c3.arrSize[1] = h2;
-            c3.mode = 1; c3.inCh = cmid; c3.outCh = cout; c3.act = 0;
+            c3.mode = 1; c3.inCh = cmid; c3.outCh = cout; c3.act = enableSkip ? 3u : 0u;
             c3.bOff = off; off += outSlices;
             c3.wOff = off; off += cout * midSlices * 9u;
             dispatchFlow(c3, outSlices, srv(aIsSrc), nullptr, nullptr, uav(!aIsSrc), false);
@@ -2936,7 +2936,7 @@ bool FrameGen::DispatchNeuralHlsl(double t, ID3D11UnorderedAccessView* destinati
             prep2.mode = 3; prep2.tParam = pyrT;
             dispatchFlow(prep2, 1, neuralPriorSrv_.Get(), nullptr, nullptr, neuralFeatAUav_.Get(), false);
             aIsSrc = true;
-            runBlock(w2, h2, 18, neuralB2MidCh_, 5, off, 1, aIsSrc);
+            runBlock(w2, h2, 18, neuralB2MidCh_, 5, off, 1, aIsSrc, true);
 
             NeuralFlowCb add2{};
             add2.dstSize[0] = w2; add2.dstSize[1] = h2;
@@ -2949,7 +2949,6 @@ bool FrameGen::DispatchNeuralHlsl(double t, ID3D11UnorderedAccessView* destinati
             aIsSrc = !aIsSrc;
             savePrior(aIsSrc, w2, h2);
             neuralPriorW_ = w2; neuralPriorH_ = h2;
-            if (isSynth) runEncLevel(4, w2, h2);
         } else {
             skipBlock(18, neuralB2MidCh_, 5, off);
             neuralPriorW_ = w4; neuralPriorH_ = h4;
@@ -2960,22 +2959,24 @@ bool FrameGen::DispatchNeuralHlsl(double t, ID3D11UnorderedAccessView* destinati
         if (isSynth && !neuralPerformance_) {
             skipBlock(12, neuralBaseCh_, 4, off);
 
+            // v26b: Run SynthesisHead at w4 x h4 (4x fewer pixels, reuses enc[3] -> zero w2 encoder cost!)
+            // while keeping crisp b2 flow/mask at full w2 x h2.
             NeuralFlowCb prepSyn{};
-            prepSyn.dstSize[0] = w2; prepSyn.dstSize[1] = h2;
+            prepSyn.dstSize[0] = w4; prepSyn.dstSize[1] = h4;
             prepSyn.srcSize[0] = neuralPriorW_; prepSyn.srcSize[1] = neuralPriorH_;
             prepSyn.priorSize[0] = neuralPriorW_; prepSyn.priorSize[1] = neuralPriorH_;
             prepSyn.fullSize[0] = w_; prepSyn.fullSize[1] = h_;
             prepSyn.arrSize[0] = w2; prepSyn.arrSize[1] = h2;
             prepSyn.mode = 12; prepSyn.tParam = pyrT;
             dispatchFlow(prepSyn, 1, neuralPriorSrv_.Get(),
-                         neuralEncASrv_[4].Get(), neuralEncBSrv_[4].Get(),
+                         neuralEncASrv_[3].Get(), neuralEncBSrv_[3].Get(),
                          neuralFeatAUav_.Get(), false);
             aIsSrc = true;
-            runBlock(w2, h2, 24, neuralBaseCh_, 4, off, 1, aIsSrc);
+            runBlock(w4, h4, 24, neuralBaseCh_, 4, off, 1, aIsSrc, true);
 
             NeuralFlowCb packSyn{};
             packSyn.dstSize[0] = w2; packSyn.dstSize[1] = h2;
-            packSyn.srcSize[0] = w2; packSyn.srcSize[1] = h2;
+            packSyn.srcSize[0] = w4; packSyn.srcSize[1] = h4;
             packSyn.priorSize[0] = neuralPriorW_; packSyn.priorSize[1] = neuralPriorH_;
             packSyn.fullSize[0] = w_; packSyn.fullSize[1] = h_;
             packSyn.arrSize[0] = w2; packSyn.arrSize[1] = h2;

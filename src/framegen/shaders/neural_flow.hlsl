@@ -122,9 +122,9 @@ void main(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3 gid
         const int2 tileOrigin = int2(gid.xy) * 8 - 1;
         const int2 srcMaxP = int2(srcSize) - 1;
 
-        // Tile early-out for SynthesisHead conv0 (inCh == 24):
-        // if no pixel in the 10x10 tile has occ > 0 (slice 5 .w), skip all 6x9x16 MACs!
-        if (inCh == 24)
+        // v26b 3-layer tile early-out for b2 (inCh==18, slice 4.z) & SynthesisHead (inCh==24, slice 5.w),
+        // plus c3 (act==3, slice 7.x). 100% uniform control flow (groupshared sAnyOcc).
+        if (act == 2 || act == 3)
         {
             if (gidx == 0) sAnyOcc = 0;
             GroupMemoryBarrierWithGroupSync();
@@ -132,15 +132,27 @@ void main(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3 gid
             [unroll] for (uint idx = gidx; idx < 100; idx += 64)
             {
                 int2 tp = tileOrigin + int2(idx % 10, idx / 10);
-                if (ReadCh4(srcArr, tp, srcMaxP, 5).w > 0.001) localOcc = 1;
+                if (act == 3)
+                {
+                    if (ReadCh4(srcArr, tp, srcMaxP, 7).x > 0.5) localOcc = 1;
+                }
+                else if (inCh == 24)
+                {
+                    if (ReadCh4(srcArr, tp, srcMaxP, 5).w > 0.001) localOcc = 1;
+                }
+                else
+                {
+                    if (ReadCh4(srcArr, tp, srcMaxP, 4).z > 0.5) localOcc = 1;
+                }
             }
             if (localOcc != 0) InterlockedOr(sAnyOcc, 1);
             GroupMemoryBarrierWithGroupSync();
             if (sAnyOcc == 0)
             {
-                if (os < outSlices && dt.x < dstSize.x && dt.y < dstSize.y)
+                if (dt.x < dstSize.x && dt.y < dstSize.y)
                 {
-                    dstArr[uint3(dt.xy, os)] = float4(0.0, 0.0, 0.0, 0.0);
+                    if (os < outSlices) dstArr[uint3(dt.xy, os)] = float4(0.0, 0.0, 0.0, 0.0);
+                    if (act == 2 && os == 0) dstArr[uint3(dt.xy, 7)] = float4(0.0, 0.0, 0.0, 0.0);
                 }
                 return;
             }
@@ -183,8 +195,9 @@ void main(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3 gid
 
         if (dt.x < dstSize.x && dt.y < dstSize.y && os < outSlices)
         {
-            if (act == 1) acc = max(acc, acc * min16float(0.1));
+            if (act == 1 || act == 2) acc = max(acc, acc * min16float(0.1));
             dstArr[uint3(dt.xy, os)] = float4(acc);
+            if (act == 2 && os == 0) dstArr[uint3(dt.xy, 7)] = float4(1.0, 0.0, 0.0, 0.0);
         }
         return;
     }
@@ -301,6 +314,12 @@ void main(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3 gid
         const uint os = dt.z;
         const uint slices = (outCh + 3) / 4;
         if (os >= slices) return;
+        if (act == 2 && srcArr.Load(int4(p, 7, 0)).x < 0.5)
+        {
+            dstArr[uint3(dt.xy, os)] = float4(0.0, 0.0, 0.0, 0.0);
+            if (os == 0) dstArr[uint3(dt.xy, 7)] = float4(0.0, 0.0, 0.0, 0.0);
+            return;
+        }
         const uint oc0 = os * 4;
         const int dil = max(1, int(dilation));
         min16float4 acc = min16float4(weights[bOff2 + os]);
@@ -326,8 +345,9 @@ void main(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3 gid
             if (oc0 + 3 < outCh) acc.w += dot(dw, min16float4(weights[wOff2 + (oc0 + 3) * slices + is]));
         }
 
-        if (act == 1) acc = max(acc, acc * min16float(0.1));
+        if (act == 1 || act == 2) acc = max(acc, acc * min16float(0.1));
         dstArr[uint3(dt.xy, os)] = float4(acc);
+        if (act == 2 && os == 0) dstArr[uint3(dt.xy, 7)] = float4(1.0, 0.0, 0.0, 0.0);
         return;
     }
 
@@ -355,20 +375,23 @@ void main(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3 gid
     if (mode == 3)
     {
         float2 suv = ScaleSrcUv(uv);
-        float3 a = SampleBox(prevTex, uv, dstTexel);
-        float3 b = SampleBox(curTex, uv, dstTexel);
+        float3 a = SampleBoxEnc(prevTex, uv, dstTexel);
+        float3 b = SampleBoxEnc(curTex, uv, dstTexel);
         float4 p0 = srcArr.SampleLevel(samLinear, float3(suv, 0.0), 0);
         float4 p1 = srcArr.SampleLevel(samLinear, float3(suv, 1.0), 0);
         float2 f01 = p0.xy * 2.0;
         float2 f10 = p0.zw * 2.0;
         float mask = p1.x;
-        float3 wa = SampleBox(prevTex, uv + f01 * dstTexel, dstTexel);
-        float3 wb = SampleBox(curTex, uv + f10 * dstTexel, dstTexel);
+        float3 wa = SampleBoxEnc(prevTex, uv + f01 * dstTexel, dstTexel);
+        float3 wb = SampleBoxEnc(curTex, uv + f10 * dstTexel, dstTexel);
+        float diff = dot(abs(a - b), float3(0.3333, 0.3333, 0.3333));
+        float flowMag = abs(f01.x) + abs(f01.y) + abs(f10.x) + abs(f10.y);
+        float active = (diff > 0.008 || flowMag > 0.25) ? 1.0 : 0.0;
         dstArr[uint3(dt.xy, 0)] = float4(a, b.r);
         dstArr[uint3(dt.xy, 1)] = float4(b.gb, wa.rg);
         dstArr[uint3(dt.xy, 2)] = float4(wa.b, wb);
         dstArr[uint3(dt.xy, 3)] = float4(f01, f10);
-        dstArr[uint3(dt.xy, 4)] = float4(mask, tParam, 0.0, 0.0);
+        dstArr[uint3(dt.xy, 4)] = float4(mask, tParam, active, 0.0);
         return;
     }
 
@@ -589,7 +612,7 @@ void main(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3 gid
         float2 puv = ScaleUv(advUv, priorSize);
         float4 p0 = auxArr.SampleLevel(samLinear, float3(puv, 0.0), 0);
         float4 p1 = auxArr.SampleLevel(samLinear, float3(puv, 1.0), 0);
-        float4 syn = srcArr.Load(int4(p, 0, 0));
+        float4 syn = srcArr.SampleLevel(samLinear, float3(ScaleSrcUv(uv), 0.0), 0);
         float2 flowScale = float2(fullSize) / float2(priorSize);
         float2 f01 = p0.xy * flowScale * (2.0 * tParam);
         float2 f10 = p0.zw * flowScale * (2.0 * (1.0 - tParam));
