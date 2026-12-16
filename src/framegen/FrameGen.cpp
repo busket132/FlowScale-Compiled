@@ -2591,7 +2591,14 @@ bool FrameGen::InitNeuralHlsl() {
     }
 
     const std::wstring dir = FgShaderDir();
-    if (!neuralFlow_.Compile(dev_->Dev(), dir + L"\\neural_flow.hlsl") ||
+    const std::wstring nfPath = dir + L"\\neural_flow.hlsl";
+    if (!neuralFlow_.Compile(dev_->Dev(), nfPath, "main") ||
+        !neuralConv3x3_.Compile(dev_->Dev(), nfPath, "mainConv3x3") ||
+        !neuralDwPw_.Compile(dev_->Dev(), nfPath, "mainDwPw") ||
+        !neuralEnc0_.Compile(dev_->Dev(), nfPath, "mainEnc0") ||
+        !neuralEnc1Norm_.Compile(dev_->Dev(), nfPath, "mainEnc1Norm") ||
+        !neuralCorr_.Compile(dev_->Dev(), nfPath, "mainCorr") ||
+        !neuralSynth_.Compile(dev_->Dev(), nfPath, "mainSynth") ||
         !neuralWarp_.Compile(dev_->Dev(), dir + L"\\neural_warp.hlsl")) {
         LOGW("Neural HLSL: shader compile failed (%s | %s)",
              neuralFlow_.LastError().c_str(), neuralWarp_.LastError().c_str());
@@ -2648,8 +2655,22 @@ bool FrameGen::DispatchNeuralHlsl(double t, ID3D11UnorderedAccessView* destinati
         const uint32_t w16 = std::max(1u, w2 / 8u), h16 = std::max(1u, h2 / 8u);
         const uint32_t w32 = std::max(1u, w2 / 16u), h32 = std::max(1u, h2 / 16u);
 
-        ctx->CSSetShader(neuralFlow_.Get(), nullptr, 0);
         ctx->CSSetConstantBuffers(0, 1, neuralCb_.GetAddressOf());
+        ID3D11ComputeShader* boundCs = nullptr;
+
+        auto pickShader = [&](uint32_t m) -> ID3D11ComputeShader* {
+            switch (m) {
+                case 1:  return neuralConv3x3_.Get();
+                case 2:  return neuralDwPw_.Get();
+                case 8:  return neuralEnc0_.Get();
+                case 14: return neuralEnc1Norm_.Get();
+                case 9:
+                case 10: return neuralCorr_.Get();
+                case 12:
+                case 13: return neuralSynth_.Get();
+                default: return neuralFlow_.Get();
+            }
+        };
 
         auto dispatchFlow = [&](const NeuralFlowCb& cb,
                                 uint32_t zSlices,
@@ -2658,6 +2679,11 @@ bool FrameGen::DispatchNeuralHlsl(double t, ID3D11UnorderedAccessView* destinati
                                 ID3D11ShaderResourceView* auxArr2Srv,
                                 ID3D11UnorderedAccessView* dstArrUav,
                                 bool bindOutputs) {
+            ID3D11ComputeShader* cs = pickShader(cb.mode);
+            if (cs != boundCs) {
+                ctx->CSSetShader(cs, nullptr, 0);
+                boundCs = cs;
+            }
             UploadNeuralFlowCb(ctx, neuralCb_.Get(), cb);
             ID3D11ShaderResourceView* srvs[6] = {
                 a_.rgbaSrv.Get(), b_.rgbaSrv.Get(), srcArrSrv, auxArrSrv, neuralWeightsSrv_.Get(), auxArr2Srv
@@ -3089,6 +3115,8 @@ void FrameGen::Shutdown() {
     neuralHlslInitAttempted_ = false;
     neuralHlslVersion_ = 0;
     neuralFlow_ = {}; neuralWarp_ = {};
+    neuralConv3x3_ = {}; neuralDwPw_ = {}; neuralEnc0_ = {};
+    neuralEnc1Norm_ = {}; neuralCorr_ = {}; neuralSynth_ = {};
     neuralCb_.Reset(); neuralWarpCb_.Reset(); neuralWeights_.Reset(); neuralWeightsSrv_.Reset();
     neuralFeatAUav_.Reset(); neuralFeatASrv_.Reset(); neuralFeatA_.Reset();
     neuralFeatBUav_.Reset(); neuralFeatBSrv_.Reset(); neuralFeatB_.Reset();

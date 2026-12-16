@@ -284,6 +284,7 @@ private:
     uint32_t neuralB2MidCh_ = 16;
     uint32_t neuralArrW_ = 0, neuralArrH_ = 0;
     CShader neuralFlow_, neuralWarp_;
+    CShader neuralConv3x3_, neuralDwPw_, neuralEnc0_, neuralEnc1Norm_, neuralCorr_, neuralSynth_;
     CPtr<ID3D11Buffer> neuralCb_, neuralWarpCb_, neuralWeights_;
     CPtr<ID3D11ShaderResourceView> neuralWeightsSrv_;
     CPtr<ID3D11Texture2D> neuralFeatA_, neuralFeatB_, neuralPrior_, neuralFlowOut_, neuralMaskOut_;
