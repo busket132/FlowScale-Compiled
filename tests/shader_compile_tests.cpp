@@ -64,11 +64,15 @@ int main(int argc, char** argv) {
     for (const auto& entry : std::filesystem::directory_iterator(shaderDirectory)) {
         if (!entry.is_regular_file() || entry.path().extension() != L".hlsl") continue;
         compile(entry.path(), "main");
+        if (entry.path().filename() == L"neural_guard.hlsl") {
+            compile(entry.path(), "clean");
+            compile(entry.path(), "resolve");
+        }
         if (entry.path().filename() == L"neural_align.hlsl") {
             for (const char* ep : {"acceptMotion", "shiftInputs", "layerMask"}) compile(entry.path(), ep);
         }
         if (entry.path().filename() == L"neural_flow.hlsl") {
-            for (const char* ep : {"mainConv3x3", "mainDwPw", "mainEnc0", "mainEnc1Norm", "mainCorr", "mainSynth"})
+            for (const char* ep : {"mainConvPair", "mainConv3x3", "mainDwPw", "mainEnc0", "mainEnc1Norm", "mainCorr", "mainSynth"})
                 compile(entry.path(), ep);
         }
         if (entry.path().filename() == L"warp_fast.hlsl") {

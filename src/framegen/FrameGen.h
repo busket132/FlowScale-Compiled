@@ -293,6 +293,9 @@ private:
         CPtr<ID3D11Buffer> args;
         CPtr<ID3D11UnorderedAccessView> argsUav;
     } align_;
+    AlignTexture guardTiles_[2];
+    CShader guardDetect_, guardClean_, guardResolve_, convPair_;
+    bool guardEnabled_=false, pairConvEnabled_=false;
     CShader alignScore_, alignAccept_, alignShift_, alignLayer_;
     bool alignmentEnabled_ = false;
     CShader neuralFlow_, neuralWarp_;

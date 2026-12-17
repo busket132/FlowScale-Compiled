@@ -119,6 +119,70 @@ void mainConv3x3(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, ui
     }
 }
 
+// Even slice count only. One shared tile serves eight output channels.
+[numthreads(8, 8, 1)]
+void mainConvPair(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
+{
+    const uint os = gid.z*2;
+    const uint outSlices = (outCh + 3) / 4;
+    const uint oc0 = os * 4;
+    const uint inSlices = (inCh + 3) / 4;
+    const int2 tileOrigin = int2(gid.xy) * 8 - 1;
+    const int2 srcMaxP = int2(srcSize) - 1;
+
+    min16float4 acc = (os < outSlices) ? min16float4(weights[bOff + os]) : min16float4(0, 0, 0, 0);
+
+    min16float4 second=min16float4(weights[bOff + os + 1]);
+
+    for (uint is = 0; is < inSlices; ++is)
+    {
+        if (gidx < 64)
+        {
+            int2 lp = int2(gidx % 10, gidx / 10);
+            sTile[gidx] = min16float4(ReadConv(srcArr, tileOrigin + lp, srcMaxP, is));
+        }
+        if (gidx < 36)
+        {
+            uint idx2 = gidx + 64;
+            int2 lp2 = int2(idx2 % 10, idx2 / 10);
+            sTile[idx2] = min16float4(ReadConv(srcArr, tileOrigin + lp2, srcMaxP, is));
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        const uint row0 = wOff + ((oc0 + 0) * inSlices + is) * 9;
+        const uint row1 = wOff + ((oc0 + 1) * inSlices + is) * 9;
+        const uint row2 = wOff + ((oc0 + 2) * inSlices + is) * 9;
+        const uint row3 = wOff + ((oc0 + 3) * inSlices + is) * 9;
+
+        [unroll] for (uint ky = 0; ky < 3; ++ky)
+        {
+            [unroll] for (uint kx = 0; kx < 3; ++kx)
+            {
+                const uint kIdx = ky * 3 + kx;
+                min16float4 v = sTile[(gt.y + ky) * 10 + (gt.x + kx)];
+                if (oc0 + 0 < outCh) acc.x += dot(v, min16float4(weights[row0 + kIdx]));
+                if (oc0 + 1 < outCh) acc.y += dot(v, min16float4(weights[row1 + kIdx]));
+                if (oc0 + 2 < outCh) acc.z += dot(v, min16float4(weights[row2 + kIdx]));
+                if (oc0 + 3 < outCh) acc.w += dot(v, min16float4(weights[row3 + kIdx]));
+                const uint stepRows=4*inSlices*9;
+                if (oc0 + 4 < outCh) second.x += dot(v,min16float4(weights[row0+stepRows+kIdx]));
+                if (oc0 + 5 < outCh) second.y += dot(v,min16float4(weights[row1+stepRows+kIdx]));
+                if (oc0 + 6 < outCh) second.z += dot(v,min16float4(weights[row2+stepRows+kIdx]));
+                if (oc0 + 7 < outCh) second.w += dot(v,min16float4(weights[row3+stepRows+kIdx]));
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (dt.x < dstSize.x && dt.y < dstSize.y && os < outSlices)
+    {
+        if (act == 1) acc = max(acc, acc * min16float(0.1));
+        if (act == 1) second=max(second,second*min16float(0.1));
+        dstArr[uint3(dt.xy,os+1)] = float4(second);
+        dstArr[uint3(dt.xy, os)] = float4(acc);
+    }
+}
+
 // ============================================================================
 // 2) mainDwPw (mode 2): Fused DWConv3x3 + PWConv1x1 + single-Z fast path (outCh<=16)
 // ============================================================================

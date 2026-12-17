@@ -10,6 +10,7 @@ Texture2D<float> localLayer : register(t6);
 Texture2D<float4> residualFlow : register(t7);
 Texture2D<float> alignedMask : register(t8);
 
+Texture2D<float> guardTex : register(t9);
 SamplerState samPoint       : register(s0);
 SamplerState samLinear      : register(s1);
 RWTexture2D<float4> dstOut  : register(u0);
@@ -52,6 +53,25 @@ float SampleReticleUv(float2 uv, uint2 fullSz)
     return r;
 }
 
+float peak3(float3 v) { return max(abs(v.x),max(abs(v.y),abs(v.z))); }
+float spread3(float3 v) { return max(v.x,max(v.y,v.z))-min(v.x,min(v.y,v.z)); }
+// Dense connected panels retain their interior. On the outside fringe
+// require stable RGB or a consistent chromatic stroke across both captures.
+bool protectedAt(float2 uv)
+{
+    float2 extent=16.0*float2((dstSize+15u)/16u);
+    float v=guardTex.SampleLevel(samLinear,uv*float2(dstSize)/extent,0);
+    if(v>.75) return true;
+    if(v<=.25) return false;
+    int2 p=clamp(int2(uv*float2(dstSize)),0,int2(dstSize)-1);
+    float3 a=prevTex.Load(int3(p,0)).rgb;
+    float3 b=curTex.Load(int3(p,0)).rgb;
+    if(peak3(a-b)<28.0/255) return true;
+    float3 ca=a-(a.x+a.y+a.z)/3, cb=b-(b.x+b.y+b.z)/3;
+    return min(spread3(a),spread3(b))>32.0/255 &&
+        peak3(ca-cb)<.55*max(peak3(ca),peak3(cb))+12.0/255;
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 dt : SV_DispatchThreadID)
 {
@@ -72,6 +92,20 @@ void main(uint3 dt : SV_DispatchThreadID)
     const float2 uv = (float2(dt.xy) + 0.5) / float2(dstSize);
     const float2 texel = 1.0 / float2(dstSize);
 
+    const bool nearA = tParam < 0.5;
+    const bool guarded = debugView==0 || debugView==7;
+    [branch] if(guarded)
+    {
+        bool fixedPixel=protectedAt(uv);
+        if(debugView==7) {
+            dstOut[dt.xy]=fixedPixel?float4(1,1,1,1):float4(0,0,0,1);
+            return;
+        }
+        if(fixedPixel) {
+            dstOut[dt.xy]=nearA?prevTex.Load(int3(ip,0)):curTex.Load(int3(ip,0));
+            return;
+        }
+    }
     // Each hypothesis has its own midpoint coordinate. Never interpolate
     // motion across the discrete local/camera boundary.
     const float4 cam = camera.Load(int3(0,0,0));
@@ -105,8 +139,7 @@ void main(uint3 dt : SV_DispatchThreadID)
         return;
     }
     const float center = SampleReticle(ip, dstSize);
-    const bool nearA = tParam < 0.5;
-    [branch] if ((debugView == 0 || debugView == 6) && center > 0.50)
+    [branch] if ((debugView == 0 || debugView == 6 || debugView == 8) && center > 0.50)
     {
         dstOut[dt.xy] = nearA ? prevTex.Load(int3(ip,0)) : curTex.Load(int3(ip,0));
         return;
@@ -148,6 +181,10 @@ void main(uint3 dt : SV_DispatchThreadID)
     {
         bool hitA = SampleReticleUv(uvA, dstSize) > 0.45;
         bool hitB = SampleReticleUv(uvB, dstSize) > 0.45;
+        [branch] if(guarded && !hitA && !hitB) {
+            hitA=protectedAt(uvA);
+            hitB=protectedAt(uvB);
+        }
         if (hitA != hitB) useA = hitB;
     }
 

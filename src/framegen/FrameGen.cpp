@@ -1977,11 +1977,12 @@ bool FrameGen::DumpDiagnosticSegment(const std::wstring& directory,
              << " performance=" << neuralPerformance_ << " midpoint=0.5 interval_ms="
              << (sourceCaptureB-sourceCaptureA)*1000.0 << "\n";
         const wchar_t* files[] = {L"generated_01_t_0.500.bmp",L"warp_A.bmp",L"warp_B.bmp",
-                                  L"visibility_A_white.bmp",L"before_HUD.bmp",L"alignment.bmp",L"native.bmp"};
-        for (uint32_t view=0; view<7; ++view) {
+                                  L"visibility_A_white.bmp",L"before_HUD.bmp",L"alignment.bmp",L"native.bmp",L"hud_guard.bmp",L"unguarded.bmp"};
+        for (uint32_t view=0; view<9; ++view) {
             if (!DispatchNeuralHlsl(0.5, outUav_.Get(), view)) return false;
             saved = save(out_.Get(), files[view]) && saved;
         }
+        meta << "hud_guard=" << guardEnabled_ << " pair_conv=" << pairConvEnabled_ << "\n";
         meta << "alignment_available=" << (align_.args ? 1 : 0) << "\n";
         // Stop-only readback. The live path never maps a GPU result.
         if (align_.decision.tex) {
@@ -2589,6 +2590,11 @@ void FrameGen::RebuildNeuralGridTextures() {
         ThrowIfFailed(dev_->Dev()->CreateShaderResourceView(tex.Get(), nullptr, srv.GetAddressOf()), tag);
         ThrowIfFailed(dev_->Dev()->CreateUnorderedAccessView(tex.Get(), nullptr, uav.GetAddressOf()), tag);
     };
+    for (auto& a : guardTiles_) {
+        a={};
+        if (guardEnabled_) makeTex2DFmt((w_+15)/16,(h_+15)/16,DXGI_FORMAT_R16_FLOAT,
+            a.tex,a.srv,a.uav,"screen HUD evidence");
+    }
     align_ = {};
     if (alignmentEnabled_ && encW[0]>=12 && encH[0]>=8) {
         try {
@@ -2748,6 +2754,16 @@ bool FrameGen::InitNeuralHlsl() {
     neuralCb_ = dev_->CreateConstantBuffer(sizeof(NeuralFlowCb));
     neuralWarpCb_ = dev_->CreateConstantBuffer(sizeof(NeuralWarpCb));
 
+    std::error_code guardEc;
+    const auto exeDirGuard=std::filesystem::path(exePath).parent_path();
+    const auto guardPath=dir+L"\\neural_guard.hlsl";
+    guardEnabled_=!std::filesystem::exists(exeDirGuard/"disable_guard.txt",guardEc) &&
+        guardDetect_.Compile(dev_->Dev(),guardPath) &&
+        guardClean_.Compile(dev_->Dev(),guardPath,"clean") &&
+        guardResolve_.Compile(dev_->Dev(),guardPath,"resolve");
+    pairConvEnabled_=!std::filesystem::exists(exeDirGuard/"disable_pair_conv.txt",guardEc) &&
+        convPair_.Compile(dev_->Dev(),nfPath,"mainConvPair");
+    LOGI("Screen HUD guard=%d paired convolution=%d",int(guardEnabled_),int(pairConvEnabled_));
     std::error_code alignEc;
     const auto disablePath = std::filesystem::path(exePath).parent_path() / "disable_align.txt";
     alignmentEnabled_ = version >= 5 && scales == 6 && !std::filesystem::exists(disablePath, alignEc);
@@ -2827,7 +2843,9 @@ bool FrameGen::DispatchNeuralHlsl(double t, ID3D11UnorderedAccessView* destinati
                                 ID3D11UnorderedAccessView* dstArrUav,
                                 ID3D11UnorderedAccessView* customUav1,
                                 bool bindOutputs) {
-            ID3D11ComputeShader* cs = pickShader(cb.mode);
+            const bool paired=pairConvEnabled_ && cb.mode==1 && zSlices>=2 && (zSlices%2)==0;
+            if(paired) zSlices/=2;
+            ID3D11ComputeShader* cs = paired ? convPair_.Get() : pickShader(cb.mode);
             if (cs != boundCs) {
                 ctx->CSSetShader(cs, nullptr, 0);
                 boundCs = cs;
@@ -3278,6 +3296,24 @@ bool FrameGen::DispatchNeuralHlsl(double t, ID3D11UnorderedAccessView* destinati
             aligned=true;
             if (!uploadFailed) runPyramid();
         }
+        if (guardEnabled_ && !uploadFailed) {
+            NeuralFlowCb g{};
+            g.dstSize[0]=w_; g.dstSize[1]=h_;
+            const uint32_t tw=(w_+15)/16, th=(h_+15)/16;
+            g.srcSize[0]=tw; g.srcSize[1]=th;
+            uploadFailed=!UploadNeuralFlowCb(ctx,neuralCb_.Get(),g);
+            for (int i=0;i<3 && !uploadFailed;++i) {
+                ID3D11ShaderResourceView* in[3]={a_.rgbaSrv.Get(),b_.rgbaSrv.Get(),
+                    i?guardTiles_[1-i%2].srv.Get():nullptr};
+                auto* out=guardTiles_[i%2].uav.Get();
+                ctx->CSSetShader(i==0?guardDetect_.Get():(i==1?guardClean_.Get():guardResolve_.Get()),nullptr,0);
+                ctx->CSSetShaderResources(0,3,in);
+                ctx->CSSetUnorderedAccessViews(0,1,&out,nullptr);
+                ctx->Dispatch(i?(tw+7)/8:tw,i?(th+7)/8:th,1);
+                out=nullptr;
+                ctx->CSSetUnorderedAccessViews(0,1,&out,nullptr);
+            }
+        }
         ID3D11ShaderResourceView* clearInputs[7] = {};
         ctx->CSSetShaderResources(0, 7, clearInputs);
         EndGpuTimer(flowTimers_, pyramidSlot);
@@ -3301,19 +3337,19 @@ bool FrameGen::DispatchNeuralHlsl(double t, ID3D11UnorderedAccessView* destinati
     }
     ctx->CSSetShader(neuralWarp_.Get(), nullptr, 0);
     ctx->CSSetConstantBuffers(0, 1, neuralWarpCb_.GetAddressOf());
-    ID3D11ShaderResourceView* wsrvs[9] = {
+    ID3D11ShaderResourceView* wsrvs[10] = {
         a_.rgbaSrv.Get(), b_.rgbaSrv.Get(), neuralFlowOutSrv_.Get(), neuralMaskOutSrv_.Get(),
         neuralReticleSrv_[1 - neuralReticleIdx_].Get(),
-        align_.decision.srv.Get(),align_.layers[0].srv.Get(),align_.flow.srv.Get(),align_.mask.srv.Get()
+        align_.decision.srv.Get(),align_.layers[0].srv.Get(),align_.flow.srv.Get(),align_.mask.srv.Get(), guardTiles_[0].srv.Get()
     };
-    ctx->CSSetShaderResources(0, 9, wsrvs);
+    ctx->CSSetShaderResources(0, 10, wsrvs);
     ctx->CSSetUnorderedAccessViews(0, 1, &destinationUav, nullptr);
     ctx->Dispatch((w_ + 7u) / 8u, (h_ + 7u) / 8u, 1u);
 
     ID3D11UnorderedAccessView* nullUav = nullptr;
     ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
-    ID3D11ShaderResourceView* nullSrvs[9] = {};
-    ctx->CSSetShaderResources(0, 9, nullSrvs);
+    ID3D11ShaderResourceView* nullSrvs[10] = {};
+    ctx->CSSetShaderResources(0, 10, nullSrvs);
     ctx->CSSetShader(nullptr, nullptr, 0);
     EndGpuTimer(blendTimers_, timingSlot);
     return true;
@@ -3375,6 +3411,9 @@ void FrameGen::Shutdown() {
     neuralHlslReady_ = false;
     neuralHlslInitAttempted_ = false;
     neuralHlslVersion_ = 0;
+    guardDetect_={}; guardClean_={}; guardResolve_={}; convPair_={};
+    guardEnabled_=pairConvEnabled_=false;
+    for(auto& a:guardTiles_) a={};
     align_={}; alignmentEnabled_=false;
     alignScore_={}; alignAccept_={}; alignShift_={}; alignLayer_={};
     neuralFlow_ = {}; neuralWarp_ = {};
