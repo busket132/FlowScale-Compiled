@@ -58,6 +58,7 @@ typedef enum D3D11_UAV_DIMENSION {
     D3D11_UAV_DIMENSION_TEXTURE2D = 4, D3D11_UAV_DIMENSION_TEXTURE2DARRAY = 5,
 } D3D11_UAV_DIMENSION;
 
+constexpr UINT D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS = 0x10;
 constexpr UINT D3D11_RESOURCE_MISC_BUFFER_STRUCTURED = 0x40;
 struct D3D11_BOX { UINT left, top, front, right, bottom, back; };
 typedef struct D3D11_TEXTURE2D_DESC {
@@ -96,6 +97,7 @@ typedef struct D3D11_SHADER_RESOURCE_VIEW_DESC {
 
 typedef struct D3D11_UNORDERED_ACCESS_VIEW_DESC {
     DXGI_FORMAT Format; D3D11_UAV_DIMENSION ViewDimension;
+    struct { UINT FirstElement, NumElements, Flags; } Buffer;
     struct { UINT MipSlice, FirstArraySlice, ArraySize; } Texture2DArray;
     struct { UINT MipSlice; } Texture2D;
 } D3D11_UNORDERED_ACCESS_VIEW_DESC;
@@ -164,6 +166,7 @@ struct ID3D11DeviceContext : ID3D11DeviceChild {
     virtual void CSSetShader(ID3D11ComputeShader* pShader, ID3D11ClassLinkage* const* ppClassInstances, UINT NumClassInstances) {
         (void)pShader; (void)ppClassInstances; (void)NumClassInstances;
     }
+    virtual void DispatchIndirect(ID3D11Buffer*, UINT) {}
     virtual void Dispatch(UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ) {
         (void)ThreadGroupCountX; (void)ThreadGroupCountY; (void)ThreadGroupCountZ;
     }

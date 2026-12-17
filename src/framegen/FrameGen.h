@@ -283,6 +283,18 @@ private:
     uint32_t neuralBaseCh_ = 16;
     uint32_t neuralB2MidCh_ = 16;
     uint32_t neuralArrW_ = 0, neuralArrH_ = 0;
+    struct AlignTexture {
+        CPtr<ID3D11Texture2D> tex;
+        CPtr<ID3D11ShaderResourceView> srv;
+        CPtr<ID3D11UnorderedAccessView> uav;
+    };
+    struct AlignResources {
+        AlignTexture scores[2], decision, layers[2], rgb[5][2], enc[4][2], flow, mask;
+        CPtr<ID3D11Buffer> args;
+        CPtr<ID3D11UnorderedAccessView> argsUav;
+    } align_;
+    CShader alignScore_, alignAccept_, alignShift_, alignLayer_;
+    bool alignmentEnabled_ = false;
     CShader neuralFlow_, neuralWarp_;
     CShader neuralConv3x3_, neuralDwPw_, neuralEnc0_, neuralEnc1Norm_, neuralCorr_, neuralSynth_;
     CPtr<ID3D11Buffer> neuralCb_, neuralWarpCb_, neuralWeights_;

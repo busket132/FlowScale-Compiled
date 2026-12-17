@@ -5,6 +5,11 @@ Texture2D<float4> flowTex   : register(t2); // xy = f01_mid (full-res px at t=0.
 Texture2D<float> maskTex    : register(t3); // signed visibility logit
 Texture2D<float>  reticleTex: register(t4); // 256x256 temporal center reticle confidence
 
+Texture2D<float4> camera : register(t5); // signed half motion in UV, active, support
+Texture2D<float> localLayer : register(t6);
+Texture2D<float4> residualFlow : register(t7);
+Texture2D<float> alignedMask : register(t8);
+
 SamplerState samPoint       : register(s0);
 SamplerState samLinear      : register(s1);
 RWTexture2D<float4> dstOut  : register(u0);
@@ -67,19 +72,41 @@ void main(uint3 dt : SV_DispatchThreadID)
     const float2 uv = (float2(dt.xy) + 0.5) / float2(dstSize);
     const float2 texel = 1.0 / float2(dstSize);
 
-    float4 flMid = flowTex.SampleLevel(samLinear, uv, 0);
-
-    // 1-step temporal advection BEFORE static-pixel fast-path (keeps x3/x4/Adaptive moving objects intact)
+    // Each hypothesis has its own midpoint coordinate. Never interpolate
+    // motion across the discrete local/camera boundary.
+    const float4 cam = camera.Load(int3(0,0,0));
+    const bool active = cam.z > .5 && debugView != 6;
     float2 advUv = uv;
+    float4 flMid = flowTex.SampleLevel(samLinear, uv, 0);
     if (abs(tParam - 0.5) > 0.01)
     {
         advUv = saturate(uv + (flMid.zw - flMid.xy) * ((0.5 - tParam) * texel));
         flMid = flowTex.SampleLevel(samLinear, advUv, 0);
     }
-
+    bool background = false;
+    [branch] if (active)
+    {
+        background = localLayer.SampleLevel(samLinear,advUv,0) < .5;
+        if (background)
+        {
+            float4 restore = float4(-cam.xy,cam.xy)*float4(dstSize,dstSize);
+            advUv=uv;
+            flMid=residualFlow.SampleLevel(samLinear,uv,0)+restore;
+            if (abs(tParam - 0.5) > 0.01)
+            {
+                advUv=saturate(uv+(flMid.zw-flMid.xy)*((.5-tParam)*texel));
+                flMid=residualFlow.SampleLevel(samLinear,advUv,0)+restore;
+            }
+        }
+    }
+    if (debugView==5)
+    {
+        dstOut[dt.xy]=!active?float4(0,0,0,1):(background?float4(0,1,0,1):float4(1,0,1,1));
+        return;
+    }
     const float center = SampleReticle(ip, dstSize);
     const bool nearA = tParam < 0.5;
-    [branch] if (debugView == 0 && center > 0.50)
+    [branch] if ((debugView == 0 || debugView == 6) && center > 0.50)
     {
         dstOut[dt.xy] = nearA ? prevTex.Load(int3(ip,0)) : curTex.Load(int3(ip,0));
         return;
@@ -90,7 +117,18 @@ void main(uint3 dt : SV_DispatchThreadID)
     const bool validA = all(uvA >= margin) && all(uvA <= 1.0 - margin);
     const bool validB = all(uvB >= margin) && all(uvB <= 1.0 - margin);
     bool useA = maskTex.SampleLevel(samLinear, advUv, 0) >= 0.0;
-    [branch] if (debugView > 0)
+    [branch] if (background)
+    {
+        useA = alignedMask.SampleLevel(samLinear,advUv,0)>=0;
+        // Reject a background lookup that would duplicate local geometry.
+        if (validA && validB && debugView!=3)
+        {
+            bool localA=localLayer.SampleLevel(samLinear,uvA,0)>=.5;
+            bool localB=localLayer.SampleLevel(samLinear,uvB,0)>=.5;
+            if(localA!=localB) useA=localB;
+        }
+    }
+    [branch] if (debugView > 0 && debugView < 5)
     {
         if (debugView == 1) dstOut[dt.xy] = prevTex.SampleLevel(samLinear, uvA, 0);
         else if (debugView == 2) dstOut[dt.xy] = curTex.SampleLevel(samLinear, uvB, 0);
