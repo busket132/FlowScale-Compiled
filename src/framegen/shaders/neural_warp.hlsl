@@ -1,10 +1,8 @@
-// v29: Temporal-advection-first static check, crisp visibility selection + edge-aware flow snap,
-// and center 256x256 temporal reticle lock (stops reticle wobble AND prevents background ghost pulls).
-
+// v31: interpolate geometry, select exactly one source per output pixel.
 Texture2D<float4> prevTex   : register(t0);
 Texture2D<float4> curTex    : register(t1);
 Texture2D<float4> flowTex   : register(t2); // xy = f01_mid (full-res px at t=0.5), zw = f10_mid
-Texture2D<float4> maskTex   : register(t3); // x = mask_mid, yzw = residual_mid
+Texture2D<float> maskTex    : register(t3); // signed visibility logit
 Texture2D<float>  reticleTex: register(t4); // 256x256 temporal center reticle confidence
 
 SamplerState samPoint       : register(s0);
@@ -15,14 +13,15 @@ cbuffer NeuralWarpCb : register(b0)
 {
     uint2 dstSize;
     float tParam;
-    uint  pad;
+    uint  debugView;
 };
 
 float SampleReticle(int2 px, uint2 fullSz)
 {
-    const int2 origin = int2(fullSz - uint2(256, 256)) / 2;
+    const int2 extent = min(int2(fullSz), int2(256, 256));
+    const int2 origin = (int2(fullSz) - extent) / 2;
     const int2 rp = px - origin;
-    if (rp.x < 0 || rp.y < 0 || rp.x >= 256 || rp.y >= 256) return 0.0;
+    if (rp.x < 0 || rp.y < 0 || any(rp >= extent)) return 0.0;
     return reticleTex.Load(int3(rp, 0));
 }
 
@@ -30,9 +29,10 @@ float SampleReticleUv(float2 uv, uint2 fullSz)
 {
     const float2 px = uv * float2(fullSz) - 0.5;
     const int2 p0 = int2(floor(px));
-    const int2 origin = int2(fullSz - uint2(256, 256)) / 2;
+    const int2 extent = min(int2(fullSz), int2(256, 256));
+    const int2 origin = (int2(fullSz) - extent) / 2;
     const int2 rp = p0 - origin;
-    if (rp.x < -1 || rp.y < -1 || rp.x >= 256 || rp.y >= 256) return 0.0;
+    if (rp.x < -1 || rp.y < -1 || any(rp >= extent)) return 0.0;
     // Check 2x2 bilinear footprint so background never grabs a ghost copy of the crosshair
     float r = 0.0;
     [unroll] for (int dy = 0; dy <= 1; ++dy)
@@ -40,7 +40,7 @@ float SampleReticleUv(float2 uv, uint2 fullSz)
         [unroll] for (int dx = 0; dx <= 1; ++dx)
         {
             int2 q = rp + int2(dx, dy);
-            if (q.x >= 0 && q.y >= 0 && q.x < 256 && q.y < 256)
+            if (q.x >= 0 && q.y >= 0 && all(q < extent))
                 r = max(r, reticleTex.Load(int3(q, 0)));
         }
     }
@@ -77,89 +77,59 @@ void main(uint3 dt : SV_DispatchThreadID)
         flMid = flowTex.SampleLevel(samLinear, advUv, 0);
     }
 
-    const float3 a0 = prevTex.Load(int3(ip, 0)).rgb;
-    const float3 b0 = curTex.Load(int3(ip, 0)).rgb;
-
-    // Temporal center reticle lock (keeps thin 1-2px crosshair nailed to screen)
-    const float retCenter = SampleReticle(ip, dstSize);
-    if (retCenter > 0.55)
+    const float center = SampleReticle(ip, dstSize);
+    const bool nearA = tParam < 0.5;
+    [branch] if (debugView == 0 && center > 0.50)
     {
-        dstOut[dt.xy] = float4((tParam < 0.5) ? a0 : b0, 1.0);
+        dstOut[dt.xy] = nearA ? prevTex.Load(int3(ip,0)) : curTex.Load(int3(ip,0));
         return;
     }
-
-    if (abs(flMid.x) + abs(flMid.y) + abs(flMid.z) + abs(flMid.w) < 0.25)
+    const float2 uvA = uv + flMid.xy * (2.0 * tParam) * texel;
+    const float2 uvB = uv + flMid.zw * (2.0 * (1.0 - tParam)) * texel;
+    const float2 margin = 0.5 * texel;
+    const bool validA = all(uvA >= margin) && all(uvA <= 1.0 - margin);
+    const bool validB = all(uvB >= margin) && all(uvB <= 1.0 - margin);
+    bool useA = maskTex.SampleLevel(samLinear, advUv, 0) >= 0.0;
+    [branch] if (debugView > 0)
     {
-        dstOut[dt.xy] = float4(lerp(a0, b0, tParam), 1.0);
+        if (debugView == 1) dstOut[dt.xy] = prevTex.SampleLevel(samLinear, uvA, 0);
+        else if (debugView == 2) dstOut[dt.xy] = curTex.SampleLevel(samLinear, uvB, 0);
+        else if (debugView == 3) dstOut[dt.xy] = useA ? float4(1,1,1,1) : float4(0,0,0,1);
+        else if (!validA && !validB) dstOut[dt.xy] = curTex.Load(int3(ip,0));
+        else if (validA && (useA || !validB)) dstOut[dt.xy] = prevTex.SampleLevel(samLinear, uvA, 0);
+        else dstOut[dt.xy] = curTex.SampleLevel(samLinear, uvB, 0);
         return;
     }
-
-    float4 mr = maskTex.SampleLevel(samLinear, advUv, 0);
-    float2 f01 = flMid.xy * (2.0 * tParam);
-    float2 f10 = flMid.zw * (2.0 * (1.0 - tParam));
-    float2 uvA = uv + f01 * texel;
-    float2 uvB = uv + f10 * texel;
-    float3 wa = prevTex.SampleLevel(samLinear, uvA, 0).rgb;
-    float3 wb = curTex.SampleLevel(samLinear, uvB, 0).rgb;
-    float err = dot(abs(wa - wb), float3(0.3333, 0.3333, 0.3333));
-
-    // Edge-aware flow snap: test unblended samPoint flow texel on object edges
-    const float4 flPt = flowTex.SampleLevel(samPoint, advUv, 0);
-    const float flDisagree = abs(flMid.x - flPt.x) + abs(flMid.y - flPt.y) +
-                             abs(flMid.z - flPt.z) + abs(flMid.w - flPt.w);
-    if (flDisagree > 0.75)
+    if (validA != validB) useA = validA;
+    else if (!validA)
     {
-        const float2 f01Pt = flPt.xy * (2.0 * tParam);
-        const float2 f10Pt = flPt.zw * (2.0 * (1.0 - tParam));
-        const float2 uvAPt = uv + f01Pt * texel;
-        const float2 uvBPt = uv + f10Pt * texel;
-        const float3 waPt = prevTex.SampleLevel(samLinear, uvAPt, 0).rgb;
-        const float3 wbPt = curTex.SampleLevel(samLinear, uvBPt, 0).rgb;
-        const float errPt = dot(abs(waPt - wbPt), float3(0.3333, 0.3333, 0.3333));
-        if (errPt + 0.004 < err)
-        {
-            f01 = f01Pt; f10 = f10Pt;
-            uvA = uvAPt; uvB = uvBPt;
-            wa = waPt; wb = wbPt;
-            err = errPt;
-            mr = maskTex.SampleLevel(samPoint, advUv, 0);
-        }
-    }
-
-    float mask = saturate(mr.x);
-    const float halfTexel = 0.5 * min(texel.x, texel.y);
-    const bool validA = all(uvA >= halfTexel) && all(uvA <= 1.0 - halfTexel);
-    const bool validB = all(uvB >= halfTexel) && all(uvB <= 1.0 - halfTexel);
-    if (validA != validB)
-    {
-        mask = validA ? 1.0 : 0.0;
+        dstOut[dt.xy] = nearA ? prevTex.Load(int3(ip,0)) : curTex.Load(int3(ip,0));
+        return;
     }
     else
     {
-        // Prevent background pixels near crosshair from pulling ghost copies of the reticle
-        const float retA = SampleReticleUv(uvA, dstSize);
-        const float retB = SampleReticleUv(uvB, dstSize);
-        if (retA > 0.45 && retB <= 0.45) mask = 0.0;
-        else if (retB > 0.45 && retA <= 0.45) mask = 1.0;
-        else
-        {
-            const float mismatch = smoothstep(0.012, 0.06, err);
-            mask = saturate((mask - 0.5) * lerp(2.5, 8.0, mismatch) + 0.5);
-        }
+        bool hitA = SampleReticleUv(uvA, dstSize) > 0.45;
+        bool hitB = SampleReticleUv(uvB, dstSize) > 0.45;
+        if (hitA != hitB) useA = hitB;
     }
 
-    // Color-stable peripheral static HUD lock
-    const float3 d0v = abs(a0 - b0);
-    const float diff0 = max(d0v.r, max(d0v.g, d0v.b));
-    const float3 ea = abs(wa - a0);
-    const float3 eb = abs(wb - b0);
-    const float warpErr = max(max(ea.r, max(ea.g, ea.b)), max(eb.r, max(eb.g, eb.b)));
-    float staticUi = smoothstep(0.11, 0.03, diff0) * smoothstep(max(0.03, diff0 * 1.5), max(0.07, diff0 * 2.4), warpErr);
-    staticUi = max(staticUi, smoothstep(0.35, 0.55, retCenter));
-
-    const float edgeSoftness = 4.0 * mask * (1.0 - mask);
-    const float resScale = saturate(min(tParam, 1.0 - tParam) * 4.0) * lerp(0.25, 1.0, edgeSoftness);
-    const float3 neuralCol = saturate(wa * mask + wb * (1.0 - mask) + mr.yzw * resScale);
-    const float3 col = lerp(neuralCol, lerp(a0, b0, tParam), staticUi);
+    // No point-snap contest. Avoid reading both endpoint colors in the interior.
+    float3 col;
+    [branch] if (useA) col = prevTex.SampleLevel(samLinear, uvA, 0).rgb;
+    else col = curTex.SampleLevel(samLinear, uvB, 0).rgb;
+    // Keep peripheral static UI only with stable color AND local contrast.
+    [branch] if (any(abs(uv - 0.5) > float2(0.31, 0.34)))
+    {
+        float3 a0 = prevTex.Load(int3(ip,0)).rgb;
+        float3 b0 = curTex.Load(int3(ip,0)).rgb;
+        [branch] if (all(abs(a0-b0) < 0.038) && any(abs(col-b0) > 0.09))
+        {
+            int2 qx = min(ip + int2(1,0), int2(dstSize)-1);
+            int2 qy = min(ip + int2(0,1), int2(dstSize)-1);
+            float3 ea = a0 - 0.5*(prevTex.Load(int3(qx,0)).rgb + prevTex.Load(int3(qy,0)).rgb);
+            float3 eb = b0 - 0.5*(curTex.Load(int3(qx,0)).rgb + curTex.Load(int3(qy,0)).rgb);
+            if (any(abs(ea)>0.035) && all(abs(ea-eb)<0.04)) col = nearA ? a0 : b0;
+        }
+    }
     dstOut[dt.xy] = float4(col, 1.0);
 }

@@ -2,7 +2,7 @@
 """Export trained FlowScale PyTorch checkpoint (best.pt) into a packed binary weight file
 for FlowScale's min16float/float4 HLSL compute shader pipeline (neural_flow.hlsl).
 
-Supports FlowMaskLite (FSNW v3) and FlowCorrLite (FSNW v4, Siamese + Correlation).
+Supports FSNW v3/v4/v5/v6. v6 always uses 46 b32 channels in this runtime.
 """
 
 import argparse
@@ -67,7 +67,10 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=Path("neural_hlsl_weights.bin"))
     args = ap.parse_args()
 
-    ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=True)
+    export_checkpoint(torch.load(args.ckpt, map_location="cpu", weights_only=True), args.out)
+
+
+def export_checkpoint(ckpt: dict, out: Path) -> None:
     sd = ckpt["state"]
     has_synth = any(k.startswith("synth.") for k in sd.keys())
     has_enc = any(k.startswith("enc.") for k in sd.keys())
@@ -104,17 +107,36 @@ def main() -> None:
 
     vec4s = np.concatenate(chunks, axis=0).astype(np.float32)
     b32_in = int(sd["b32.net.0.weight"].shape[1]) if "b32.net.0.weight" in sd else 0
-    is_v6 = (arch == "synth" and scales == 6 and b32_in >= 37)
+    if arch == "synth" and scales == 6 and b32_in not in (28,46):
+        raise ValueError(f"Unsupported b32 width {b32_in}. Runtime needs 28 (v5) or 46 (v6).")
+    if not np.isfinite(vec4s).all():
+        raise ValueError("Non-finite weights")
+    if not (1 <= base_ch <= 32 and 1 <= b2_mid <= 32 and 3 <= scales <= 6):
+        raise ValueError("Invalid FSNW header")
+    def slices(c): return (c+3)//4
+    def conv(i,o): return slices(o)+9*o*slices(i)
+    def block(i,m,o):
+        return conv(i,m)+11*slices(m)+m*slices(m)+conv(m,o)
+    expected = (conv(3,8)+conv(8,8)) if has_enc else 0
+    expected += block(b32_in or (28 if has_enc else 10),base_ch,5)
+    expected += (scales-3)*block(27 if has_enc else 18,base_ch,5)
+    expected += block(18,b2_mid,5)+block(12,base_ch,4)
+    if has_synth: expected += block(24,base_ch,4)
+    if len(vec4s)!=expected:
+        raise ValueError(f"FSNW shape mismatch {len(vec4s)} != {expected}")
+    is_v6 = arch == "synth" and scales == 6 and b32_in == 46
     version = 6 if is_v6 else (5 if arch == "synth" else (4 if arch == "corr" else 3))
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    with open(args.out, "wb") as f:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_suffix(out.suffix + ".tmp")
+    with open(tmp, "wb") as f:
         f.write(b"FSNW")
         f.write(struct.pack("<IIIII", version, scales, base_ch, b2_mid, int(vec4s.shape[0])))
-        f.write(vec4s.tobytes())
+        f.write(vec4s.astype("<f4", copy=False).tobytes())
+    tmp.replace(out)
 
     print(
         f"Exported FSNW v{version} (arch={arch}, scales={scales}, base_ch={base_ch}, b2_mid={b2_mid}, "
-        f"{vec4s.shape[0]} vec4s) -> {args.out} ({args.out.stat().st_size / 1024:.1f} KB)"
+        f"{vec4s.shape[0]} vec4s) -> {out} ({out.stat().st_size / 1024:.1f} KB)"
     )
 
 

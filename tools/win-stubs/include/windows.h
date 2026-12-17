@@ -464,3 +464,5 @@ inline LONG QueryDisplayConfig(UINT32, UINT32*, DISPLAYCONFIG_PATH_INFO*,
 inline LONG DisplayConfigGetDeviceInfo(DISPLAYCONFIG_DEVICE_INFO_HEADER*) { return 1; }
 inline HDC BeginPaint(HWND, PAINTSTRUCT* ps) { (void)ps; return nullptr; }
 inline BOOL EndPaint(HWND, const PAINTSTRUCT* ps) { (void)ps; return TRUE; }
+
+inline DWORD GetEnvironmentVariableA(const char*, char*, DWORD) { return 0; }

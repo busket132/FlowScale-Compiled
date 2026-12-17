@@ -154,7 +154,7 @@ bool Device::Init(bool debugLayer, uint64_t preferredLuid) {
             }
         }
         if (grantedPrio > 0) {
-            LOGI("D3D11 GPU thread priority set to +%d (preempts 3D game queue)", grantedPrio);
+            LOGI("D3D11 GPU thread priority set to +%d", grantedPrio);
         } else {
             LOGW("D3D11 SetGPUThreadPriority failed (running at default priority 0)");
         }

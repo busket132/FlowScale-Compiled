@@ -1,4 +1,4 @@
-"""Extract clean (frame_A, frame_GT, frame_B) triplets from 60/120fps videos for FlowScale training.
+r"""Extract clean (frame_A, frame_GT, frame_B) triplets from 60/120fps videos for FlowScale training.
 
 Supports multi-rate extraction via --gaps (e.g. --gaps 1,2 extracts both 60fps triplets (f0,f1,f2)
 and 30fps large-motion triplets (f0,f2,f4) in a single fast pass with cap.grab() frame skipping).
@@ -27,6 +27,13 @@ def is_valid_triplet(f0: np.ndarray, f1: np.ndarray, f2: np.ndarray,
     return True
 
 
+def write_png(path, frame, flags):
+    ok, buf = cv2.imencode(".png", frame, flags)
+    if not ok:
+        raise OSError(f"Cannot encode {path}")
+    buf.tofile(str(path))
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--input", required=True, help="Path to 60/120fps video file or folder of videos")
@@ -43,6 +50,8 @@ def main() -> None:
     ap.add_argument("--max-per-video", type=int, default=2000, help="Max triplets to save from a single video (0 = unlimited)")
     args = ap.parse_args()
 
+    if args.stride < 1 or args.max_triplets < 1:
+        ap.error("Positive stride and triplet count required")
     gaps = sorted({int(x.strip()) for x in args.gaps.split(",") if x.strip()}) if args.gaps else [args.gap]
     gaps = [g for g in gaps if g >= 1]
     assert gaps, "At least one valid gap >= 1 is required"
@@ -112,9 +121,9 @@ def main() -> None:
                                     f2 = f2[y0:y0 + args.size, x0:x0 + args.size]
                                 tdir = out_root / f"{saved:06d}"
                                 tdir.mkdir(exist_ok=True)
-                                cv2.imwrite(str(tdir / "frame0.png"), f0, png_flags)
-                                cv2.imwrite(str(tdir / "frame1.png"), f1, png_flags)
-                                cv2.imwrite(str(tdir / "frame2.png"), f2, png_flags)
+                                write_png(tdir / "frame0.png", f0, png_flags)
+                                write_png(tdir / "frame1.png", f1, png_flags)
+                                write_png(tdir / "frame2.png", f2, png_flags)
                                 saved += 1
                                 vid_saved += 1
                                 per_gap_saved[g] += 1
@@ -145,9 +154,9 @@ def main() -> None:
                                 f2 = f2[y0:y0 + args.size, x0:x0 + args.size]
                             tdir = out_root / f"{saved:06d}"
                             tdir.mkdir(exist_ok=True)
-                            cv2.imwrite(str(tdir / "frame0.png"), f0, png_flags)
-                            cv2.imwrite(str(tdir / "frame1.png"), f1, png_flags)
-                            cv2.imwrite(str(tdir / "frame2.png"), f2, png_flags)
+                            write_png(tdir / "frame0.png", f0, png_flags)
+                            write_png(tdir / "frame1.png", f1, png_flags)
+                            write_png(tdir / "frame2.png", f2, png_flags)
                             saved += 1
                             vid_saved += 1
                             per_gap_saved[g] += 1

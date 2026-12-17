@@ -59,6 +59,8 @@ def _get_grid(h: int, w: int, device: torch.device, dtype: torch.dtype) -> tuple
 def warp(x: torch.Tensor, flow: torch.Tensor, onnx_safe: bool = False) -> torch.Tensor:
     """Fast native grid_sample during training; GatherElements for DirectML-safe ONNX export."""
     b, c, h, w = x.shape
+    # Keep pixel centers in FP32 even under autocast at 864p and above.
+    flow = flow.float()
     gx, gy = _get_grid(h, w, x.device, flow.dtype)
 
     if not onnx_safe:
@@ -195,8 +197,10 @@ class FlowMaskLite(nn.Module):
         w_b = warp(cur, f10, self.onnx_export)
         t_map = t.view(b, 1, 1, 1).expand(b, 1, h, w)
         ref = self.refine(torch.cat([w_a, w_b, f01, f10, torch.sigmoid(mask_logit), t_map], dim=1))
-        mask = torch.sigmoid(mask_logit + ref[:, 0:1])
-        out = torch.clamp(w_a * mask + w_b * (1.0 - mask), 0.0, 1.0)
+        logit = mask_logit + ref[:, 0:1]
+        out = torch.where(logit >= 0.0, w_a, w_b)
+        if return_aux == "visibility":
+            return out, f01, f10, w_a, w_b, logit
         if return_aux:
             return out, f01, f10
         return out
@@ -260,7 +264,7 @@ def flow_upsample_ratio(p: torch.Tensor, target_hw: tuple[int, int]) -> torch.Te
     """Upsample prior [f01, f10, mask] to target_hw and scale flow by exact dst/src ratio."""
     sh, sw = p.shape[2], p.shape[3]
     th, tw = target_hw
-    p_up = F.interpolate(p, size=(th, tw), mode="bilinear", align_corners=False)
+    p_up = F.interpolate(p.float(), size=(th, tw), mode="bilinear", align_corners=False)
     rx = float(tw) / float(max(1, sw))
     ry = float(th) / float(max(1, sh))
     f01 = torch.stack([p_up[:, 0] * rx, p_up[:, 1] * ry], dim=1)
@@ -414,8 +418,10 @@ class FlowCorrLite(nn.Module):
         w_b = warp(cur, f10, self.onnx_export)
         t_map = t.view(b, 1, 1, 1).expand(b, 1, h, w)
         ref = self.refine(torch.cat([w_a, w_b, f01, f10, torch.sigmoid(mask_logit), t_map], dim=1))
-        mask = torch.sigmoid(mask_logit + ref[:, 0:1])
-        out = torch.clamp(w_a * mask + w_b * (1.0 - mask), 0.0, 1.0)
+        logit = mask_logit + ref[:, 0:1]
+        out = torch.where(logit >= 0.0, w_a, w_b)
+        if return_aux == "visibility":
+            return out, f01, f10, w_a, w_b, logit
         if return_aux:
             return out, f01, f10
         return out
@@ -433,7 +439,7 @@ class FlowCorrSynth(FlowCorrLite):
     Uses cascading 2x2 avg_pool2d RGB pyramid and warped local_corr matching neural_flow.hlsl 1:1.
     """
 
-    def __init__(self, base_ch: int = 16, scales: int = 6, b2_mid: int = 16, b32_in_ch: int = 46):
+    def __init__(self, base_ch: int = 16, scales: int = 6, b2_mid: int = 8, b32_in_ch: int = 46):
         super().__init__(base_ch=base_ch, scales=scales, b2_mid=b2_mid)
         self.b32_in_ch = int(b32_in_ch if scales == 6 else 28)
         if scales == 6 and self.b32_in_ch != 28:
@@ -442,9 +448,10 @@ class FlowCorrSynth(FlowCorrLite):
         nn.init.zeros_(self.synth.net[5].weight)
         nn.init.zeros_(self.synth.net[5].bias)
 
-    def forward(self, prev: torch.Tensor, cur: torch.Tensor, t: torch.Tensor, return_aux: bool = False):
+    def forward(self, prev: torch.Tensor, cur: torch.Tensor, t: torch.Tensor, return_aux: bool = False, return_coarse: bool = False):
         b, _, h, w = prev.shape
         # Cascading 2x2 avg_pool2d RGB pyramid (matches HLSL cached RGB pyramid 1:1)
+        p32 = None
         a2 = F.avg_pool2d(prev, 2)
         b2 = F.avg_pool2d(cur, 2)
         a4 = F.avg_pool2d(a2, 2)
@@ -564,17 +571,9 @@ class FlowCorrSynth(FlowCorrLite):
         err4 = (w_a4_s - w_b4_s).abs().mean(dim=1, keepdim=True)
         occ4 = smoothstep_t(0.03, 0.14, err4)
         syn4 = self.synth(torch.cat([w_a4_s, w_b4_s, w_fa4_s, w_fb4_s, torch.sigmoid(mask_s4), occ4], dim=1))
-        syn2 = F.interpolate(syn4, size=a2.shape[-2:], mode="bilinear", align_corners=False)
-
-        w_a2 = warp(a2, f01_2, self.onnx_export)
-        w_b2 = warp(b2, f10_2, self.onnx_export)
-        err2 = (w_a2 - w_b2).abs().mean(dim=1, keepdim=True)
-        occ2 = smoothstep_t(0.03, 0.14, err2)
-        fail_fade2 = 1.0 - smoothstep_t(0.22, 0.42, err2)
-        syn_logit2 = mask_2 + syn2[:, 0:1]
-        syn_mask2 = torch.sigmoid(syn_logit2)
-        syn_res2 = 0.25 * torch.tanh(syn2[:, 1:4]) * occ2 * fail_fade2
-
+        # Binary layout keeps four head outputs. Runtime consumes the visibility logit only.
+        syn_logit2 = mask_2 + F.interpolate(syn4[:, :1].float(), size=a2.shape[-2:],
+                                            mode="bilinear", align_corners=False)
         rx_f = float(w) / float(max(1, a2.shape[3]))
         ry_f = float(h) / float(max(1, a2.shape[2]))
         f01_up = F.interpolate(f01_2, size=(h, w), mode="bilinear", align_corners=False)
@@ -585,12 +584,18 @@ class FlowCorrSynth(FlowCorrLite):
         w_b = warp(cur, f10, self.onnx_export)
 
         mask_logit = F.interpolate(syn_logit2, size=(h, w), mode="bilinear", align_corners=False)
-        mask_syn = F.interpolate(syn_mask2, size=(h, w), mode="bilinear", align_corners=False)
-        res_syn = F.interpolate(syn_res2, size=(h, w), mode="bilinear", align_corners=False)
-
-        # Straight-through hard visibility selection during training? Keep soft in eval/export,
-        # and return raw w_a, w_b, mask_logit for visibility BCE + hard-warp loss.
-        out = torch.clamp(w_a * mask_syn + w_b * (1.0 - mask_syn) + res_syn, 0.0, 1.0)
+        # Warp validity at midpoint, using pixel centers (same rule as HLSL).
+        with torch.no_grad():
+            gx, gy = _get_grid(h, w, prev.device, torch.float32)
+            def inside(field):
+                x,y = gx+field[:,0], gy+field[:,1]
+                return ((x>=0.0)&(x<=w-1)&(y>=0.0)&(y<=h-1)).unsqueeze(1)
+            va,vb = inside(f01), inside(f10)
+            choose_a = torch.where(va!=vb, va, mask_logit>=0.0)
+        out = torch.where(choose_a, w_a, w_b)
+        out = torch.where(va|vb, out, cur)
+        if return_coarse:
+            return out, f01, f10, w_a, w_b, mask_logit, p32
         if return_aux:
             return out, f01, f10, w_a, w_b, mask_logit
         return out
@@ -599,30 +604,41 @@ class FlowCorrSynth(FlowCorrLite):
 def build_or_open_ssd_cache(all_dirs: list[Path], cache_dir: Path) -> tuple[Path, tuple[int, ...]]:
     bin_path = cache_dir / "_cache_uint8.bin"
     meta_path = cache_dir / "_cache_meta.json"
-    sig_first = str(all_dirs[0].relative_to(cache_dir)) if all_dirs else ""
-    sig_last = str(all_dirs[-1].relative_to(cache_dir)) if all_dirs else ""
-    if bin_path.exists() and meta_path.exists():
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        if (
-            meta.get("count") == len(all_dirs)
-            and meta.get("first") == sig_first
-            and meta.get("last") == sig_last
-        ):
-            return bin_path, tuple(meta["shape"])
-
+    # Include every PNG's identity and size, not only the first/last directory.
+    import hashlib
+    digest = hashlib.sha256()
+    for folder in all_dirs:
+        for name in ("frame0.png", "frame1.png", "frame2.png"):
+            f = folder / name
+            st = f.stat()
+            digest.update(repr((f.relative_to(cache_dir).as_posix(), st.st_size, st.st_mtime_ns)).encode())
+    signature = digest.hexdigest()
     sample = cv2.imdecode(np.fromfile(str(all_dirs[0] / "frame0.png"), dtype=np.uint8), cv2.IMREAD_COLOR)
+    if sample is None:
+        raise ValueError(f"Bad sample in {all_dirs[0]}")
     h, w, c = sample.shape
     shape = (len(all_dirs), 3, h, w, c)
+    if bin_path.exists() and meta_path.exists():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if (meta.get("signature") == signature and meta.get("shape") == list(shape)
+                    and bin_path.stat().st_size == math.prod(shape)):
+                return bin_path, shape
+        except ValueError:
+            pass
+    meta_path.unlink(missing_ok=True)
     gb = (np.prod(shape) / (1024 ** 3))
     print(f"Building SSD uint8 memmap cache ({len(all_dirs)} triplets, {gb:.2f} GB) -> {bin_path}", flush=True)
     mm = np.memmap(bin_path, dtype=np.uint8, mode="w+", shape=shape)
     for i, d in enumerate(tqdm(all_dirs, desc="Caching triplets", unit="clip", dynamic_ncols=True)):
         for j, name in enumerate(("frame0.png", "frame1.png", "frame2.png")):
             img = cv2.imdecode(np.fromfile(str(d / name), dtype=np.uint8), cv2.IMREAD_COLOR)
+            if img is None or img.shape != (h,w,c):
+                raise ValueError(f"Corrupt PNG or mixed resolutions: {d / name}")
             mm[i, j] = img
     mm.flush()
     del mm
-    meta_path.write_text(json.dumps({"count": len(all_dirs), "shape": list(shape), "first": sig_first, "last": sig_last}), encoding="utf-8")
+    meta_path.write_text(json.dumps({"count": len(all_dirs), "shape": list(shape), "signature": signature}), encoding="utf-8")
     return bin_path, shape
 
 
@@ -739,9 +755,11 @@ def visibility_warp_loss(
         conf = ((ea - eb).abs() > 0.015).float()
     bce = F.binary_cross_entropy_with_logits(mask_logit.float(), target_a, reduction="none")
     vis_loss = (bce * conf).sum() / conf.sum().clamp(min=1.0)
-    hard_pred = torch.where(mask_logit >= 0.0, w_a, w_b)
-    hard_l1 = torch.sqrt((hard_pred - gt).pow(2) + 1e-6).mean()
-    return 0.08 * vis_loss + 0.15 * hard_l1
+    # The main reconstruction already trains the selected endpoint. Give
+    # both fields a weak signal where the two reprojections agree.
+    agree = ((w_a.detach() - w_b.detach()).abs().mean(1,keepdim=True) < 0.06).float()
+    auxiliary = (agree * ((w_a - gt).abs() + (w_b - gt).abs())).mean()
+    return 0.08 * vis_loss + 0.05 * auxiliary
 
 
 def charbonnier_edge_loss(pred: torch.Tensor, gt: torch.Tensor) -> torch.Tensor:
@@ -800,8 +818,8 @@ def main() -> None:
     ap.add_argument("--lr", type=float, default=0.0, help="Learning rate (0 = auto from batch size)")
     ap.add_argument("--crop", type=int, default=0)
     ap.add_argument("--base-ch", type=int, default=16)
-    ap.add_argument("--b2-mid", type=int, default=16)
-    ap.add_argument("--arch", choices=["synth", "corr", "lite"], default="synth", help="synth = FlowCorrSynth (FSNW v5), corr = FlowCorrLite (v4), lite = FlowMaskLite (v3)")
+    ap.add_argument("--b2-mid", type=int, default=8)
+    ap.add_argument("--arch", choices=["synth", "corr", "lite"], default="synth", help="synth = FlowCorrSynth (FSNW v6), corr = FlowCorrLite (v4), lite = FlowMaskLite (v3)")
     ap.add_argument("--scales", type=int, choices=[3, 4, 5, 6], default=6)
     ap.add_argument("--workers", type=int, default=-1, help="DataLoader workers (-1 = auto)")
     ap.add_argument("--cache-ssd", action="store_true", help="Pack PNGs once into a fast uint8 SSD memmap")
@@ -809,11 +827,14 @@ def main() -> None:
     ap.add_argument("--export-h", type=int, default=360)
     ap.add_argument("--export-w", type=int, default=640)
     ap.add_argument("--opset", type=int, default=16)
+    ap.add_argument("--export-onnx", action="store_true", help="Export ONNX after training (optional)")
     ap.add_argument("--export-only", action="store_true")
     ap.add_argument("--init-ckpt", type=Path, default=None, help="Load weights from existing .pt checkpoint for fine-tuning")
     ap.add_argument("--ckpt", type=Path, default=None)
     ap.add_argument("--onnx", type=Path, default=None)
     args = ap.parse_args()
+    if args.bs < 1 or args.epochs < 1:
+        ap.error("Positive --bs and --epochs required")
     cv2.setNumThreads(1)
 
     if args.export_only:
@@ -858,6 +879,8 @@ def main() -> None:
         args.b2_mid = target_b2_mid
 
         pruned_note = ""
+        if target_b2_mid > ckpt_b2_mid:
+            ap.error("Increasing b2 width requires a new model")
         if target_b2_mid < ckpt_b2_mid:
             # L1-importance channel pruning for b2 (keeps top target_b2_mid channels out of ckpt_b2_mid)
             w0 = sd["b2.net.0.weight"]
@@ -964,8 +987,8 @@ def main() -> None:
                     pred, _, _, w_a, w_b, mask_logit = model(prev, cur, t, return_aux=True)
                     loss = charbonnier_edge_loss(pred, gt) + visibility_warp_loss(w_a, w_b, mask_logit, gt)
                 else:
-                    pred = model(prev, cur, t)
-                    loss = charbonnier_edge_loss(pred, gt)
+                    pred, _, _, wa, wb, logit = model(prev, cur, t, return_aux="visibility")
+                    loss = charbonnier_edge_loss(pred, gt) + visibility_warp_loss(wa, wb, logit, gt)
             scaler.scale(loss).backward()
             scaler.step(opt)
             scaler.update()
@@ -982,14 +1005,14 @@ def main() -> None:
                 prev, cur, t, gt = to_device_batch(batch, dev)
                 with torch.amp.autocast("cuda", enabled=(dev.type == "cuda")):
                     pred = model(prev, cur, t)
-                val_totals.add_(torch.stack((F.l1_loss(pred, gt), F.mse_loss(pred, gt))))
+                val_totals.add_(torch.stack((F.l1_loss(pred, gt), F.mse_loss(pred, gt))) * gt.size(0))
                 if preview_batch is None:
-                    preview_batch = (prev, pred, gt, cur)
+                    preview_batch = tuple(x[:1].clone() for x in (prev, pred, gt, cur))
 
         tr_avg = tr_loss.item() / len(train_dl)
         val_l1, val_mse = val_totals.tolist()
-        val_avg = val_l1 / max(1, len(val_dl))
-        mse_avg = max(1e-10, val_mse / max(1, len(val_dl)))
+        val_avg = val_l1 / max(1, len(val_idx))
+        mse_avg = max(1e-10, val_mse / max(1, len(val_idx)))
         psnr = 10.0 * math.log10(1.0 / mse_avg)
         dt = time.perf_counter() - t0
         is_best = val_avg < best_val
@@ -1011,7 +1034,8 @@ def main() -> None:
 
     ckpt = torch.load(args.out / "best.pt", map_location="cpu", weights_only=True)
     model.load_state_dict(ckpt["state"])
-    export_onnx(model, args.out / "neural_fg.onnx", args.export_h, args.export_w, args.opset)
+    if args.export_onnx:
+        export_onnx(model, args.out / "neural_fg.onnx", args.export_h, args.export_w, args.opset)
 
 
 if __name__ == "__main__":

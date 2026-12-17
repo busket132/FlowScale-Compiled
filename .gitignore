@@ -32,3 +32,6 @@ Model_training/cookies.txt
 Model_training/*.bin
 Model_training/*.jpg
 Model_training/*.png
+Model_training/dataset_*/
+Model_training/*.bgr
+Model_training/*.tmp

@@ -77,7 +77,7 @@ bool ProfileStore::Save() const {
     file << data;
     file.close();
     if (file) {
-        if (MoveFileExW(temporary.c_str(), target.c_str(),
+        if (MoveFileExW(temporary.wstring().c_str(), target.wstring().c_str(),
                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
         LOGE("Cannot replace profiles.json (Win32 error %lu)",
              static_cast<unsigned long>(GetLastError()));

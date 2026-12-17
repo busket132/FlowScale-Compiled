@@ -1,10 +1,5 @@
-// v29 Split-Shader FlowCorrSynth (cs_5_0):
-// - Shared cached RGB pyramid (mode 15): 4x4 box to w2 + exact 2x2 avg_pool for w4..w32 (1:1 with PyTorch)
-// - Wide b32 search (dil=1,2,4,8 -> 46ch / 12 slices) for 300-500 px flicks
-// - Exact dstSize/srcSize ratio scaling (fixes 70% Flow Scale vertical drift)
-// - Single-group mainDwPw for outCh <= 16 (2x-4x fewer sTile/DWConv passes on b4/b2/synth)
-// - Temporal center 256x256 reticle detector (mainReticle)
-
+// v31: FSNW binary layout retained. Zero-padded convolutions, clamped
+// correlations and an unnormalized visibility logit for hard source selection.
 Texture2D<float4> prevTex        : register(t0);
 Texture2D<float4> curTex         : register(t1);
 Texture2DArray<float4> srcArr    : register(t2);
@@ -17,7 +12,7 @@ SamplerState samLinear           : register(s1);
 
 RWTexture2DArray<float4> dstArr  : register(u0);
 RWTexture2D<float4> dstFlow      : register(u1);
-RWTexture2D<float4> dstMask      : register(u2);
+RWTexture2D<float>  dstMask      : register(u2);
 
 cbuffer NeuralCb : register(b0)
 {
@@ -28,7 +23,7 @@ cbuffer NeuralCb : register(b0)
     uint  mode;
     uint  inCh;
     uint  outCh;
-    uint  act;        // 0:linear, 1:leaky0.1, 2:leaky0.1+tileSkip, 3:linear+tileSkip
+    uint  act;        // 0:linear, 1:leaky0.1
     uint  wOff;
     uint  bOff;
     uint  wOff2;
@@ -39,7 +34,13 @@ cbuffer NeuralCb : register(b0)
 };
 
 groupshared min16float4 sTile[100]; // Used ONLY by mainConv3x3, mainDwPw, mainEnc1Norm
-groupshared uint sAnyOcc;
+// Feature arrays are larger than the current level. A physical texture
+// boundary check alone would leak stale activations across the active ROI.
+float4 ReadConv(Texture2DArray<float4> arr, int2 p, int2 maxP, uint slice)
+{
+    if (any(p < 0) || any(p > maxP)) return 0.0;
+    return arr.Load(int4(p, slice, 0));
+}
 
 float4 ReadCh4(Texture2DArray<float4> arr, int2 p, int2 maxP, uint slice)
 {
@@ -62,7 +63,7 @@ float2 ScaleSrcUv(float2 uv)
 }
 
 // ============================================================================
-// 1) mainConv3x3 (mode 1): 3x3 Conv + groupshared 10x10 sTile + tile early-out
+// 1) mainConv3x3 (mode 1): 3x3 Conv + groupshared 10x10 sTile
 // ============================================================================
 [numthreads(8, 8, 1)]
 void mainConv3x3(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
@@ -74,40 +75,6 @@ void mainConv3x3(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, ui
     const int2 tileOrigin = int2(gid.xy) * 8 - 1;
     const int2 srcMaxP = int2(srcSize) - 1;
 
-    if (act == 2 || act == 3)
-    {
-        if (gidx == 0) sAnyOcc = 0;
-        GroupMemoryBarrierWithGroupSync();
-        uint localOcc = 0;
-        [unroll] for (uint idx = gidx; idx < 100; idx += 64)
-        {
-            int2 tp = tileOrigin + int2(idx % 10, idx / 10);
-            if (act == 3)
-            {
-                if (ReadCh4(srcArr, tp, srcMaxP, 7).x > 0.5) localOcc = 1;
-            }
-            else if (inCh == 24)
-            {
-                if (ReadCh4(srcArr, tp, srcMaxP, 5).w > 0.001) localOcc = 1;
-            }
-            else
-            {
-                if (ReadCh4(srcArr, tp, srcMaxP, 4).z > 0.5) localOcc = 1;
-            }
-        }
-        if (localOcc != 0) InterlockedOr(sAnyOcc, 1);
-        GroupMemoryBarrierWithGroupSync();
-        if (sAnyOcc == 0)
-        {
-            if (dt.x < dstSize.x && dt.y < dstSize.y)
-            {
-                if (os < outSlices) dstArr[uint3(dt.xy, os)] = float4(0.0, 0.0, 0.0, 0.0);
-                if (act == 2 && os == 0) dstArr[uint3(dt.xy, 7)] = float4(0.0, 0.0, 0.0, 0.0);
-            }
-            return;
-        }
-    }
-
     min16float4 acc = (os < outSlices) ? min16float4(weights[bOff + os]) : min16float4(0, 0, 0, 0);
 
     for (uint is = 0; is < inSlices; ++is)
@@ -115,13 +82,13 @@ void mainConv3x3(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, ui
         if (gidx < 64)
         {
             int2 lp = int2(gidx % 10, gidx / 10);
-            sTile[gidx] = min16float4(ReadCh4(srcArr, tileOrigin + lp, srcMaxP, is));
+            sTile[gidx] = min16float4(ReadConv(srcArr, tileOrigin + lp, srcMaxP, is));
         }
         if (gidx < 36)
         {
             uint idx2 = gidx + 64;
             int2 lp2 = int2(idx2 % 10, idx2 / 10);
-            sTile[idx2] = min16float4(ReadCh4(srcArr, tileOrigin + lp2, srcMaxP, is));
+            sTile[idx2] = min16float4(ReadConv(srcArr, tileOrigin + lp2, srcMaxP, is));
         }
         GroupMemoryBarrierWithGroupSync();
 
@@ -147,9 +114,8 @@ void mainConv3x3(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, ui
 
     if (dt.x < dstSize.x && dt.y < dstSize.y && os < outSlices)
     {
-        if (act == 1 || act == 2) acc = max(acc, acc * min16float(0.1));
+        if (act == 1) acc = max(acc, acc * min16float(0.1));
         dstArr[uint3(dt.xy, os)] = float4(acc);
-        if (act == 2 && os == 0) dstArr[uint3(dt.xy, 7)] = float4(1.0, 0.0, 0.0, 0.0);
     }
 }
 
@@ -164,41 +130,6 @@ void mainDwPw(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3
     const uint outSlices = (outCh + 3) / 4;
     const uint inSlices = (inCh + 3) / 4;
     const int dil = max(1, int(dilation));
-
-    if (act == 2)
-    {
-        if (gidx == 0) sAnyOcc = 0;
-        GroupMemoryBarrierWithGroupSync();
-        const int2 tileOrigin0 = int2(gid.xy) * 8 - dil;
-        uint localAct = 0;
-        [unroll] for (uint idx = gidx; idx < 100; idx += 64)
-        {
-            int2 tp = tileOrigin0 + int2(idx % 10, idx / 10) * dil;
-            if (ReadCh4(srcArr, tp, maxP, 7).x > 0.5) localAct = 1;
-        }
-        if (localAct != 0) InterlockedOr(sAnyOcc, 1);
-        GroupMemoryBarrierWithGroupSync();
-        if (sAnyOcc == 0)
-        {
-            if (dt.x < dstSize.x && dt.y < dstSize.y)
-            {
-                if (outCh <= 16)
-                {
-                    [unroll] for (uint s = 0; s < 4; ++s)
-                    {
-                        if (s < outSlices) dstArr[uint3(dt.xy, s)] = float4(0.0, 0.0, 0.0, 0.0);
-                    }
-                    dstArr[uint3(dt.xy, 7)] = float4(0.0, 0.0, 0.0, 0.0);
-                }
-                else if (gid.z < outSlices)
-                {
-                    dstArr[uint3(dt.xy, gid.z)] = float4(0.0, 0.0, 0.0, 0.0);
-                    if (gid.z == 0) dstArr[uint3(dt.xy, 7)] = float4(0.0, 0.0, 0.0, 0.0);
-                }
-            }
-            return;
-        }
-    }
 
     if (outCh <= 16)
     {
@@ -215,13 +146,13 @@ void mainDwPw(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3
                 if (gidx < 64)
                 {
                     int2 lp = int2(gidx % 10, gidx / 10);
-                    sTile[gidx] = min16float4(ReadCh4(srcArr, tileOrigin + lp, maxP, is));
+                    sTile[gidx] = min16float4(ReadConv(srcArr, tileOrigin + lp, maxP, is));
                 }
                 if (gidx < 36)
                 {
                     uint idx2 = gidx + 64;
                     int2 lp2 = int2(idx2 % 10, idx2 / 10);
-                    sTile[idx2] = min16float4(ReadCh4(srcArr, tileOrigin + lp2, maxP, is));
+                    sTile[idx2] = min16float4(ReadConv(srcArr, tileOrigin + lp2, maxP, is));
                 }
                 GroupMemoryBarrierWithGroupSync();
 
@@ -266,7 +197,7 @@ void mainDwPw(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3
                     [unroll] for (int kx = -1; kx <= 1; ++kx)
                     {
                         const uint kIdx = uint((ky + 1) * 3 + (kx + 1));
-                        min16float4 v = min16float4(ReadCh4(srcArr, p + int2(kx, ky) * dil, maxP, is));
+                        min16float4 v = min16float4(ReadConv(srcArr, p + int2(kx, ky) * dil, maxP, is));
                         dw += v * min16float4(weights[dwBase + kIdx]);
                     }
                 }
@@ -291,29 +222,17 @@ void mainDwPw(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3
 
         if (dt.x < dstSize.x && dt.y < dstSize.y)
         {
-            if (act == 2 && srcArr.Load(int4(p, 7, 0)).x < 0.5)
+            if (act == 1)
             {
-                if (0 < outSlices) dstArr[uint3(dt.xy, 0)] = float4(0.0, 0.0, 0.0, 0.0);
-                if (1 < outSlices) dstArr[uint3(dt.xy, 1)] = float4(0.0, 0.0, 0.0, 0.0);
-                if (2 < outSlices) dstArr[uint3(dt.xy, 2)] = float4(0.0, 0.0, 0.0, 0.0);
-                if (3 < outSlices) dstArr[uint3(dt.xy, 3)] = float4(0.0, 0.0, 0.0, 0.0);
-                dstArr[uint3(dt.xy, 7)] = float4(0.0, 0.0, 0.0, 0.0);
+                acc0 = max(acc0, acc0 * min16float(0.1));
+                acc1 = max(acc1, acc1 * min16float(0.1));
+                acc2 = max(acc2, acc2 * min16float(0.1));
+                acc3 = max(acc3, acc3 * min16float(0.1));
             }
-            else
-            {
-                if (act == 1 || act == 2)
-                {
-                    acc0 = max(acc0, acc0 * min16float(0.1));
-                    acc1 = max(acc1, acc1 * min16float(0.1));
-                    acc2 = max(acc2, acc2 * min16float(0.1));
-                    acc3 = max(acc3, acc3 * min16float(0.1));
-                }
-                if (0 < outSlices) dstArr[uint3(dt.xy, 0)] = float4(acc0);
-                if (1 < outSlices) dstArr[uint3(dt.xy, 1)] = float4(acc1);
-                if (2 < outSlices) dstArr[uint3(dt.xy, 2)] = float4(acc2);
-                if (3 < outSlices) dstArr[uint3(dt.xy, 3)] = float4(acc3);
-                if (act == 2) dstArr[uint3(dt.xy, 7)] = float4(1.0, 0.0, 0.0, 0.0);
-            }
+            if (0 < outSlices) dstArr[uint3(dt.xy, 0)] = float4(acc0);
+            if (1 < outSlices) dstArr[uint3(dt.xy, 1)] = float4(acc1);
+            if (2 < outSlices) dstArr[uint3(dt.xy, 2)] = float4(acc2);
+            if (3 < outSlices) dstArr[uint3(dt.xy, 3)] = float4(acc3);
         }
         return;
     }
@@ -331,13 +250,13 @@ void mainDwPw(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3
             if (gidx < 64)
             {
                 int2 lp = int2(gidx % 10, gidx / 10);
-                sTile[gidx] = min16float4(ReadCh4(srcArr, tileOrigin + lp, maxP, is));
+                sTile[gidx] = min16float4(ReadConv(srcArr, tileOrigin + lp, maxP, is));
             }
             if (gidx < 36)
             {
                 uint idx2 = gidx + 64;
                 int2 lp2 = int2(idx2 % 10, idx2 / 10);
-                sTile[idx2] = min16float4(ReadCh4(srcArr, tileOrigin + lp2, maxP, is));
+                sTile[idx2] = min16float4(ReadConv(srcArr, tileOrigin + lp2, maxP, is));
             }
             GroupMemoryBarrierWithGroupSync();
 
@@ -370,7 +289,7 @@ void mainDwPw(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3
                 [unroll] for (int kx = -1; kx <= 1; ++kx)
                 {
                     const uint kIdx = uint((ky + 1) * 3 + (kx + 1));
-                    min16float4 v = min16float4(ReadCh4(srcArr, p + int2(kx, ky) * dil, maxP, is));
+                    min16float4 v = min16float4(ReadConv(srcArr, p + int2(kx, ky) * dil, maxP, is));
                     dw += v * min16float4(weights[dwBase + kIdx]);
                 }
             }
@@ -383,17 +302,8 @@ void mainDwPw(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3
 
     if (dt.x < dstSize.x && dt.y < dstSize.y && os < outSlices)
     {
-        if (act == 2 && srcArr.Load(int4(p, 7, 0)).x < 0.5)
-        {
-            dstArr[uint3(dt.xy, os)] = float4(0.0, 0.0, 0.0, 0.0);
-            if (os == 0) dstArr[uint3(dt.xy, 7)] = float4(0.0, 0.0, 0.0, 0.0);
-        }
-        else
-        {
-            if (act == 1 || act == 2) acc = max(acc, acc * min16float(0.1));
-            dstArr[uint3(dt.xy, os)] = float4(acc);
-            if (act == 2 && os == 0) dstArr[uint3(dt.xy, 7)] = float4(1.0, 0.0, 0.0, 0.0);
-        }
+        if (act == 1) acc = max(acc, acc * min16float(0.1));
+        dstArr[uint3(dt.xy, os)] = float4(acc);
     }
 }
 
@@ -412,7 +322,8 @@ void mainEnc0(uint3 dt : SV_DispatchThreadID)
     {
         [unroll] for (int kx = -1; kx <= 1; ++kx)
         {
-            int2 sp = clamp(p + int2(kx, ky), int2(0, 0), maxP);
+            int2 sp = p + int2(kx, ky);
+            if (any(sp < 0) || any(sp > maxP)) continue;
             float3 rgb = prevTex.Load(int3(sp, 0)).rgb;
             min16float4 v = min16float4(rgb, 0.0);
             const uint kIdx = uint((ky + 1) * 3 + (kx + 1));
@@ -448,13 +359,13 @@ void mainEnc1Norm(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, u
         if (gidx < 64)
         {
             int2 lp = int2(gidx % 10, gidx / 10);
-            sTile[gidx] = min16float4(ReadCh4(srcArr, tileOrigin + lp, srcMaxP, is));
+            sTile[gidx] = min16float4(ReadConv(srcArr, tileOrigin + lp, srcMaxP, is));
         }
         if (gidx < 36)
         {
             uint idx2 = gidx + 64;
             int2 lp2 = int2(idx2 % 10, idx2 / 10);
-            sTile[idx2] = min16float4(ReadCh4(srcArr, tileOrigin + lp2, srcMaxP, is));
+            sTile[idx2] = min16float4(ReadConv(srcArr, tileOrigin + lp2, srcMaxP, is));
         }
         GroupMemoryBarrierWithGroupSync();
 
@@ -651,7 +562,7 @@ void mainSynth(uint3 dt : SV_DispatchThreadID)
         return;
     }
 
-    // mode 13: pack_synth (t0/t1 = cached RGB level w2, dstSize = w2 x h2)
+    // mode 13: pack only motion and the trained logit.
     float2 puv = ScaleUv(uv, priorSize);
     float4 p0 = auxArr.SampleLevel(samLinear, float3(puv, 0.0), 0);
     float4 p1 = auxArr.SampleLevel(samLinear, float3(puv, 1.0), 0);
@@ -660,21 +571,8 @@ void mainSynth(uint3 dt : SV_DispatchThreadID)
     float2 fullScale = float2(fullSize) / float2(max(uint2(1, 1), priorSize));
     float2 f01Full = p0.xy * fullScale * (2.0 * tParam);
     float2 f10Full = p0.zw * fullScale * (2.0 * (1.0 - tParam));
-    float mask = 1.0 / (1.0 + exp(-(p1.x + syn.x)));
-
-    float2 w2Scale = float2(dstSize) / float2(max(uint2(1, 1), priorSize));
-    float2 uvA = clamp(uv + p0.xy * w2Scale * (2.0 * tParam) * dstTexel, 0.5 * dstTexel, 1.0 - 0.5 * dstTexel);
-    float2 uvB = clamp(uv + p0.zw * w2Scale * (2.0 * (1.0 - tParam)) * dstTexel, 0.5 * dstTexel, 1.0 - 0.5 * dstTexel);
-    float3 wa = prevTex.SampleLevel(samLinear, uvA, 0).rgb;
-    float3 wb = curTex.SampleLevel(samLinear, uvB, 0).rgb;
-    float err = dot(abs(wa - wb), float3(0.3333, 0.3333, 0.3333));
-    float occ = smoothstep(0.03, 0.14, err);
-    float failFade = 1.0 - smoothstep(0.22, 0.42, err);
-    float resScale = (act == 1) ? 0.25 : 0.14;
-    float3 res = resScale * tanh(syn.yzw) * occ * failFade;
-
     dstFlow[dt.xy] = float4(f01Full, f10Full);
-    dstMask[dt.xy] = float4(mask, res);
+    dstMask[dt.xy] = p1.x + syn.x;
 }
 
 // ============================================================================
@@ -694,7 +592,32 @@ void main(uint3 dt : SV_DispatchThreadID)
         // tParam >= 0.5 -> exact 2x2 avg_pool from srcSize t0 to dstSize.
         if (tParam < 0.5)
         {
-            float3 acc = 0.0;
+            // For footprints spanning at most four source pixels per axis,
+        // pair adjacent box weights into one linear sample. At 1440p/60%
+        // this takes 4 filtered reads instead of 16. Compute bounds from
+        // integer products to keep adjacent intervals on the same edge.
+        const uint2 first = (dt.xy * fullSize) / dstSize;
+        const uint2 last = ((dt.xy + 1u) * fullSize - 1u) / dstSize;
+        [branch] if (all(last - first < 4u))
+        {
+            float2 start = float2((dt.xy * fullSize) % dstSize) * dstTexel;
+            float2 span = float2(fullSize) * dstTexel;
+            float2 endPos = span + start;
+            float2 w0 = saturate(endPos) - start;
+            float2 w1 = saturate(endPos - 1.0);
+            float2 w2 = saturate(endPos - 2.0);
+            float2 w3 = saturate(endPos - 3.0);
+            float2 pos0 = (float2(first) + 0.5 + w1 / max(w0 + w1, 1e-6)) / float2(fullSize);
+            float2 pos1 = (float2(first) + 2.5 + w3 / max(w2 + w3, 1e-6)) / float2(fullSize);
+            float2 frac1 = (w2 + w3) / span;
+            float3 row0 = lerp(prevTex.SampleLevel(samLinear, pos0, 0).rgb,
+                               prevTex.SampleLevel(samLinear, float2(pos1.x,pos0.y), 0).rgb, frac1.x);
+            float3 row1 = lerp(prevTex.SampleLevel(samLinear, float2(pos0.x,pos1.y), 0).rgb,
+                               prevTex.SampleLevel(samLinear, pos1, 0).rgb, frac1.x);
+            dstFlow[dt.xy] = float4(lerp(row0, row1, frac1.y), 1.0);
+            return;
+        }
+        float3 acc = 0.0;
             [unroll] for (int iy = 0; iy < 4; ++iy)
             {
                 float oy = (float(iy) - 1.5) * 0.25 * dstTexel.y;
@@ -756,11 +679,11 @@ void main(uint3 dt : SV_DispatchThreadID)
 
         const float minContrast = lerp(0.055, 0.025, chromaBoost);
         const float hit = smoothstep(minContrast, minContrast + 0.07, hpMag)
-                        * smoothstep(hpMag * 0.65, hpMag * 0.20, hpDiff);
+                        * (1.0 - smoothstep(0.20 * hpMag, max(0.65 * hpMag, 1e-5), hpDiff));
 
         const float prevConf = reticleHistTex.Load(int3(p, 0));
         const float nextConf = saturate(prevConf * 0.78 + hit * 0.36);
-        dstFlow[dt.xy] = float4(nextConf, 0.0, 0.0, 0.0);
+        dstMask[dt.xy] = nextConf;
         return;
     }
 
@@ -777,14 +700,11 @@ void main(uint3 dt : SV_DispatchThreadID)
         float mask = p1.x;
         float3 wa = prevTex.SampleLevel(samLinear, clamp(uv + f01 * dstTexel, 0.5 * dstTexel, 1.0 - 0.5 * dstTexel), 0).rgb;
         float3 wb = curTex.SampleLevel(samLinear, clamp(uv + f10 * dstTexel, 0.5 * dstTexel, 1.0 - 0.5 * dstTexel), 0).rgb;
-        float diff = dot(abs(a - b), float3(0.3333, 0.3333, 0.3333));
-        float flowMag = abs(f01.x) + abs(f01.y) + abs(f10.x) + abs(f10.y);
-        float active = (diff > 0.003 || flowMag > 0.05) ? 1.0 : 0.0;
         dstArr[uint3(dt.xy, 0)] = float4(a, b.r);
         dstArr[uint3(dt.xy, 1)] = float4(b.gb, wa.rg);
         dstArr[uint3(dt.xy, 2)] = float4(wa.b, wb);
         dstArr[uint3(dt.xy, 3)] = float4(f01, f10);
-        dstArr[uint3(dt.xy, 4)] = float4(mask, tParam, active, 0.0);
+        dstArr[uint3(dt.xy, 4)] = float4(mask, tParam, 0.0, 0.0);
         return;
     }
 
@@ -842,9 +762,9 @@ void main(uint3 dt : SV_DispatchThreadID)
         float2 flowScale = float2(fullSize) / float2(max(uint2(1, 1), priorSize));
         float2 f01 = p0.xy * flowScale * (2.0 * tParam);
         float2 f10 = p0.zw * flowScale * (2.0 * (1.0 - tParam));
-        float mask = 1.0 / (1.0 + exp(-(p1.x + ref.x)));
+
         dstFlow[dt.xy] = float4(f01, f10);
-        dstMask[dt.xy] = float4(mask, 0.0, 0.0, 0.0);
+        dstMask[dt.xy] = p1.x + ref.x;
         return;
     }
 }

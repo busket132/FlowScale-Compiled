@@ -190,6 +190,7 @@ endif()
 
 if (TARGET FlowScale)
     install(TARGETS FlowScale RUNTIME DESTINATION .)
+    install(FILES src/neural/models/neural_hlsl_weights.bin DESTINATION models)
     install(DIRECTORY src/framegen/shaders/ DESTINATION shaders/framegen)
     install(FILES LICENSE THIRD_PARTY_NOTICES.md README.md DESTINATION .)
     install(FILES docs/BUILDING.md docs/FRAME_DIAGNOSTICS.md docs/NEURAL_ENGINE.md DESTINATION docs)

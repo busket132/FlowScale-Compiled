@@ -5,7 +5,7 @@ Uses yt-dlp + imageio-ffmpeg directly in Python (avoids Windows/PowerShell UTF-8
 and downloads video-only 60 FPS SDR MP4 streams capped to --max-sec seconds per clip,
 skipping --start-sec (or ?t=Ns in URL) so intros don't pollute the dataset.
 
-Automatically uses .\cookies.txt if present in the current directory, enables Node/Deno
+Uses optional explicit cookies. Enables Node/Deno
 JS runtimes for YouTube n-challenge solving, and skips named clips already in --out.
 
 Usage:
@@ -72,7 +72,7 @@ def main() -> None:
     ap.add_argument("--start-sec", type=int, default=10, help="Skip first N seconds to avoid intros (default: 10)")
     ap.add_argument("--max-sec", type=int, default=360, help="Max seconds to download per video (0 = full)")
     ap.add_argument("--cookies-from-browser", type=str, default=None, help="Browser name for cookies (e.g. firefox, chrome, edge)")
-    ap.add_argument("--cookies", type=Path, default=None, help="Path to Netscape cookies.txt file (auto-uses ./cookies.txt if present)")
+    ap.add_argument("--cookies", type=Path, default=None, help="Path to Netscape cookies.txt file")
     args = ap.parse_args()
 
     try:
@@ -95,12 +95,6 @@ def main() -> None:
         )
 
     cookie_file = args.cookies
-    if cookie_file is None and not args.cookies_from_browser:
-        local_cookies = Path("cookies.txt")
-        if local_cookies.exists():
-            cookie_file = local_cookies
-            print(f"Using cookies file: {cookie_file.resolve()}", flush=True)
-
     targets: list[tuple[str | None, str]] = []
     if args.file and args.file.exists():
         for line in args.file.read_text(encoding="utf-8").splitlines():
@@ -140,7 +134,6 @@ def main() -> None:
             "retries": 3,
             "quiet": False,
             "js_runtimes": {"deno": {}, "node": {}},
-            "remote_components": ["ejs:github"],
         }
         if ffmpeg_exe:
             ydl_opts["ffmpeg_location"] = ffmpeg_exe

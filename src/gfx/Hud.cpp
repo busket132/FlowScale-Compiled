@@ -112,7 +112,7 @@ void Hud::Draw(ID3D11Texture2D* target, const HudState& s) {
         swprintf_s(lines[3], L"LATENCY p50/p95 %.1f/%.1f ms  \x00B7  readyQ %.0f (aim %.0f)",
                    double(s.latencyP50), double(s.latencyP95),
                    double(s.outputQueueDepth), double(s.outputQueueTarget));
-        swprintf_s(lines[4], L"GPU flow %.1f ms  \x00B7  blend %.1f ms",
+        swprintf_s(lines[4], L"GPU flow %.1f ms  \x00B7  warp %.1f ms",
                    double(s.flowGpuMs), double(s.blendGpuMs));
     } else {
         swprintf_s(lines[0], L"SOURCE used %.0f/s  \x00B7  1%% low %.0f fps  \x00B7  frame avg/p95/p99 %.2f/%.2f/%.2f ms",
@@ -131,7 +131,7 @@ void Hud::Draw(ID3D11Texture2D* target, const HudState& s) {
                    double(s.outputQueueDepth), double(s.outputQueueTarget),
                    double(s.outputQueueCapacity), double(s.dxgiFrameLimit),
                    double(s.outputQueueDroppedFps));
-        swprintf_s(lines[6], L"GPU flow %.2f ms  \x00B7  blend %.2f ms  \x00B7  activation %.0f s",
+        swprintf_s(lines[6], L"GPU flow %.2f ms  \x00B7  warp %.2f ms  \x00B7  activation %.0f s",
                    double(s.flowGpuMs), double(s.blendGpuMs), double(s.sessionSeconds));
     }
 

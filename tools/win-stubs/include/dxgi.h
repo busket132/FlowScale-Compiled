@@ -8,6 +8,7 @@ typedef enum DXGI_FORMAT {
     DXGI_FORMAT_R32G32B32A32_FLOAT = 2,
     DXGI_FORMAT_R16G16B16A16_FLOAT = 10,
     DXGI_FORMAT_R16G16_FLOAT = 34,
+    DXGI_FORMAT_R16_FLOAT = 54,
     DXGI_FORMAT_R8_UNORM = 61,
     DXGI_FORMAT_B8G8R8A8_UNORM = 87,
     DXGI_FORMAT_R8G8B8A8_UNORM = 28,
@@ -125,6 +126,7 @@ struct IDXGIResource : IDXGIDeviceSubObject {
 };
 
 struct IDXGIDevice : IDXGIObject {
+    virtual HRESULT SetGPUThreadPriority(int) { return E_NOTIMPL; }
     // NOTE: real base signature — takes IDXGIAdapter**, not IDXGIAdapter1**.
     virtual HRESULT GetAdapter(IDXGIAdapter** pAdapter) { (void)pAdapter; return E_NOTIMPL; }
 };

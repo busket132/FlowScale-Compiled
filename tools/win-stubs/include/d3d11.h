@@ -51,13 +51,15 @@ typedef enum D3D11_COMPARISON_FUNC {
 } D3D11_COMPARISON_FUNC;
 typedef enum D3D11_SRV_DIMENSION {
     D3D11_SRV_DIMENSION_UNKNOWN = 0, D3D11_SRV_DIMENSION_BUFFER = 1,
-    D3D11_SRV_DIMENSION_TEXTURE2D = 4,
+    D3D11_SRV_DIMENSION_TEXTURE2D = 4, D3D11_SRV_DIMENSION_TEXTURE2DARRAY = 5,
 } D3D11_SRV_DIMENSION;
 typedef enum D3D11_UAV_DIMENSION {
     D3D11_UAV_DIMENSION_UNKNOWN = 0, D3D11_UAV_DIMENSION_BUFFER = 1,
-    D3D11_UAV_DIMENSION_TEXTURE2D = 4,
+    D3D11_UAV_DIMENSION_TEXTURE2D = 4, D3D11_UAV_DIMENSION_TEXTURE2DARRAY = 5,
 } D3D11_UAV_DIMENSION;
 
+constexpr UINT D3D11_RESOURCE_MISC_BUFFER_STRUCTURED = 0x40;
+struct D3D11_BOX { UINT left, top, front, right, bottom, back; };
 typedef struct D3D11_TEXTURE2D_DESC {
     UINT Width; UINT Height; UINT MipLevels; UINT ArraySize;
     DXGI_FORMAT Format; DXGI_SAMPLE_DESC SampleDesc; D3D11_USAGE Usage;
@@ -87,11 +89,14 @@ typedef struct D3D11_SUBRESOURCE_DATA {
 
 typedef struct D3D11_SHADER_RESOURCE_VIEW_DESC {
     DXGI_FORMAT Format; D3D11_SRV_DIMENSION ViewDimension;
+    struct { UINT MostDetailedMip, MipLevels, FirstArraySlice, ArraySize; } Texture2DArray;
+    struct { UINT FirstElement, NumElements; } Buffer;
     struct { UINT MostDetailedMip; UINT MipLevels; } Texture2D;
 } D3D11_SHADER_RESOURCE_VIEW_DESC;
 
 typedef struct D3D11_UNORDERED_ACCESS_VIEW_DESC {
     DXGI_FORMAT Format; D3D11_UAV_DIMENSION ViewDimension;
+    struct { UINT MipSlice, FirstArraySlice, ArraySize; } Texture2DArray;
     struct { UINT MipSlice; } Texture2D;
 } D3D11_UNORDERED_ACCESS_VIEW_DESC;
 
@@ -132,6 +137,7 @@ struct ID3D11Asynchronous : ID3D11DeviceChild {};
 struct ID3D11Query : ID3D11Asynchronous {};
 
 struct ID3D11DeviceContext : ID3D11DeviceChild {
+    virtual void CopySubresourceRegion(ID3D11Resource*, UINT, UINT, UINT, UINT, ID3D11Resource*, UINT, const D3D11_BOX*) {}
     virtual void CopyResource(ID3D11Resource* pDst, ID3D11Resource* pSrc) { (void)pDst; (void)pSrc; }
     virtual void Begin(ID3D11Asynchronous* pAsync) { (void)pAsync; }
     virtual void End(ID3D11Asynchronous* pAsync) { (void)pAsync; }

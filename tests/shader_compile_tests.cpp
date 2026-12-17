@@ -64,6 +64,10 @@ int main(int argc, char** argv) {
     for (const auto& entry : std::filesystem::directory_iterator(shaderDirectory)) {
         if (!entry.is_regular_file() || entry.path().extension() != L".hlsl") continue;
         compile(entry.path(), "main");
+        if (entry.path().filename() == L"neural_flow.hlsl") {
+            for (const char* ep : {"mainConv3x3", "mainDwPw", "mainEnc0", "mainEnc1Norm", "mainCorr", "mainSynth"})
+                compile(entry.path(), ep);
+        }
         if (entry.path().filename() == L"warp_fast.hlsl") {
             compile(entry.path(), "mainContourAB");
             compile(entry.path(), "mainLocalSurfaceAB");

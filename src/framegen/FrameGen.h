@@ -270,7 +270,7 @@ private:
     // Native HLSL neural interpolation (activated when FS_NEURAL_HLSL=1 + neural_hlsl_weights.bin)
     bool InitNeuralHlsl();
     void RebuildNeuralGridTextures();
-    bool DispatchNeuralHlsl(double t, ID3D11UnorderedAccessView* destinationUav);
+    bool DispatchNeuralHlsl(double t, ID3D11UnorderedAccessView* destinationUav, uint32_t debugView = 0);
     bool neuralHlslEnabled_ = false;
     float neuralFlowScale_ = 0.75f;
     bool neuralPerformance_ = false;
