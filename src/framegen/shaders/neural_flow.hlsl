@@ -777,8 +777,10 @@ void main(uint3 dt : SV_DispatchThreadID)
         float2 suv = ScaleSrcUv(uv);
         float4 p0 = auxArr.SampleLevel(samLinear, float3(suv, 0.0), 0);
         float4 p1 = auxArr.SampleLevel(samLinear, float3(suv, 1.0), 0);
-        float4 d0 = srcArr.Load(int4(p, 0, 0));
-        float4 d1 = srcArr.Load(int4(p, 1, 0));
+        // Only the native b2 add binds t0. Do not consume skipped b2 outputs.
+        bool bypass = prevTex.Load(int3(0,0,0)).z > .5;
+        float4 d0 = bypass ? float4(0,0,0,0) : srcArr.Load(int4(p, 0, 0));
+        float4 d1 = bypass ? float4(0,0,0,0) : srcArr.Load(int4(p, 1, 0));
         float2 ratio = float2(dstSize) / float2(max(uint2(1, 1), srcSize));
         dstArr[uint3(dt.xy, 0)] = float4(p0.xy * ratio + d0.xy, p0.zw * ratio + d0.zw);
         dstArr[uint3(dt.xy, 1)] = float4(p1.x + d1.x, 0.0, 0.0, 0.0);

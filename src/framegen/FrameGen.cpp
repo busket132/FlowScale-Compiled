@@ -1982,6 +1982,7 @@ bool FrameGen::DumpDiagnosticSegment(const std::wstring& directory,
             if (!DispatchNeuralHlsl(0.5, outUav_.Get(), view)) return false;
             saved = save(out_.Get(), files[view]) && saved;
         }
+        meta << "lean_local_requested=" << leanLocal_ << "\n";
         meta << "hud_guard=" << guardEnabled_ << " pair_conv=" << pairConvEnabled_ << "\n";
         meta << "alignment_available=" << (align_.args ? 1 : 0) << "\n";
         // Stop-only readback. The live path never maps a GPU result.
@@ -2616,14 +2617,14 @@ void FrameGen::RebuildNeuralGridTextures() {
             tex(align_.flow,neuralArrW_,neuralArrH_,DXGI_FORMAT_R16G16B16A16_FLOAT);
             tex(align_.mask,neuralArrW_,neuralArrH_,DXGI_FORMAT_R16_FLOAT);
             D3D11_BUFFER_DESC bd{};
-            bd.ByteWidth=40*3*sizeof(uint32_t);
+            bd.ByteWidth=48*3*sizeof(uint32_t);
             bd.BindFlags=D3D11_BIND_UNORDERED_ACCESS;
             bd.MiscFlags=D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS;
             ThrowIfFailed(dev_->Dev()->CreateBuffer(&bd,nullptr,align_.args.GetAddressOf()),"alignment args");
             D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
             ud.Format=DXGI_FORMAT_R32_UINT;
             ud.ViewDimension=D3D11_UAV_DIMENSION_BUFFER;
-            ud.Buffer.NumElements=40*3;
+            ud.Buffer.NumElements=48*3;
             ThrowIfFailed(dev_->Dev()->CreateUnorderedAccessView(align_.args.Get(),&ud,align_.argsUav.GetAddressOf()),"alignment args view");
         } catch (const std::exception& e) {
             align_={};
@@ -2757,6 +2758,7 @@ bool FrameGen::InitNeuralHlsl() {
     std::error_code guardEc;
     const auto exeDirGuard=std::filesystem::path(exePath).parent_path();
     const auto guardPath=dir+L"\\neural_guard.hlsl";
+    leanLocal_=!std::filesystem::exists(exeDirGuard/"full_local.txt",guardEc);
     guardEnabled_=!std::filesystem::exists(exeDirGuard/"disable_guard.txt",guardEc) &&
         guardDetect_.Compile(dev_->Dev(),guardPath) &&
         guardClean_.Compile(dev_->Dev(),guardPath,"clean") &&
@@ -2878,9 +2880,15 @@ bool FrameGen::DispatchNeuralHlsl(double t, ID3D11UnorderedAccessView* destinati
                     uavs[2]=align_.mask.uav.Get();
                 }
             }
+            // The final add still expands b4 into the b2 prior on a lean pass.
+            const bool localFine=!aligned && leanLocal_ && align_.args &&
+                cb.dstSize[0]==w2 && cb.dstSize[1]==h2;
+            if(localFine && cb.mode==4) srvs[0]=align_.decision.srv.Get();
             ctx->CSSetShaderResources(0, 7, srvs);
             ctx->CSSetUnorderedAccessViews(0, 3, uavs, nullptr);
             if (aligned) indirect(lvl,zSlices);
+            else if(localFine && (cb.mode==3 || cb.mode==1 || cb.mode==2))
+                ctx->DispatchIndirect(align_.args.Get(),12u*(40u+zSlices-1u));
             else ctx->Dispatch((cb.dstSize[0] + 7u) / 8u, (cb.dstSize[1] + 7u) / 8u, zSlices);
             ID3D11UnorderedAccessView* nullUavs[3] = {};
             ctx->CSSetUnorderedAccessViews(0, 3, nullUavs, nullptr);
@@ -3252,24 +3260,30 @@ bool FrameGen::DispatchNeuralHlsl(double t, ID3D11UnorderedAccessView* destinati
                              priorSrv(), nullptr, nullptr, nullptr, nullptr, true);
             }
         };
-        runPyramid();
         if (align_.args && !uploadFailed) {
-            // Native pass populated all five RGB and four descriptor levels.
+            // Decide before either decoder. Encode once, never overwrite the pair cache.
+            for(int k=0;k<4;++k) runEncLevel(k,encW[k],encH[k]);
             const uint32_t searchSide=2u*std::clamp((w32+4u)/5u,10u,16u)+1u;
             auto stage = [&](CShader& shader,int k,uint32_t mode,ID3D11ShaderResourceView* state,
                              ID3D11UnorderedAccessView* output) {
                 NeuralFlowCb cb{};
                 cb.dstSize[0]=encW[k]; cb.dstSize[1]=encH[k];
                 cb.arrSize[0]=w2; cb.arrSize[1]=h2;
+                cb.fullSize[0]=w_; cb.fullSize[1]=h_;
                 cb.mode=mode; cb.inCh=32u>>k; cb.outCh=searchSide;
                 if (uploadFailed || !UploadNeuralFlowCb(ctx,neuralCb_.Get(),cb)) {
                     uploadFailed=true;
                     return;
                 }
-                ID3D11ShaderResourceView* inputs[7]={
+                ID3D11ShaderResourceView* inputs[10]={
                     neuralEncASrv_[k].Get(),neuralEncBSrv_[k].Get(),state,
                     neuralRgbASrv_[k].Get(),neuralRgbBSrv_[k].Get(),
                     neuralEncASrv_[2].Get(),neuralEncBSrv_[2].Get()};
+                if (&shader==&alignLayer_ && mode==0) {
+                    inputs[7]=neuralFlowOutSrv_.Get();
+                    inputs[8]=align_.flow.srv.Get();
+                    inputs[9]=align_.decision.srv.Get();
+                }
                 ID3D11UnorderedAccessView* outputs[5]={output};
                 if (&shader==&alignAccept_) outputs[4]=align_.argsUav.Get();
                 if (&shader==&alignShift_) {
@@ -3281,7 +3295,7 @@ bool FrameGen::DispatchNeuralHlsl(double t, ID3D11UnorderedAccessView* destinati
                 }
                 boundCs=shader.Get();
                 ctx->CSSetShader(boundCs,nullptr,0);
-                ctx->CSSetShaderResources(0,7,inputs);
+                ctx->CSSetShaderResources(0,10,inputs);
                 ctx->CSSetUnorderedAccessViews(0,5,outputs,nullptr);
                 if (&shader==&alignScore_) ctx->Dispatch(k?3:searchSide,k?3:searchSide,1);
                 else if (&shader==&alignAccept_) ctx->Dispatch(1,1,1);
@@ -3291,10 +3305,13 @@ bool FrameGen::DispatchNeuralHlsl(double t, ID3D11UnorderedAccessView* destinati
             };
             for(int k=0;k<4;++k) stage(alignScore_,k,0,k?align_.scores[1-k%2].srv.Get():nullptr,align_.scores[k%2].uav.Get());
             stage(alignAccept_,3,0,align_.scores[1].srv.Get(),align_.decision.uav.Get());
-            for(int m=0;m<5;++m) stage(alignLayer_,3,m,m?align_.layers[1-m%2].srv.Get():align_.decision.srv.Get(),align_.layers[m%2].uav.Get());
+            if (!uploadFailed) runPyramid();
             for(int k=0;k<5;++k) stage(alignShift_,k,0,align_.decision.srv.Get(),align_.rgb[k][0].uav.Get());
             aligned=true;
             if (!uploadFailed) runPyramid();
+            for(int m=0;m<5;++m) stage(alignLayer_,3,m,m?align_.layers[1-m%2].srv.Get():align_.decision.srv.Get(),align_.layers[m%2].uav.Get());
+        } else if (!uploadFailed) {
+            runPyramid();
         }
         if (guardEnabled_ && !uploadFailed) {
             NeuralFlowCb g{};
@@ -3314,8 +3331,8 @@ bool FrameGen::DispatchNeuralHlsl(double t, ID3D11UnorderedAccessView* destinati
                 ctx->CSSetUnorderedAccessViews(0,1,&out,nullptr);
             }
         }
-        ID3D11ShaderResourceView* clearInputs[7] = {};
-        ctx->CSSetShaderResources(0, 7, clearInputs);
+        ID3D11ShaderResourceView* clearInputs[10] = {};
+        ctx->CSSetShaderResources(0, 10, clearInputs);
         EndGpuTimer(flowTimers_, pyramidSlot);
         if (uploadFailed) {
             ResetHistory();

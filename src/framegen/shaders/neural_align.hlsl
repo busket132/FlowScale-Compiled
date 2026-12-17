@@ -11,6 +11,9 @@ Texture2D<float4> rgbA : register(t3);
 Texture2D<float4> rgbB : register(t4);
 Texture2DArray<float4> coarseA : register(t5);
 Texture2DArray<float4> coarseB : register(t6);
+Texture2D<float4> nativeFlow : register(t7);
+Texture2D<float4> residualFlow : register(t8);
+Texture2D<float4> decision : register(t9);
 SamplerState lin : register(s1);
 RWTexture2D<float4> result : register(u0);
 RWTexture2D<float4> other : register(u1);
@@ -94,6 +97,11 @@ void acceptMotion(uint lane:SV_GroupIndex) {
     bool active=any(abs(g)>=48) && support>=.25 && sums[0].y>=1024;
     if(lane==0) result[uint2(0,0)]=float4(halfUV,active?1:0,support);
     // 5 levels x 8 possible output slice counts. Zero groups when rejected.
+    if(lane>=40 && lane<48) {
+        argsOut[3*lane]=active?0:(arrSize.x+7)/8;
+        argsOut[3*lane+1]=(arrSize.y+7)/8;
+        argsOut[3*lane+2]=lane%8+1;
+    }
     if(lane<40) {
         uint2 size=max(arrSize / (1u << (lane/8)),uint2(1,1));
         argsOut[3*lane]=active?(size.x+7)/8:0;
@@ -115,26 +123,52 @@ void shiftInputs(uint3 id:SV_DispatchThreadID) {
         }
     }
 }
+float matchError(float2 a,float2 b) {
+    float4 d0=encA.SampleLevel(lin,float3(a,0),0)-encB.SampleLevel(lin,float3(b,0),0);
+    float4 d1=encA.SampleLevel(lin,float3(a,1),0)-encB.SampleLevel(lin,float3(b,1),0);
+    float3 delta=abs(rgbA.SampleLevel(lin,a,0).rgb-rgbB.SampleLevel(lin,b,0).rgb);
+    return min(.65,dot(d0,d0)+dot(d1,d1))+2*min(.18,(delta.x+delta.y+delta.z)/3);
+}
+float advantage(float2 uv) {
+    float2 h=decision.Load(int3(0,0,0)).xy;
+    float4 invSize=rcp(float4(fullSize,fullSize));
+    float4 g=uv.xyxy+residualFlow.SampleLevel(lin,uv,0)*invSize+float4(-h,h);
+    float4 n=uv.xyxy+nativeFlow.SampleLevel(lin,uv,0)*invSize;
+    float4 margin=.5/float4(dstSize,dstSize);
+    if(any(g<margin)||any(g>1-margin)) return 0;
+    if(any(n<margin)||any(n>1-margin)) return -.25;
+    return matchError(g.xy,g.zw)-matchError(n.xy,n.zw);
+}
+float readVote(int2 p) { return stateTex.Load(int3(clamp(p,0,int2(dstSize)-1),0)).y; }
 float readMask(int2 p) { return stateTex.Load(int3(clamp(p,0,int2(dstSize)-1),0)).x; }
 [numthreads(8,8,1)]
 void layerMask(uint3 id:SV_DispatchThreadID) {
     if(any(id.xy>=dstSize)) return;
     int2 p=int2(id.xy);
-    float s=0;
+    float s=0, vote=0;
     if(mode==0) {
         float2 uv=(id.xy+.5)/float2(dstSize);
         float2 h=stateTex.Load(int3(0,0,0)).xy;
+        vote=advantage(uv);
         float cg=.65*dist8(encA,encB,uv,h)+.35*dist8(coarseA,coarseB,uv,h);
         float cl=.65*dist8(encA,encB,uv,0)+.35*dist8(coarseA,coarseB,uv,0);
         s=clamp(min(cg,.56)-cl-.03,-.55,.55);
     } else if(mode==1) {
         [unroll] for(int y=-1;y<=1;y++) [unroll] for(int x=-1;x<=1;x++) s+=readMask(p+int2(x,y));
         s=s>0?1:0;
+        vote=readVote(p);
     } else if(mode==2 || mode==3) {
-        [unroll] for(int j=-5;j<=5;j++) s+=readMask(p+(mode==2?int2(j,0):int2(0,j)));
+        [unroll] for(int j=-5;j<=5;j++) {
+            int2 q=clamp(p+(mode==2?int2(j,0):int2(0,j)),0,int2(dstSize)-1);
+            float2 pairValue=stateTex.Load(int3(q,0)).xy;
+            s+=pairValue.x;
+            if(abs(j)<=4) vote+=pairValue.y;
+        }
         s=mode==2?s/11:(s>3.52?1:0);
+        vote/=9;
     } else {
         [unroll] for(int y=-2;y<=2;y++) [unroll] for(int x=-2;x<=2;x++) s=max(s,readMask(p+int2(x,y)));
+        if(readVote(p)<=.055) s=0;
     }
-    result[id.xy]=float4(s,0,0,0);
+    result[id.xy]=float4(s,vote,0,0);
 }

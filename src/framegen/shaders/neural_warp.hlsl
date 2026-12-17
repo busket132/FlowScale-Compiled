@@ -171,7 +171,17 @@ void main(uint3 dt : SV_DispatchThreadID)
         else dstOut[dt.xy] = curTex.SampleLevel(samLinear, uvB, 0);
         return;
     }
-    if (validA != validB) useA = validA;
+    if (validA != validB)
+    {
+        useA=validA;
+        // A single valid projection can still land inside the source HUD.
+        // Keep the same endpoint, but never transport the widget to the edge.
+        float2 onlyUv=useA?uvA:uvB;
+        [branch] if(guarded && (protectedAt(onlyUv) || SampleReticleUv(onlyUv,dstSize)>.45)) {
+            dstOut[dt.xy]=useA?prevTex.Load(int3(ip,0)):curTex.Load(int3(ip,0));
+            return;
+        }
+    }
     else if (!validA)
     {
         dstOut[dt.xy] = nearA ? prevTex.Load(int3(ip,0)) : curTex.Load(int3(ip,0));
@@ -186,6 +196,10 @@ void main(uint3 dt : SV_DispatchThreadID)
             hitB=protectedAt(uvB);
         }
         if (hitA != hitB) useA = hitB;
+        else if (guarded && hitA && hitB) {
+            dstOut[dt.xy]=nearA?prevTex.Load(int3(ip,0)):curTex.Load(int3(ip,0));
+            return;
+        }
     }
 
     // No point-snap contest. Avoid reading both endpoint colors in the interior.
