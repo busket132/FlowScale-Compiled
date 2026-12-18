@@ -19,9 +19,8 @@ Texture2DArray<float16_t4>   gFb32         : register(t3); // 48ch = 12 slices
 RWStructuredBuffer<float>      gAlphaOut   : register(u0); // [8] floats
 RWStructuredBuffer<float16_t4> gActiveMoe  : register(u1); // [1658] float16_t4
 
-groupshared float4 gsSumA[12][64];
-groupshared float4 gsSumB[12][64];
-groupshared float4 gsSumD[12][64];
+// Only 3,072 bytes of TGSM (well under the 32,768 B DXIL limit)
+groupshared float4 gsSum[3][64];
 
 [numthreads(64, 1, 1)]
 void CS_FrameRouter(uint gtid : SV_GroupIndex) {
@@ -48,23 +47,29 @@ void CS_FrameRouter(uint gtid : SV_GroupIndex) {
         }
     }
 
-    [unroll]
-    for (uint s = 0; s < 12; ++s) {
-        gsSumA[s][gtid] = accA[s];
-        gsSumB[s][gtid] = accB[s];
-        gsSumD[s][gtid] = accD[s];
-    }
-    GroupMemoryBarrierWithGroupSync();
+    const float invN = 1.0f / (float)totalPixels;
+    float4 feat[36]; // 144ch = 36 vec4s: [fa_mean(12), fb_mean(12), diff_mean(12)]
 
-    // Parallel reduction across 64 threads
-    for (uint stride = 32; stride > 0; stride >>= 1) {
-        if (gtid < stride) {
-            [unroll]
-            for (uint s = 0; s < 12; ++s) {
-                gsSumA[s][gtid] += gsSumA[s][gtid + stride];
-                gsSumB[s][gtid] += gsSumB[s][gtid + stride];
-                gsSumD[s][gtid] += gsSumD[s][gtid + stride];
+    // Reduce one slice (A, B, |A-B|) at a time in 3 KB shared memory
+    for (uint s = 0; s < 12; ++s) {
+        gsSum[0][gtid] = accA[s];
+        gsSum[1][gtid] = accB[s];
+        gsSum[2][gtid] = accD[s];
+        GroupMemoryBarrierWithGroupSync();
+
+        for (uint stride = 32; stride > 0; stride >>= 1) {
+            if (gtid < stride) {
+                gsSum[0][gtid] += gsSum[0][gtid + stride];
+                gsSum[1][gtid] += gsSum[1][gtid + stride];
+                gsSum[2][gtid] += gsSum[2][gtid + stride];
             }
+            GroupMemoryBarrierWithGroupSync();
+        }
+
+        if (gtid == 0) {
+            feat[s]      = gsSum[0][0] * invN;
+            feat[12 + s] = gsSum[1][0] * invN;
+            feat[24 + s] = gsSum[2][0] * invN;
         }
         GroupMemoryBarrierWithGroupSync();
     }
@@ -75,15 +80,6 @@ void CS_FrameRouter(uint gtid : SV_GroupIndex) {
         gAlphaOut[0] = 1.0f;
         for (uint k = 1; k < 8; ++k) gAlphaOut[k] = 0.0f;
         return;
-    }
-
-    const float invN = 1.0f / (float)totalPixels;
-    float4 feat[36]; // 144ch = 36 vec4s: [fa_mean(12), fb_mean(12), diff_mean(12)]
-    [unroll]
-    for (uint s = 0; s < 12; ++s) {
-        feat[s]      = gsSumA[s][0] * invN;
-        feat[12 + s] = gsSumB[s][0] * invN;
-        feat[24 + s] = gsSumD[s][0] * invN;
     }
 
     // Layer 1: Linear(144 -> 32) + LeakyReLU(0.1)
