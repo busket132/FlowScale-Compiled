@@ -116,6 +116,15 @@ private:
     void WaitD3D12Idle();
     void WaitD3D12Fence(uint64_t target);
     void Transition(ID3D12Resource* res, uint32_t targetState);
+    struct FrameCtx {
+        CPtr<ID3D12CommandAllocator> alloc;
+        CPtr<ID3D12DescriptorHeap>   srvUavHeap;
+        CPtr<ID3D12Resource>         cbRingBuf;
+        uint8_t*                     cbMapped = nullptr;
+        CPtr<ID3D12Resource>         tsReadback;
+        uint64_t                     fence = 0;
+        uint32_t                     tsKind = 0; // 0=none, 1=enc, 2=dec+warp, 3=warp-only
+    };
     void PollTimestamps(FrameCtx& slot);
     FrameCtx& AcquireSlot();
 
@@ -126,15 +135,6 @@ private:
     // D3D12 core
     CPtr<ID3D12Device>              d12Dev_;
     CPtr<ID3D12CommandQueue>        queue_;
-    struct FrameCtx {
-        CPtr<ID3D12CommandAllocator> alloc;
-        CPtr<ID3D12DescriptorHeap>   srvUavHeap;
-        CPtr<ID3D12Resource>         cbRingBuf;
-        uint8_t*                     cbMapped = nullptr;
-        CPtr<ID3D12Resource>         tsReadback;
-        uint64_t                     fence = 0;
-        uint32_t                     tsKind = 0; // 0=none, 1=enc, 2=dec+warp, 3=warp-only
-    };
     std::array<FrameCtx, kRingSize> ring_{};
     uint32_t                        ringIdx_ = 0;
     CPtr<ID3D12GraphicsCommandList> cmd_;
