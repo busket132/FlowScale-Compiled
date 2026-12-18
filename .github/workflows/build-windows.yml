@@ -119,6 +119,10 @@ jobs:
           -DFLOWSCALE_SURFACE_LIVE_AB=${{ inputs.surface_live_ab && 'ON' || 'OFF' }}
           -DONNXRUNTIME_ROOT_DIR="$PWD/_deps/onnxruntime-win-x64-$ORT_VERSION"
 
+      - name: Compile FlowIFRNet D3D12 cs_6_2 shaders (DXC)
+        shell: pwsh
+        run: ./scripts/compile_d3d12_shaders.ps1 -OutDir build/Release/shaders/d3d12
+
       - name: Build
         shell: bash
         run: cmake --build build --config Release --parallel
@@ -136,6 +140,7 @@ jobs:
           if [ "${{ inputs.surface_live_ab }}" = "true" ]; then
             test -f build/Release/shaders/framegen/warp_fast.hlsl.mainLocalSurfaceShared.fscso || { echo "precompiled Live Surface shader missing"; exit 1; }
           fi
+          test -f build/Release/shaders/d3d12/CS_ConvexUpsampleAndWarp.cso || { echo "D3D12 cs_6_2 shaders missing"; exit 1; }
           test -d build/Release/models || { echo "models dir missing"; exit 1; }
           if [ "${{ inputs.neural }}" = "true" ]; then
             test -f build/Release/onnxruntime.dll || { echo "onnxruntime.dll missing"; exit 1; }

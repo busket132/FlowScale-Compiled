@@ -1,0 +1,174 @@
+// OSFG / FlowIFRNet — D3D12 Compute (cs_6_2 FP16) backend with zero-copy D3D11 interop.
+// Runs on the exact same IDXGIAdapter1 as the host D3D11 device (Intel Iris Xe or dGPU).
+#pragma once
+
+#include "util/Common.h"
+#include <array>
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+struct ID3D11Device;
+struct ID3D11DeviceContext;
+struct ID3D11Texture2D;
+struct ID3D11Fence;
+struct IDXGIAdapter1;
+struct ID3D12Device;
+struct ID3D12CommandQueue;
+struct ID3D12CommandAllocator;
+struct ID3D12GraphicsCommandList;
+struct ID3D12RootSignature;
+struct ID3D12PipelineState;
+struct ID3D12DescriptorHeap;
+struct ID3D12Resource;
+struct ID3D12Fence;
+struct ID3D12QueryHeap;
+
+namespace fs {
+
+struct IfrNetTimings {
+    float encMs   = 0.0f; // PyramidEncoder + Router + CondConv blend (runs 1x per real frame)
+    float decMs   = 0.0f; // 5-level IFR Decoder (runs per generated frame t)
+    float warpMs  = 0.0f; // Fused ConvexUpsample2x + Soft-Occlusion Warp (runs per generated frame t)
+    float totalMs = 0.0f;
+};
+
+class IfrNetD3D12 {
+public:
+    IfrNetD3D12() = default;
+    ~IfrNetD3D12() { Shutdown(); }
+
+    IfrNetD3D12(const IfrNetD3D12&) = delete;
+    IfrNetD3D12& operator=(const IfrNetD3D12&) = delete;
+
+    // Initialize D3D12 device on the same adapter as d3d11Dev, load FSNW v7 weights and cs_6_2 PSOs.
+    // Returns false cleanly if adapter lacks D3D12/SM6.2 FP16, weights are not FSNW v7, or .cso shaders are missing.
+    bool Init(ID3D11Device* d3d11Dev,
+              ID3D11DeviceContext* d3d11Ctx,
+              IDXGIAdapter1* adapter,
+              uint32_t outW,
+              uint32_t outH,
+              float flowScale,
+              const std::wstring& weightsPath,
+              const std::wstring& csoDir);
+
+    void Shutdown();
+    bool IsReady() const { return ready_; }
+
+    // Resize output or change flowScale (e.g. 0.40, 0.50, 0.60, 0.75) without reloading weights/PSOs.
+    bool Resize(uint32_t outW, uint32_t outH, float flowScale);
+
+    // Clear temporal pyramid cache on scene cut or capture pause.
+    void ResetHistory();
+
+    // Feed a new real D3D11 RGBA8 frame.
+    // Swaps cached feature pyramid B -> A, copies new frame into sharedB, runs PyramidEncoder ONCE
+    // on frame B, and runs FrameRouter + CondConv blend once both A and B are valid.
+    bool OnNewRealFrame(ID3D11Texture2D* realFrameRgba);
+
+    // Generate interpolated frame at t in (0, 1) and copy result into caller's D3D11 output texture.
+    bool Generate(double t, ID3D11Texture2D* dstD3D11Rgba);
+
+    IfrNetTimings Timings() const { return timings_; }
+    uint32_t Experts() const { return experts_; }
+    uint32_t FlowWidth() const { return flowW_; }
+    uint32_t FlowHeight() const { return flowH_; }
+
+private:
+    static constexpr uint32_t kNumLayers = 43;
+    static constexpr uint32_t kMaxExperts = 8;
+
+    enum PsoId : uint32_t {
+        PSO_ENC_S1_CONV = 0,
+        PSO_ENC_S1_DWPW,
+        PSO_ENC_CONV3X3,
+        PSO_ROUTER,
+        PSO_BLEND_MOE,
+        PSO_BUILD_D32,
+        PSO_BUILD_LVL,
+        PSO_DEC_INPROJ,
+        PSO_DEC_DW_MOE,
+        PSO_DEC_DW2_PW2_RES,
+        PSO_DEC_OUT,
+        PSO_CONVEX_WARP,
+        PSO_COUNT
+    };
+
+    struct LevelRes {
+        uint32_t w = 0;
+        uint32_t h = 0;
+        CPtr<ID3D12Resource> featA;   // Texture2DArray R16G16B16A16_FLOAT
+        CPtr<ID3D12Resource> featB;
+        CPtr<ID3D12Resource> decIn;   // Assembled decoder input
+        CPtr<ID3D12Resource> decH;    // in_proj output h
+        CPtr<ID3D12Resource> decR1;   // dw+moe output r1
+        CPtr<ID3D12Resource> decHR;   // h + r2
+        CPtr<ID3D12Resource> decOut;  // [p(5), ctx(...)] (or packed_2 for d2)
+        CPtr<ID3D12Resource> priorUp; // upsampled prior (2 slices) or up_mask (9 slices for d2)
+    };
+
+    bool LoadFsnwV7(const std::wstring& path);
+    bool CreateRootSigAndPsos(const std::wstring& csoDir);
+    bool CreateSharedInterop(uint32_t outW, uint32_t outH);
+    bool CreatePyramidResources(uint32_t flowW, uint32_t flowH);
+    void WaitD3D12Idle();
+    void Transition(ID3D12Resource* res, uint32_t targetState);
+
+    // Host D3D11 pointers (non-owning)
+    ID3D11Device*        d11Dev_ = nullptr;
+    ID3D11DeviceContext* d11Ctx_ = nullptr;
+
+    // D3D12 core
+    CPtr<ID3D12Device>              d12Dev_;
+    CPtr<ID3D12CommandQueue>        queue_;
+    CPtr<ID3D12CommandAllocator>    alloc_;
+    CPtr<ID3D12GraphicsCommandList> cmd_;
+    CPtr<ID3D12RootSignature>       rootSig_;
+    std::array<CPtr<ID3D12PipelineState>, PSO_COUNT> psos_;
+    CPtr<ID3D12DescriptorHeap>      srvUavHeap_;
+    uint32_t                        descSize_ = 0;
+
+    // Zero-copy D3D11 <-> D3D12 shared textures & fence
+    CPtr<ID3D11Texture2D> d11SharedA_;
+    CPtr<ID3D11Texture2D> d11SharedB_;
+    CPtr<ID3D11Texture2D> d11SharedOut_;
+    CPtr<ID3D12Resource>  d12SharedA_;
+    CPtr<ID3D12Resource>  d12SharedB_;
+    CPtr<ID3D12Resource>  d12SharedOut_;
+    CPtr<ID3D11Fence>     d11Fence_;
+    CPtr<ID3D12Fence>     d12Fence_;
+    uint64_t              fenceVal_ = 0;
+    void*                 fenceEvent_ = nullptr;
+
+    // FSNW v7 GPU weight buffers
+    CPtr<ID3D12Resource> weightsBuf_;      // StructuredBuffer<float16_t4>
+    CPtr<ID3D12Resource> layerOffsetsBuf_; // StructuredBuffer<uint> (44 uints)
+    CPtr<ID3D12Resource> alphaBuf_;        // RWStructuredBuffer<float> (8 floats)
+    CPtr<ID3D12Resource> activeMoeBuf_;    // RWStructuredBuffer<float16_t4> (1658 vec4h)
+    CPtr<ID3D12Resource> cbRingBuf_;       // Upload heap ring for constant buffers
+    uint8_t*             cbMapped_ = nullptr;
+
+    // 5 pyramid levels: [0]=1/2, [1]=1/4, [2]=1/8, [3]=1/16, [4]=1/32
+    std::array<LevelRes, 5> lvls_;
+    CPtr<ID3D12Resource> encTmpS1_; // Intermediate between s1.0 and s1.2+s1.3
+    std::array<CPtr<ID3D12Resource>, 4> encTmp_; // Intermediates for s2..s5
+
+    // Timestamp query heap (optional non-blocking profiling)
+    CPtr<ID3D12QueryHeap> tsHeap_;
+    CPtr<ID3D12Resource>  tsReadback_;
+    uint64_t              tsFreq_ = 0;
+
+    std::unordered_map<ID3D12Resource*, uint32_t> resStates_;
+    uint32_t outW_ = 0, outH_ = 0;
+    uint32_t flowW_ = 0, flowH_ = 0;
+    float    flowScale_ = 0.60f;
+    uint32_t experts_ = 4;
+    uint32_t totalVec4s_ = 0;
+    bool     ready_ = false;
+    bool     hasA_ = false;
+    bool     hasB_ = false;
+    IfrNetTimings timings_{};
+};
+
+} // namespace fs

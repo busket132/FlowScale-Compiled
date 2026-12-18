@@ -1,0 +1,1059 @@
+// OSFG / FlowIFRNet — D3D12 Compute (cs_6_2 FP16) backend implementation.
+// Links against d3d12.lib (or loads D3D12CreateDevice dynamically) and reads precompiled .cso shaders
+// produced by scripts/compile_d3d12_shaders.ps1 (dxc.exe -T cs_6_2 -enable-16bit-types).
+#include "framegen/IfrNetD3D12.h"
+#include "util/Log.h"
+
+#include <d3d11_4.h>
+#include <d3d12.h>
+#include <dxgi1_4.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <fstream>
+
+#pragma comment(lib, "d3d12.lib")
+
+namespace fs {
+
+namespace {
+
+constexpr uint32_t kCbAlign = 256;
+constexpr uint32_t kMaxCbSlots = 64; // 64 * 256 = 16 KB upload ring per frame
+
+// Exact shader constant buffers matching ifrnet_*.hlsl
+struct alignas(16) EncCb {
+    uint32_t srcSize[2];
+    uint32_t dstSize[2];
+    uint32_t inSlices;
+    uint32_t outSlices;
+    uint32_t outCh;
+    uint32_t layerId;
+    uint32_t layerId2;
+    uint32_t stride;
+    uint32_t pad[2];
+};
+
+struct alignas(16) RouterCb {
+    uint32_t size32[2];
+    uint32_t experts;
+    uint32_t pad0;
+};
+
+struct alignas(16) DecCb {
+    uint32_t size[2];
+    uint32_t prevSize[2];
+    uint32_t inCh;
+    uint32_t midCh;
+    uint32_t outCh;
+    uint32_t featCh;
+    uint32_t ctxInCh;
+    uint32_t dwDilation;
+    uint32_t outKernel;
+    uint32_t baseLayer;
+    uint32_t moeOffset;
+    float    tParam;
+    uint32_t levelFlags;
+    uint32_t pad;
+};
+
+struct alignas(16) WarpCb {
+    uint32_t outSize[2];
+    uint32_t halfSize[2];
+    float    flowScale[2];
+    float    pad[2];
+};
+
+// Simple standard CRC32 (matches Python zlib.crc32)
+uint32_t ComputeCrc32(const uint8_t* data, size_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; ++b) {
+            crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+        }
+    }
+    return ~crc;
+}
+
+bool ReadWholeFile(const std::wstring& path, std::vector<uint8_t>& out) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) return false;
+    const auto sz = f.tellg();
+    if (sz <= 0) return false;
+    out.resize(static_cast<size_t>(sz));
+    f.seekg(0, std::ios::beg);
+    return static_cast<bool>(f.read(reinterpret_cast<char*>(out.data()), sz));
+}
+
+uint32_t AlignUp32(uint32_t v) {
+    return std::max<uint32_t>(32u, ((v + 16u) / 32u) * 32u);
+}
+
+uint32_t DivCeil(uint32_t a, uint32_t b) {
+    return (a + b - 1u) / b;
+}
+
+D3D12_RESOURCE_BARRIER TransitionBarrier(ID3D12Resource* res,
+                                         D3D12_RESOURCE_STATES before,
+                                         D3D12_RESOURCE_STATES after) {
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = res;
+    b.Transition.StateBefore = before;
+    b.Transition.StateAfter = after;
+    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    return b;
+}
+
+D3D12_RESOURCE_BARRIER UavBarrier(ID3D12Resource* res = nullptr) {
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    b.UAV.pResource = res;
+    return b;
+}
+
+CPtr<ID3D12Resource> CreateTex2DArrayFP16(ID3D12Device* dev, uint32_t w, uint32_t h, uint32_t slices) {
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    rd.Width = w;
+    rd.Height = h;
+    rd.DepthOrArraySize = static_cast<UINT16>(slices);
+    rd.MipLevels = 1;
+    rd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    rd.SampleDesc.Count = 1;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    CPtr<ID3D12Resource> res;
+    dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                 D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&res));
+    return res;
+}
+
+CPtr<ID3D12Resource> CreateGpuBuffer(ID3D12Device* dev, uint64_t bytes, D3D12_HEAP_TYPE heapType,
+                                     D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES initState) {
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = heapType;
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = bytes;
+    rd.Height = 1;
+    rd.DepthOrArraySize = 1;
+    rd.MipLevels = 1;
+    rd.Format = DXGI_FORMAT_UNKNOWN;
+    rd.SampleDesc.Count = 1;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    rd.Flags = flags;
+    CPtr<ID3D12Resource> res;
+    dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, initState, nullptr, IID_PPV_ARGS(&res));
+    return res;
+}
+
+// Universal compute root signature shared by all 12 PSOs:
+//   Slot 0: Root CBV (b0)
+//   Slot 1: Descriptor table of 8 SRVs (t0..t7)
+//   Slot 2: Descriptor table of 2 UAVs (u0..u1)
+//   Static sampler s0: Linear Clamp
+CPtr<ID3D12RootSignature> BuildComputeRootSig(ID3D12Device* dev) {
+    D3D12_DESCRIPTOR_RANGE srvRange{};
+    srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    srvRange.NumDescriptors = 8;
+    srvRange.BaseShaderRegister = 0;
+
+    D3D12_DESCRIPTOR_RANGE uavRange{};
+    uavRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+    uavRange.NumDescriptors = 2;
+    uavRange.BaseShaderRegister = 0;
+
+    D3D12_ROOT_PARAMETER params[3]{};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    params[0].Descriptor.ShaderRegister = 0;
+    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[1].DescriptorTable.NumDescriptorRanges = 1;
+    params[1].DescriptorTable.pDescriptorRanges = &srvRange;
+    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[2].DescriptorTable.NumDescriptorRanges = 1;
+    params[2].DescriptorTable.pDescriptorRanges = &uavRange;
+    params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    D3D12_STATIC_SAMPLER_DESC samp{};
+    samp.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    samp.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    samp.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    samp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    samp.ShaderRegister = 0;
+    samp.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    D3D12_ROOT_SIGNATURE_DESC desc{};
+    desc.NumParameters = 3;
+    desc.pParameters = params;
+    desc.NumStaticSamplers = 1;
+    desc.pStaticSamplers = &samp;
+
+    CPtr<ID3DBlob> sigBlob, errBlob;
+    if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &sigBlob, &errBlob))) {
+        return nullptr;
+    }
+    CPtr<ID3D12RootSignature> rs;
+    if (FAILED(dev->CreateRootSignature(0, sigBlob->GetBufferPointer(), sigBlob->GetBufferSize(), IID_PPV_ARGS(&rs)))) {
+        return nullptr;
+    }
+    return rs;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+bool IfrNetD3D12::Init(ID3D11Device* d3d11Dev,
+                       ID3D11DeviceContext* d3d11Ctx,
+                       IDXGIAdapter1* adapter,
+                       uint32_t outW,
+                       uint32_t outH,
+                       float flowScale,
+                       const std::wstring& weightsPath,
+                       const std::wstring& csoDir) {
+    Shutdown();
+    if (!d3d11Dev || !d3d11Ctx || !adapter || outW == 0 || outH == 0) return false;
+    d11Dev_ = d3d11Dev;
+    d11Ctx_ = d3d11Ctx;
+
+    // 1. Create D3D12 device on the exact same adapter as D3D11
+    if (FAILED(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&d12Dev_)))) {
+        LOGW("IfrNetD3D12: D3D12CreateDevice failed");
+        return false;
+    }
+
+    // Verify native 16-bit shader ops (Intel Iris Xe Gen12+, RTX 20/30/40+, RDNA+)
+    D3D12_FEATURE_DATA_D3D12_OPTIONS4 opts4{};
+    if (FAILED(d12Dev_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &opts4, sizeof(opts4))) ||
+        !opts4.Native16BitShaderOpsSupported) {
+        LOGW("IfrNetD3D12: GPU does not support SM 6.2 native 16-bit shader ops");
+        Shutdown();
+        return false;
+    }
+
+    // 2. Command queue, allocator, list
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT; // DIRECT ensures full D3D11 shared-resource compatibility
+    qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
+    if (FAILED(d12Dev_->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue_)))) {
+        Shutdown();
+        return false;
+    }
+    if (FAILED(d12Dev_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc_))) ||
+        FAILED(d12Dev_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc_.Get(), nullptr, IID_PPV_ARGS(&cmd_)))) {
+        Shutdown();
+        return false;
+    }
+    cmd_->Close();
+
+    // 3. Shader-visible descriptor heap (1024 descriptors is plenty for a full frame pass table)
+    D3D12_DESCRIPTOR_HEAP_DESC hd{};
+    hd.NumDescriptors = 1024;
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    if (FAILED(d12Dev_->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srvUavHeap_)))) {
+        Shutdown();
+        return false;
+    }
+    descSize_ = d12Dev_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+    // 4. Shared D3D11 <-> D3D12 fence for zero-CPU-stall GPU sync
+    CPtr<ID3D11Device5> d11Dev5;
+    if (FAILED(d11Dev_->QueryInterface(IID_PPV_ARGS(&d11Dev5)))) {
+        LOGW("IfrNetD3D12: ID3D11Device5 unavailable for shared fence");
+        Shutdown();
+        return false;
+    }
+    if (FAILED(d11Dev5->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&d11Fence_)))) {
+        Shutdown();
+        return false;
+    }
+    HANDLE hFence = nullptr;
+    if (FAILED(d11Fence_->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &hFence))) {
+        Shutdown();
+        return false;
+    }
+    const HRESULT hrOpen = d12Dev_->OpenSharedHandle(hFence, IID_PPV_ARGS(&d12Fence_));
+    CloseHandle(hFence);
+    if (FAILED(hrOpen)) {
+        Shutdown();
+        return false;
+    }
+    fenceEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+
+    // 5. Constant buffer upload ring & runtime MoE buffers
+    cbRingBuf_ = CreateGpuBuffer(d12Dev_.Get(), kCbAlign * kMaxCbSlots, D3D12_HEAP_TYPE_UPLOAD,
+                                 D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+    if (!cbRingBuf_ || FAILED(cbRingBuf_->Map(0, nullptr, reinterpret_cast<void**>(&cbMapped_)))) {
+        Shutdown();
+        return false;
+    }
+    alphaBuf_ = CreateGpuBuffer(d12Dev_.Get(), 8 * sizeof(float), D3D12_HEAP_TYPE_DEFAULT,
+                                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+    activeMoeBuf_ = CreateGpuBuffer(d12Dev_.Get(), 1658 * 8, D3D12_HEAP_TYPE_DEFAULT,
+                                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+
+    // 6. Timestamp query heap for non-blocking GPU profiling
+    queue_->GetTimestampFrequency(&tsFreq_);
+    D3D12_QUERY_HEAP_DESC qhd{};
+    qhd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+    qhd.Count = 8;
+    d12Dev_->CreateQueryHeap(&qhd, IID_PPV_ARGS(&tsHeap_));
+    tsReadback_ = CreateGpuBuffer(d12Dev_.Get(), 8 * sizeof(uint64_t), D3D12_HEAP_TYPE_READBACK,
+                                  D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+
+    // 7. Load FSNW v7 weights, PSOs, and allocate textures
+    if (!LoadFsnwV7(weightsPath) || !CreateRootSigAndPsos(csoDir) || !Resize(outW, outH, flowScale)) {
+        Shutdown();
+        return false;
+    }
+
+    ready_ = true;
+    LOGI("IfrNetD3D12: Initialized FlowIFRNet (FSNW v7, experts=%u, flow=%ux%u -> out=%ux%u)",
+             experts_, flowW_, flowH_, outW_, outH_);
+    return true;
+}
+
+void IfrNetD3D12::Shutdown() {
+    if (d12Dev_ && queue_ && d12Fence_) {
+        WaitD3D12Idle();
+    }
+    if (cbRingBuf_ && cbMapped_) {
+        cbRingBuf_->Unmap(0, nullptr);
+        cbMapped_ = nullptr;
+    }
+    if (fenceEvent_) {
+        CloseHandle(fenceEvent_);
+        fenceEvent_ = nullptr;
+    }
+    for (auto& l : lvls_) l = {};
+    encTmpS1_.Reset();
+    for (auto& t : encTmp_) t.Reset();
+    for (auto& p : psos_) p.Reset();
+    tsReadback_.Reset();
+    tsHeap_.Reset();
+    cbRingBuf_.Reset();
+    activeMoeBuf_.Reset();
+    alphaBuf_.Reset();
+    layerOffsetsBuf_.Reset();
+    weightsBuf_.Reset();
+    d12SharedOut_.Reset();
+    d12SharedB_.Reset();
+    d12SharedA_.Reset();
+    d11SharedOut_.Reset();
+    d11SharedB_.Reset();
+    d11SharedA_.Reset();
+    d12Fence_.Reset();
+    d11Fence_.Reset();
+    srvUavHeap_.Reset();
+    rootSig_.Reset();
+    cmd_.Reset();
+    alloc_.Reset();
+    queue_.Reset();
+    d12Dev_.Reset();
+    d11Dev_ = nullptr;
+    d11Ctx_ = nullptr;
+    resStates_.clear();
+    ready_ = false;
+    hasA_ = false;
+    hasB_ = false;
+}
+
+void IfrNetD3D12::Transition(ID3D12Resource* res, uint32_t targetState) {
+    if (!res) return;
+    auto it = resStates_.find(res);
+    const auto cur = (it != resStates_.end())
+        ? static_cast<D3D12_RESOURCE_STATES>(it->second)
+        : D3D12_RESOURCE_STATE_COMMON;
+    const auto dst = static_cast<D3D12_RESOURCE_STATES>(targetState);
+    if (cur == dst) {
+        if (dst == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+            auto b = UavBarrier(res);
+            cmd_->ResourceBarrier(1, &b);
+        }
+        return;
+    }
+    auto b = TransitionBarrier(res, cur, dst);
+    cmd_->ResourceBarrier(1, &b);
+    resStates_[res] = targetState;
+}
+
+void IfrNetD3D12::ResetHistory() {
+    hasA_ = false;
+    hasB_ = false;
+}
+
+void IfrNetD3D12::WaitD3D12Idle() {
+    if (!queue_ || !d12Fence_ || !fenceEvent_) return;
+    ++fenceVal_;
+    queue_->Signal(d12Fence_.Get(), fenceVal_);
+    if (d12Fence_->GetCompletedValue() < fenceVal_) {
+        d12Fence_->SetEventOnCompletion(fenceVal_, fenceEvent_);
+        WaitForSingleObject(fenceEvent_, 5000);
+    }
+}
+
+bool IfrNetD3D12::LoadFsnwV7(const std::wstring& path) {
+    std::vector<uint8_t> raw;
+    if (!ReadWholeFile(path, raw) || raw.size() < 208) {
+        LOGW("IfrNetD3D12: Failed to read weights file");
+        return false;
+    }
+    if (std::memcmp(raw.data(), "FSNW", 4) != 0) return false;
+
+    uint32_t hdr[7]{};
+    std::memcpy(hdr, raw.data() + 4, sizeof(hdr));
+    const uint32_t version     = hdr[0];
+    const uint32_t archId      = hdr[1];
+    const uint32_t experts     = hdr[2];
+    const uint32_t flags       = hdr[3];
+    const uint32_t totalVec4s  = hdr[4];
+    const uint32_t crcExpected = hdr[5];
+    const uint32_t numLayers   = hdr[6];
+
+    if (version != 7 || archId != 7 || numLayers != kNumLayers || experts < 1 || experts > kMaxExperts) {
+        LOGW("IfrNetD3D12: Not a valid FSNW v7 FlowIFRNet file (v=%u arch=%u layers=%u experts=%u)",
+                 version, archId, numLayers, experts);
+        return false;
+    }
+    if ((flags & 1u) == 0u) {
+        LOGW("IfrNetD3D12: FSNW v7 payload must be FP16 (flags bit 0 = 1)");
+        return false;
+    }
+
+    const size_t tableOffset = 32;
+    const size_t tableBytes  = (kNumLayers + 1) * sizeof(uint32_t);
+    const size_t payloadOff  = tableOffset + tableBytes;
+    const size_t payloadBytes = static_cast<size_t>(totalVec4s) * 8u; // 4 x float16 = 8 bytes
+    if (raw.size() != payloadOff + payloadBytes) {
+        LOGW("IfrNetD3D12: FSNW v7 size mismatch");
+        return false;
+    }
+    const uint32_t crcActual = ComputeCrc32(raw.data() + payloadOff, payloadBytes);
+    if (crcActual != crcExpected) {
+        LOGW("IfrNetD3D12: FSNW v7 CRC32 mismatch (got 0x%08X expected 0x%08X)", crcActual, crcExpected);
+        return false;
+    }
+
+    experts_ = experts;
+    totalVec4s_ = totalVec4s;
+
+    // Upload weights and layer offset table to GPU default heap
+    weightsBuf_ = CreateGpuBuffer(d12Dev_.Get(), payloadBytes, D3D12_HEAP_TYPE_DEFAULT,
+                                  D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+    layerOffsetsBuf_ = CreateGpuBuffer(d12Dev_.Get(), tableBytes, D3D12_HEAP_TYPE_DEFAULT,
+                                       D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+    auto upW = CreateGpuBuffer(d12Dev_.Get(), payloadBytes, D3D12_HEAP_TYPE_UPLOAD,
+                               D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+    auto upO = CreateGpuBuffer(d12Dev_.Get(), tableBytes, D3D12_HEAP_TYPE_UPLOAD,
+                               D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+    if (!weightsBuf_ || !layerOffsetsBuf_ || !upW || !upO) return false;
+
+    void* p = nullptr;
+    upW->Map(0, nullptr, &p);
+    std::memcpy(p, raw.data() + payloadOff, payloadBytes);
+    upW->Unmap(0, nullptr);
+
+    upO->Map(0, nullptr, &p);
+    std::memcpy(p, raw.data() + tableOffset, tableBytes);
+    upO->Unmap(0, nullptr);
+
+    alloc_->Reset();
+    cmd_->Reset(alloc_.Get(), nullptr);
+    cmd_->CopyBufferRegion(weightsBuf_.Get(), 0, upW.Get(), 0, payloadBytes);
+    cmd_->CopyBufferRegion(layerOffsetsBuf_.Get(), 0, upO.Get(), 0, tableBytes);
+    D3D12_RESOURCE_BARRIER bars[2] = {
+        TransitionBarrier(weightsBuf_.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+        TransitionBarrier(layerOffsetsBuf_.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+    };
+    cmd_->ResourceBarrier(2, bars);
+    cmd_->Close();
+    ID3D12CommandList* lists[] = { cmd_.Get() };
+    queue_->ExecuteCommandLists(1, lists);
+    WaitD3D12Idle();
+    return true;
+}
+
+bool IfrNetD3D12::CreateRootSigAndPsos(const std::wstring& csoDir) {
+    rootSig_ = BuildComputeRootSig(d12Dev_.Get());
+    if (!rootSig_) return false;
+
+    static const wchar_t* kCsoNames[PSO_COUNT] = {
+        L"CS_EncS1_Conv3x3S2.cso",
+        L"CS_EncS1_DwPw.cso",
+        L"CS_EncConv3x3.cso",
+        L"CS_FrameRouter.cso",
+        L"CS_BlendCondConvWeights.cso",
+        L"CS_BuildInputD32.cso",
+        L"CS_BuildInputLevel.cso",
+        L"CS_IFRDec_InProj.cso",
+        L"CS_IFRDec_DwMoe.cso",
+        L"CS_IFRDec_Dw2Pw2Res.cso",
+        L"CS_IFRDec_Out.cso",
+        L"CS_ConvexUpsampleAndWarp.cso",
+    };
+
+    for (uint32_t i = 0; i < PSO_COUNT; ++i) {
+        std::vector<uint8_t> bytecode;
+        const std::wstring full = csoDir + L"\\" + kCsoNames[i];
+        if (!ReadWholeFile(full, bytecode)) {
+            LOGW("IfrNetD3D12: Missing precompiled cs_6_2 shader: %ls", full.c_str());
+            return false;
+        }
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+        pd.pRootSignature = rootSig_.Get();
+        pd.CS.pShaderBytecode = bytecode.data();
+        pd.CS.BytecodeLength = bytecode.size();
+        if (FAILED(d12Dev_->CreateComputePipelineState(&pd, IID_PPV_ARGS(&psos_[i])))) {
+            LOGW("IfrNetD3D12: CreateComputePipelineState failed for %ls", kCsoNames[i]);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool IfrNetD3D12::CreateSharedInterop(uint32_t outW, uint32_t outH) {
+    d12SharedA_.Reset(); d12SharedB_.Reset(); d12SharedOut_.Reset();
+    d11SharedA_.Reset(); d11SharedB_.Reset(); d11SharedOut_.Reset();
+
+    auto makePair = [&](bool uav, CPtr<ID3D11Texture2D>& d11Tex, CPtr<ID3D12Resource>& d12Res) -> bool {
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = outW;
+        td.Height = outH;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE | (uav ? D3D11_BIND_UNORDERED_ACCESS : 0u);
+        td.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+        if (FAILED(d11Dev_->CreateTexture2D(&td, nullptr, &d11Tex))) return false;
+        CPtr<IDXGIResource1> dxgiRes;
+        if (FAILED(d11Tex->QueryInterface(IID_PPV_ARGS(&dxgiRes)))) return false;
+        HANDLE h = nullptr;
+        if (FAILED(dxgiRes->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &h))) return false;
+        const HRESULT hr = d12Dev_->OpenSharedHandle(h, IID_PPV_ARGS(&d12Res));
+        CloseHandle(h);
+        return SUCCEEDED(hr);
+    };
+
+    return makePair(false, d11SharedA_, d12SharedA_) &&
+           makePair(false, d11SharedB_, d12SharedB_) &&
+           makePair(true,  d11SharedOut_, d12SharedOut_);
+}
+
+bool IfrNetD3D12::CreatePyramidResources(uint32_t flowW, uint32_t flowH) {
+    // 5 levels: [0]=1/2, [1]=1/4, [2]=1/8, [3]=1/16, [4]=1/32
+    static constexpr uint32_t kFeatCh[5]  = { 16, 24, 32, 48, 48 };
+    static constexpr uint32_t kInCh[5]    = { 54, 78, 102, 143, 133 };
+    static constexpr uint32_t kMidCh[5]   = { 16, 24, 32, 48, 48 };
+    static constexpr uint32_t kOutCh[5]   = { 8,  21, 29, 37, 37 }; // d2 splits into packed_2(8ch) + up_mask(36ch)
+    static constexpr uint32_t kPriorSl[5] = { 9,  2,  2,  2,  1  }; // d2 uses priorUp slot for 36ch up_mask (9 slices)
+
+    uint32_t w = flowW, h = flowH;
+    for (int i = 0; i < 5; ++i) {
+        w = std::max<uint32_t>(1u, w / 2u);
+        h = std::max<uint32_t>(1u, h / 2u);
+        auto& L = lvls_[i];
+        L = {};
+        L.w = w;
+        L.h = h;
+        L.featA   = CreateTex2DArrayFP16(d12Dev_.Get(), w, h, DivCeil(kFeatCh[i], 4));
+        L.featB   = CreateTex2DArrayFP16(d12Dev_.Get(), w, h, DivCeil(kFeatCh[i], 4));
+        L.decIn   = CreateTex2DArrayFP16(d12Dev_.Get(), w, h, DivCeil(kInCh[i], 4));
+        L.decH    = CreateTex2DArrayFP16(d12Dev_.Get(), w, h, DivCeil(kMidCh[i], 4));
+        L.decR1   = CreateTex2DArrayFP16(d12Dev_.Get(), w, h, DivCeil(kMidCh[i], 4));
+        L.decHR   = CreateTex2DArrayFP16(d12Dev_.Get(), w, h, DivCeil(kMidCh[i], 4));
+        L.decOut  = CreateTex2DArrayFP16(d12Dev_.Get(), w, h, DivCeil(kOutCh[i], 4));
+        L.priorUp = CreateTex2DArrayFP16(d12Dev_.Get(), w, h, kPriorSl[i]);
+        if (!L.featA || !L.featB || !L.decIn || !L.decH || !L.decR1 || !L.decHR || !L.decOut || !L.priorUp) {
+            return false;
+        }
+        if (i == 0) {
+            encTmpS1_ = CreateTex2DArrayFP16(d12Dev_.Get(), w, h, 4);
+        } else {
+            encTmp_[i - 1] = CreateTex2DArrayFP16(d12Dev_.Get(), w, h, DivCeil(kFeatCh[i], 4));
+        }
+    }
+    return encTmpS1_ != nullptr;
+}
+
+bool IfrNetD3D12::Resize(uint32_t outW, uint32_t outH, float flowScale) {
+    WaitD3D12Idle();
+    outW_ = outW;
+    outH_ = outH;
+    flowScale_ = std::clamp(flowScale, 0.25f, 1.0f);
+    // Align flow grid to multiple of 32 so all 5 pyramid divisions (/2../32) are exact integers
+    flowW_ = AlignUp32(static_cast<uint32_t>(std::round(outW * flowScale_)));
+    flowH_ = AlignUp32(static_cast<uint32_t>(std::round(outH * flowScale_)));
+    resStates_.clear();
+    hasA_ = false;
+    hasB_ = false;
+    return CreateSharedInterop(outW_, outH_) && CreatePyramidResources(flowW_, flowH_);
+}
+
+bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
+    if (!ready_ || !realFrameRgba) return false;
+
+    // 1. Rotate cached A <-> B feature pyramids & shared RGB textures (ZERO re-encoding of previous frame!)
+    if (hasB_) {
+        std::swap(d11SharedA_, d11SharedB_);
+        std::swap(d12SharedA_, d12SharedB_);
+        for (int i = 0; i < 5; ++i) {
+            std::swap(lvls_[i].featA, lvls_[i].featB);
+        }
+        hasA_ = true;
+    }
+
+    resStates_[d12SharedB_.Get()] = D3D12_RESOURCE_STATE_COMMON;
+    // 2. Copy newly captured real frame into d11SharedB_ and signal D3D11 fence -> D3D12 queue
+    d11Ctx_->CopyResource(d11SharedB_.Get(), realFrameRgba);
+    CPtr<ID3D11DeviceContext4> d11Ctx4;
+    if (FAILED(d11Ctx_->QueryInterface(IID_PPV_ARGS(&d11Ctx4)))) return false;
+    ++fenceVal_;
+    d11Ctx4->Signal(d11Fence_.Get(), fenceVal_);
+    queue_->Wait(d12Fence_.Get(), fenceVal_);
+
+    // 3. Record PyramidEncoder (s1..s5) on frame B + FrameRouter + CondConv blend (if hasA_)
+    alloc_->Reset();
+    cmd_->Reset(alloc_.Get(), nullptr);
+    ID3D12DescriptorHeap* heaps[] = { srvUavHeap_.Get() };
+    cmd_->SetDescriptorHeaps(1, heaps);
+    cmd_->SetComputeRootSignature(rootSig_.Get());
+
+    uint32_t cbSlot = 0;
+    uint32_t descCursor = 0;
+    auto pushCb = [&](const void* data, size_t bytes) -> D3D12_GPU_VIRTUAL_ADDRESS {
+        const uint32_t off = (cbSlot++) * kCbAlign;
+        std::memcpy(cbMapped_ + off, data, bytes);
+        return cbRingBuf_->GetGPUVirtualAddress() + off;
+    };
+
+    auto bindSrvBuf = [&](uint32_t baseSlot, uint32_t idx, ID3D12Resource* buf, uint32_t numElems, uint32_t stride) {
+        if (buf == activeMoeBuf_.Get()) Transition(buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        D3D12_CPU_DESCRIPTOR_HANDLE h = srvUavHeap_->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += static_cast<SIZE_T>(baseSlot + idx) * descSize_;
+        D3D12_SHADER_RESOURCE_VIEW_DESC d{};
+        d.Format = DXGI_FORMAT_UNKNOWN;
+        d.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        d.Buffer.NumElements = numElems;
+        d.Buffer.StructureByteStride = stride;
+        d12Dev_->CreateShaderResourceView(buf, &d, h);
+    };
+    auto bindSrvTex2D = [&](uint32_t baseSlot, uint32_t idx, ID3D12Resource* tex) {
+        Transition(tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        D3D12_CPU_DESCRIPTOR_HANDLE h = srvUavHeap_->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += static_cast<SIZE_T>(baseSlot + idx) * descSize_;
+        D3D12_SHADER_RESOURCE_VIEW_DESC d{};
+        d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        d.Texture2D.MipLevels = 1;
+        d12Dev_->CreateShaderResourceView(tex, &d, h);
+    };
+    auto bindSrvArr = [&](uint32_t baseSlot, uint32_t idx, ID3D12Resource* tex, uint32_t slices) {
+        Transition(tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        D3D12_CPU_DESCRIPTOR_HANDLE h = srvUavHeap_->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += static_cast<SIZE_T>(baseSlot + idx) * descSize_;
+        D3D12_SHADER_RESOURCE_VIEW_DESC d{};
+        d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+        d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        d.Texture2DArray.MipLevels = 1;
+        d.Texture2DArray.ArraySize = slices;
+        d12Dev_->CreateShaderResourceView(tex, &d, h);
+    };
+    auto bindUavArr = [&](uint32_t baseSlot, uint32_t idx, ID3D12Resource* tex, uint32_t slices) {
+        Transition(tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        D3D12_CPU_DESCRIPTOR_HANDLE h = srvUavHeap_->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += static_cast<SIZE_T>(baseSlot + idx) * descSize_;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
+        d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+        d.Texture2DArray.ArraySize = slices;
+        d12Dev_->CreateUnorderedAccessView(tex, nullptr, &d, h);
+    };
+    auto bindUavBuf = [&](uint32_t baseSlot, uint32_t idx, ID3D12Resource* buf, uint32_t numElems, uint32_t stride) {
+        Transition(buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        D3D12_CPU_DESCRIPTOR_HANDLE h = srvUavHeap_->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += static_cast<SIZE_T>(baseSlot + idx) * descSize_;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
+        d.Format = DXGI_FORMAT_UNKNOWN;
+        d.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        d.Buffer.NumElements = numElems;
+        d.Buffer.StructureByteStride = stride;
+        d12Dev_->CreateUnorderedAccessView(buf, nullptr, &d, h);
+    };
+    auto setTables = [&](uint32_t srvBase, uint32_t uavBase) {
+        D3D12_GPU_DESCRIPTOR_HANDLE g = srvUavHeap_->GetGPUDescriptorHandleForHeapStart();
+        D3D12_GPU_DESCRIPTOR_HANDLE gs = g; gs.ptr += static_cast<UINT64>(srvBase) * descSize_;
+        D3D12_GPU_DESCRIPTOR_HANDLE gu = g; gu.ptr += static_cast<UINT64>(uavBase) * descSize_;
+        cmd_->SetComputeRootDescriptorTable(1, gs);
+        cmd_->SetComputeRootDescriptorTable(2, gu);
+    };
+
+    // s1.0: RGB -> encTmpS1_ (16ch)
+    {
+        EncCb cb{ { flowW_, flowH_ }, { lvls_[0].w, lvls_[0].h }, 1, 4, 16, 0, 0, 2, { 0, 0 } };
+        const uint32_t sb = descCursor; descCursor += 8;
+        const uint32_t ub = descCursor; descCursor += 2;
+        bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+        bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), kNumLayers + 1, 4);
+        bindSrvTex2D(sb, 2, d12SharedB_.Get());
+        bindUavArr(ub, 0, encTmpS1_.Get(), 4);
+        cmd_->SetPipelineState(psos_[PSO_ENC_S1_CONV].Get());
+        cmd_->SetComputeRootConstantBufferView(0, pushCb(&cb, sizeof(cb)));
+        setTables(sb, ub);
+        cmd_->Dispatch(DivCeil(lvls_[0].w, 8), DivCeil(lvls_[0].h, 8), 1);
+        auto bar = UavBarrier(encTmpS1_.Get());
+        cmd_->ResourceBarrier(1, &bar);
+    }
+    // s1.2 + s1.3: encTmpS1_ -> lvls_[0].featB (16ch)
+    {
+        EncCb cb{ { lvls_[0].w, lvls_[0].h }, { lvls_[0].w, lvls_[0].h }, 4, 4, 16, 1, 2, 1, { 0, 0 } };
+        const uint32_t sb = descCursor; descCursor += 8;
+        const uint32_t ub = descCursor; descCursor += 2;
+        bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+        bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), kNumLayers + 1, 4);
+        bindSrvArr(sb, 3, encTmpS1_.Get(), 4);
+        bindUavArr(ub, 0, lvls_[0].featB.Get(), 4);
+        cmd_->SetPipelineState(psos_[PSO_ENC_S1_DWPW].Get());
+        cmd_->SetComputeRootConstantBufferView(0, pushCb(&cb, sizeof(cb)));
+        setTables(sb, ub);
+        cmd_->Dispatch(DivCeil(lvls_[0].w, 8), DivCeil(lvls_[0].h, 8), 1);
+        auto bar = UavBarrier(lvls_[0].featB.Get());
+        cmd_->ResourceBarrier(1, &bar);
+    }
+
+    // s2..s5 (each: Conv3x3 s2 -> encTmp_ -> Conv3x3 s1 -> lvls_[i].featB)
+    static constexpr uint32_t kEncCh[5] = { 16, 24, 32, 48, 48 };
+    static constexpr uint32_t kEncLayer[4][2] = { { 3, 4 }, { 5, 6 }, { 7, 8 }, { 9, 10 } };
+    for (int i = 1; i < 5; ++i) {
+        const uint32_t inSl = kEncCh[i - 1] / 4u;
+        const uint32_t outSl = kEncCh[i] / 4u;
+        // Stride-2 conv
+        {
+            EncCb cb{ { lvls_[i - 1].w, lvls_[i - 1].h }, { lvls_[i].w, lvls_[i].h },
+                      inSl, outSl, kEncCh[i], kEncLayer[i - 1][0], 0, 2, { 0, 0 } };
+            const uint32_t sb = descCursor; descCursor += 8;
+            const uint32_t ub = descCursor; descCursor += 2;
+            bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+            bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), kNumLayers + 1, 4);
+            bindSrvArr(sb, 3, lvls_[i - 1].featB.Get(), inSl);
+            bindUavArr(ub, 0, encTmp_[i - 1].Get(), outSl);
+            cmd_->SetPipelineState(psos_[PSO_ENC_CONV3X3].Get());
+            cmd_->SetComputeRootConstantBufferView(0, pushCb(&cb, sizeof(cb)));
+            setTables(sb, ub);
+            cmd_->Dispatch(DivCeil(lvls_[i].w, 8), DivCeil(lvls_[i].h, 8), 1);
+            auto bar = UavBarrier(encTmp_[i - 1].Get());
+            cmd_->ResourceBarrier(1, &bar);
+        }
+        // Stride-1 conv
+        {
+            EncCb cb{ { lvls_[i].w, lvls_[i].h }, { lvls_[i].w, lvls_[i].h },
+                      outSl, outSl, kEncCh[i], kEncLayer[i - 1][1], 0, 1, { 0, 0 } };
+            const uint32_t sb = descCursor; descCursor += 8;
+            const uint32_t ub = descCursor; descCursor += 2;
+            bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+            bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), kNumLayers + 1, 4);
+            bindSrvArr(sb, 3, encTmp_[i - 1].Get(), outSl);
+            bindUavArr(ub, 0, lvls_[i].featB.Get(), outSl);
+            cmd_->SetPipelineState(psos_[PSO_ENC_CONV3X3].Get());
+            cmd_->SetComputeRootConstantBufferView(0, pushCb(&cb, sizeof(cb)));
+            setTables(sb, ub);
+            cmd_->Dispatch(DivCeil(lvls_[i].w, 8), DivCeil(lvls_[i].h, 8), 1);
+            auto bar = UavBarrier(lvls_[i].featB.Get());
+            cmd_->ResourceBarrier(1, &bar);
+        }
+    }
+
+    // 4. If both A and B are present, run FrameRouter + CondConv MoE weight blend once for this frame pair!
+    if (hasA_) {
+        RouterCb rcb{ { lvls_[4].w, lvls_[4].h }, experts_, 0 };
+        const uint32_t sb = descCursor; descCursor += 8;
+        const uint32_t ub = descCursor; descCursor += 2;
+        bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+        bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), kNumLayers + 1, 4);
+        bindSrvArr(sb, 2, lvls_[4].featA.Get(), 12);
+        bindSrvArr(sb, 3, lvls_[4].featB.Get(), 12);
+        bindUavBuf(ub, 0, alphaBuf_.Get(), 8, 4);
+        bindUavBuf(ub, 1, activeMoeBuf_.Get(), 1658, 8);
+        cmd_->SetComputeRootConstantBufferView(0, pushCb(&rcb, sizeof(rcb)));
+        setTables(sb, ub);
+        cmd_->SetPipelineState(psos_[PSO_ROUTER].Get());
+        cmd_->Dispatch(1, 1, 1);
+        auto b1 = UavBarrier(alphaBuf_.Get());
+        cmd_->ResourceBarrier(1, &b1);
+        cmd_->SetPipelineState(psos_[PSO_BLEND_MOE].Get());
+        cmd_->Dispatch(DivCeil(1658, 64), 1, 1);
+        auto b2 = UavBarrier(activeMoeBuf_.Get());
+        cmd_->ResourceBarrier(1, &b2);
+    }
+
+    cmd_->Close();
+    ID3D12CommandList* lists[] = { cmd_.Get() };
+    queue_->ExecuteCommandLists(1, lists);
+    hasB_ = true;
+    return true;
+}
+
+bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
+    if (!ready_ || !hasA_ || !hasB_ || !dstD3D11Rgba) return false;
+
+    alloc_->Reset();
+    cmd_->Reset(alloc_.Get(), nullptr);
+    ID3D12DescriptorHeap* heaps[] = { srvUavHeap_.Get() };
+    cmd_->SetDescriptorHeaps(1, heaps);
+    cmd_->SetComputeRootSignature(rootSig_.Get());
+
+    uint32_t cbSlot = 0;
+    uint32_t descCursor = 0;
+    auto pushCb = [&](const void* data, size_t bytes) -> D3D12_GPU_VIRTUAL_ADDRESS {
+        const uint32_t off = (cbSlot++) * kCbAlign;
+        std::memcpy(cbMapped_ + off, data, bytes);
+        return cbRingBuf_->GetGPUVirtualAddress() + off;
+    };
+    auto bindSrvBuf = [&](uint32_t baseSlot, uint32_t idx, ID3D12Resource* buf, uint32_t numElems, uint32_t stride) {
+        if (buf == activeMoeBuf_.Get()) Transition(buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        D3D12_CPU_DESCRIPTOR_HANDLE h = srvUavHeap_->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += static_cast<SIZE_T>(baseSlot + idx) * descSize_;
+        D3D12_SHADER_RESOURCE_VIEW_DESC d{};
+        d.Format = DXGI_FORMAT_UNKNOWN;
+        d.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        d.Buffer.NumElements = numElems;
+        d.Buffer.StructureByteStride = stride;
+        d12Dev_->CreateShaderResourceView(buf, &d, h);
+    };
+    auto bindSrvTex2D = [&](uint32_t baseSlot, uint32_t idx, ID3D12Resource* tex) {
+        Transition(tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        D3D12_CPU_DESCRIPTOR_HANDLE h = srvUavHeap_->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += static_cast<SIZE_T>(baseSlot + idx) * descSize_;
+        D3D12_SHADER_RESOURCE_VIEW_DESC d{};
+        d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        d.Texture2D.MipLevels = 1;
+        d12Dev_->CreateShaderResourceView(tex, &d, h);
+    };
+    auto bindSrvArr = [&](uint32_t baseSlot, uint32_t idx, ID3D12Resource* tex, uint32_t slices) {
+        Transition(tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        D3D12_CPU_DESCRIPTOR_HANDLE h = srvUavHeap_->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += static_cast<SIZE_T>(baseSlot + idx) * descSize_;
+        D3D12_SHADER_RESOURCE_VIEW_DESC d{};
+        d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+        d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        d.Texture2DArray.MipLevels = 1;
+        d.Texture2DArray.ArraySize = slices;
+        d12Dev_->CreateShaderResourceView(tex, &d, h);
+    };
+    auto bindUavArr = [&](uint32_t baseSlot, uint32_t idx, ID3D12Resource* tex, uint32_t slices) {
+        Transition(tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        D3D12_CPU_DESCRIPTOR_HANDLE h = srvUavHeap_->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += static_cast<SIZE_T>(baseSlot + idx) * descSize_;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
+        d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+        d.Texture2DArray.ArraySize = slices;
+        d12Dev_->CreateUnorderedAccessView(tex, nullptr, &d, h);
+    };
+    auto bindUavTex2D = [&](uint32_t baseSlot, uint32_t idx, ID3D12Resource* tex) {
+        Transition(tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        D3D12_CPU_DESCRIPTOR_HANDLE h = srvUavHeap_->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += static_cast<SIZE_T>(baseSlot + idx) * descSize_;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
+        d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        d12Dev_->CreateUnorderedAccessView(tex, nullptr, &d, h);
+    };
+    auto setTables = [&](uint32_t srvBase, uint32_t uavBase) {
+        D3D12_GPU_DESCRIPTOR_HANDLE g = srvUavHeap_->GetGPUDescriptorHandleForHeapStart();
+        D3D12_GPU_DESCRIPTOR_HANDLE gs = g; gs.ptr += static_cast<UINT64>(srvBase) * descSize_;
+        D3D12_GPU_DESCRIPTOR_HANDLE gu = g; gu.ptr += static_cast<UINT64>(uavBase) * descSize_;
+        cmd_->SetComputeRootDescriptorTable(1, gs);
+        cmd_->SetComputeRootDescriptorTable(2, gu);
+    };
+
+    // Decoder level specs from coarsest (idx 4 = d32) to finest (idx 0 = d2)
+    struct DecSpec {
+        int lvlIdx;
+        uint32_t inCh, midCh, outCh, featCh, ctxInCh, dwDil, outK, baseLayer, moeOff, flags;
+    };
+    static constexpr DecSpec kSpecs[5] = {
+        { 4, 133, 48, 37, 48,  0, 2, 3, 13,    0, 1u }, // d32
+        { 3, 143, 48, 37, 48, 32, 2, 3, 19,  588, 2u }, // d16 (warped corr)
+        { 2, 102, 32, 29, 32, 32, 1, 1, 25, 1176, 0u }, // d8
+        { 1,  78, 24, 21, 24, 24, 1, 1, 31, 1440, 0u }, // d4
+        { 0,  54, 16, 44, 16, 16, 1, 1, 37, 1590, 4u }, // d2 (packed_2 + up_mask)
+    };
+
+    for (const auto& sp : kSpecs) {
+        const auto& L = lvls_[sp.lvlIdx];
+        const uint32_t prevW = (sp.lvlIdx < 4) ? lvls_[sp.lvlIdx + 1].w : L.w;
+        const uint32_t prevH = (sp.lvlIdx < 4) ? lvls_[sp.lvlIdx + 1].h : L.h;
+        DecCb cb{
+            { L.w, L.h }, { prevW, prevH },
+            sp.inCh, sp.midCh, sp.outCh, sp.featCh, sp.ctxInCh,
+            sp.dwDil, sp.outK, sp.baseLayer, sp.moeOff,
+            static_cast<float>(t), sp.flags, 0
+        };
+        const D3D12_GPU_VIRTUAL_ADDRESS cbAddr = pushCb(&cb, sizeof(cb));
+        const uint32_t gx = DivCeil(L.w, 8), gy = DivCeil(L.h, 8);
+        const uint32_t inSl = DivCeil(sp.inCh, 4);
+        const uint32_t midSl = sp.midCh / 4u;
+        const uint32_t featSl = sp.featCh / 4u;
+
+        // Pass A: Build input (+ prior_up for d16..d2)
+        {
+            const uint32_t sb = descCursor; descCursor += 8;
+            const uint32_t ub = descCursor; descCursor += 2;
+            bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+            bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), kNumLayers + 1, 4);
+            bindSrvBuf(sb, 2, activeMoeBuf_.Get(), 1658, 8);
+            bindSrvArr(sb, 3, L.featA.Get(), featSl);
+            bindSrvArr(sb, 4, L.featB.Get(), featSl);
+            if (sp.lvlIdx < 4) {
+                const uint32_t prevOutSl = (sp.lvlIdx == 3) ? 10 : ((sp.lvlIdx == 2) ? 10 : ((sp.lvlIdx == 1) ? 8 : 6));
+                bindSrvArr(sb, 5, lvls_[sp.lvlIdx + 1].decOut.Get(), prevOutSl);
+            }
+            bindUavArr(ub, 0, L.decIn.Get(), inSl);
+            if (sp.lvlIdx < 4) {
+                // Note: for d2, temporarily write prior_up into first 2 slices of decR1 or dedicated 2-slice view
+                // We reuse lvls_[0].priorUp ONLY at CS_IFRDec_Out for up_mask (9 slices), so writing 2 slices here
+                // is completely safe if we read prior_up from decIn tail OR use a separate 2-slice buffer.
+                // To avoid aliasing on d2, bind L.priorUp (slices 0..1) here — CS_IFRDec_Out reads prior before writing up_mask.
+                bindUavArr(ub, 1, L.priorUp.Get(), (sp.lvlIdx == 0) ? 9u : 2u);
+            }
+            cmd_->SetPipelineState(psos_[(sp.flags & 1u) ? PSO_BUILD_D32 : PSO_BUILD_LVL].Get());
+            cmd_->SetComputeRootConstantBufferView(0, cbAddr);
+            setTables(sb, ub);
+            cmd_->Dispatch(gx, gy, 1);
+            auto b = UavBarrier();
+            cmd_->ResourceBarrier(1, &b);
+        }
+
+        // Pass B1: in_proj (decIn -> decH)
+        {
+            const uint32_t sb = descCursor; descCursor += 8;
+            const uint32_t ub = descCursor; descCursor += 2;
+            bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+            bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), kNumLayers + 1, 4);
+            bindSrvArr(sb, 6, L.decIn.Get(), inSl);
+            bindUavArr(ub, 0, L.decH.Get(), midSl);
+            cmd_->SetPipelineState(psos_[PSO_DEC_INPROJ].Get());
+            cmd_->SetComputeRootConstantBufferView(0, cbAddr);
+            setTables(sb, ub);
+            cmd_->Dispatch(gx, gy, 1);
+            auto b = UavBarrier(L.decH.Get());
+            cmd_->ResourceBarrier(1, &b);
+        }
+
+        // Pass B2: dw + CondConv MoE (decH -> decR1)
+        {
+            const uint32_t sb = descCursor; descCursor += 8;
+            const uint32_t ub = descCursor; descCursor += 2;
+            bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+            bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), kNumLayers + 1, 4);
+            bindSrvBuf(sb, 2, activeMoeBuf_.Get(), 1658, 8);
+            bindSrvArr(sb, 6, L.decH.Get(), midSl);
+            bindUavArr(ub, 0, L.decR1.Get(), midSl);
+            cmd_->SetPipelineState(psos_[PSO_DEC_DW_MOE].Get());
+            cmd_->SetComputeRootConstantBufferView(0, cbAddr);
+            setTables(sb, ub);
+            cmd_->Dispatch(gx, gy, 1);
+            auto b = UavBarrier(L.decR1.Get());
+            cmd_->ResourceBarrier(1, &b);
+        }
+
+        // Pass B3: dw2 + pw2 + residual (+ decH) -> decHR
+        {
+            const uint32_t sb = descCursor; descCursor += 8;
+            const uint32_t ub = descCursor; descCursor += 2;
+            bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+            bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), kNumLayers + 1, 4);
+            bindSrvArr(sb, 6, L.decH.Get(), midSl);
+            bindSrvArr(sb, 7, L.decR1.Get(), midSl);
+            bindUavArr(ub, 0, L.decHR.Get(), midSl);
+            cmd_->SetPipelineState(psos_[PSO_DEC_DW2_PW2_RES].Get());
+            cmd_->SetComputeRootConstantBufferView(0, cbAddr);
+            setTables(sb, ub);
+            cmd_->Dispatch(gx, gy, 1);
+            auto b = UavBarrier(L.decHR.Get());
+            cmd_->ResourceBarrier(1, &b);
+        }
+
+        // Pass B4: out_conv + prior add -> decOut (+ up_mask in L.decIn for d2 to avoid SRV/UAV hazard!)
+        {
+            const uint32_t sb = descCursor; descCursor += 8;
+            const uint32_t ub = descCursor; descCursor += 2;
+            bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+            bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), kNumLayers + 1, 4);
+            bindSrvArr(sb, 6, L.decHR.Get(), midSl);
+            if ((sp.flags & 1u) == 0u) {
+                bindSrvArr(sb, 7, L.priorUp.Get(), (sp.lvlIdx == 0) ? 9u : 2u);
+            }
+            bindUavArr(ub, 0, L.decOut.Get(), (sp.lvlIdx == 0) ? 2u : DivCeil(sp.outCh, 4));
+            if (sp.lvlIdx == 0) {
+                // Reuse L.decIn (14 slices >= 9 slices) for up_mask output so L.priorUp stays read-only SRV!
+                bindUavArr(ub, 1, L.decIn.Get(), 9u);
+            }
+            cmd_->SetPipelineState(psos_[PSO_DEC_OUT].Get());
+            cmd_->SetComputeRootConstantBufferView(0, cbAddr);
+            setTables(sb, ub);
+            cmd_->Dispatch(gx, gy, 1);
+            auto b = UavBarrier();
+            cmd_->ResourceBarrier(1, &b);
+        }
+    }
+
+    // Final Pass: Fused Convex 3x3 2x Upsampler + Soft-Occlusion Warp directly into d12SharedOut_
+    {
+        WarpCb wcb{
+            { outW_, outH_ },
+            { lvls_[0].w, lvls_[0].h },
+            { static_cast<float>(outW_) / static_cast<float>(lvls_[0].w * 2u),
+              static_cast<float>(outH_) / static_cast<float>(lvls_[0].h * 2u) },
+            { 0.0f, 0.0f }
+        };
+        const uint32_t sb = descCursor; descCursor += 8;
+        const uint32_t ub = descCursor; descCursor += 2;
+        bindSrvTex2D(sb, 0, d12SharedA_.Get());
+        bindSrvTex2D(sb, 1, d12SharedB_.Get());
+        bindSrvArr(sb, 2, lvls_[0].decOut.Get(), 2); // packed_2
+        bindSrvArr(sb, 3, lvls_[0].decIn.Get(), 9);  // up_mask (written into decIn slices 0..8)
+        bindUavTex2D(ub, 0, d12SharedOut_.Get());
+        cmd_->SetPipelineState(psos_[PSO_CONVEX_WARP].Get());
+        cmd_->SetComputeRootConstantBufferView(0, pushCb(&wcb, sizeof(wcb)));
+        setTables(sb, ub);
+        cmd_->Dispatch(DivCeil(outW_, 8), DivCeil(outH_, 8), 1);
+        Transition(d12SharedOut_.Get(), D3D12_RESOURCE_STATE_COMMON);
+    }
+
+    cmd_->Close();
+    ID3D12CommandList* lists[] = { cmd_.Get() };
+    queue_->ExecuteCommandLists(1, lists);
+
+    // Signal D3D12 fence -> D3D11 waits on GPU (zero CPU stall!) -> copy sharedOut to caller dst
+    ++fenceVal_;
+    queue_->Signal(d12Fence_.Get(), fenceVal_);
+    CPtr<ID3D11DeviceContext4> d11Ctx4;
+    if (FAILED(d11Ctx_->QueryInterface(IID_PPV_ARGS(&d11Ctx4)))) return false;
+    d11Ctx4->Wait(d11Fence_.Get(), fenceVal_);
+    d11Ctx_->CopyResource(dstD3D11Rgba, d11SharedOut_.Get());
+    return true;
+}
+
+} // namespace fs

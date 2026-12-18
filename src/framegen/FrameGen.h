@@ -17,6 +17,7 @@
 #include "gfx/CShader.h"
 #include "gfx/Device.h"
 #include "neural/NeuralEngine.h"
+#include "framegen/IfrNetD3D12.h"
 #if defined(FS_RIFE_QUALITY)
 #include "neural/RifeQuality.h"
 #endif
@@ -348,6 +349,7 @@ private:
     // Additional optimization flags
     bool  aggressivePerformance_ = false;  // RTX 3070 laptop mode
     int   maxSearchSamples_ = 0;  // 0 = unlimited, >0 = cap for mobile
+    IfrNetD3D12 ifrNet_;
 };
 
 } // namespace fs

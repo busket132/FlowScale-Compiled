@@ -36,6 +36,11 @@ try {
     $shaders | ForEach-Object { Copy-Item -LiteralPath (Join-Path $shaderBuild $_.Name) -Destination $target }
     Get-ChildItem -LiteralPath $shaderBuild -File -Filter "*.fscso" | Copy-Item -Destination $target
     Get-ChildItem -LiteralPath $BuildDir -Filter "*.dll" -File | Copy-Item -Destination $stage
+    $d3d12Build = Join-Path $BuildDir "shaders\d3d12"
+    if (Test-Path -LiteralPath $d3d12Build) {
+        $d3d12Stage = New-Item -ItemType Directory -Path (Join-Path $stage "shaders\d3d12") -Force
+        Get-ChildItem -LiteralPath $d3d12Build -File -Filter "*.cso" | Copy-Item -Destination $d3d12Stage.FullName
+    }
     $models = Join-Path $BuildDir "models"
     if (Test-Path -LiteralPath $models) { Copy-Item -LiteralPath $models -Destination $stage -Recurse }
     foreach ($file in "LICENSE", "THIRD_PARTY_NOTICES.md", "README.md") {

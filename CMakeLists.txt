@@ -30,6 +30,7 @@ set(FS_APP_SRC
     src/capture/WGCCapture.cpp
     src/capture/DDACapture.cpp
     src/framegen/FrameGen.cpp
+    src/framegen/IfrNetD3D12.cpp
     src/neural/NeuralEngine.cpp
 )
 
@@ -115,7 +116,7 @@ if (WIN32)
 
     target_compile_options(FlowScale PRIVATE /permissive- /W4 /MP /utf-8 /EHsc)
     target_link_libraries(FlowScale PRIVATE
-        d3d11 dxgi d3dcompiler d2d1 dwrite
+        d3d11 d3d12 dxgi d3dcompiler d2d1 dwrite
         windowsapp runtimeobject
         user32 gdi32 shell32 advapi32 ole32
         comctl32 dwmapi psapi shlwapi uxtheme winmm

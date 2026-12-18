@@ -1062,6 +1062,7 @@ void FrameGen::ResetHistory() {
         if (dev_ && uav) dev_->Ctx()->ClearUnorderedAccessViewFloat(uav.Get(), zero);
     }
     neuralReticleIdx_ = 0;
+    if (ifrNet_.IsReady()) ifrNet_.ResetHistory();
 }
 
 void FrameGen::OnNewRealFrame(CPtr<ID3D11Texture2D>& rgba, CPtr<ID3D11ShaderResourceView>& view, double interval,
@@ -1102,6 +1103,9 @@ void FrameGen::OnNewRealFrame(CPtr<ID3D11Texture2D>& rgba, CPtr<ID3D11ShaderReso
     hasCur_ = true;
     neuralPyramidValid_ = false;
     if (neuralHlslEnabled_) {
+        if (ifrNet_.IsReady()) {
+            ifrNet_.OnNewRealFrame(b_.rgba.Get());
+        }
         EndGpuTimer(flowTimers_, timingSlot);
         return;
     }
@@ -2317,8 +2321,18 @@ bool FrameGen::GenerateInto(double t, ID3D11UnorderedAccessView* destinationUav,
 #endif
                             ) {
     if (!Ready() || !destinationUav) return false;
-    if (neuralHlslEnabled_)
+    if (neuralHlslEnabled_) {
+        if (ifrNet_.IsReady()) {
+            CPtr<ID3D11Resource> dstRes;
+            destinationUav->GetResource(&dstRes);
+            CPtr<ID3D11Texture2D> dstTex;
+            if (dstRes && SUCCEEDED(dstRes->QueryInterface(IID_PPV_ARGS(&dstTex)))) {
+                return ifrNet_.Generate(t, dstTex.Get());
+            }
+            return false;
+        }
         return neuralHlslReady_ && DispatchNeuralHlsl(t, destinationUav);
+    }
 #if defined(FS_SURFACE_LIVE_AB)
     if (liveSurface && CanRenderLiveSurface(t))
         return GenerateOptical(t, destinationUav, false, nullptr, true);
@@ -2440,7 +2454,9 @@ void FrameGen::SetNeuralConfig(float flowScale, bool performanceMode) {
     const bool perfChanged = (performanceMode != neuralPerformance_);
     neuralFlowScale_ = clamped;
     neuralPerformance_ = performanceMode;
-    if (scaleChanged && neuralHlslReady_ && dev_) {
+    if (scaleChanged && ifrNet_.IsReady() && dev_) {
+        ifrNet_.Resize(w_, h_, neuralFlowScale_);
+    } else if (scaleChanged && neuralHlslReady_ && dev_) {
         RebuildNeuralGridTextures();
         neuralPyramidValid_ = false;
     } else if (perfChanged) {
@@ -2675,6 +2691,23 @@ bool FrameGen::InitNeuralHlsl() {
         return false;
     }
     const uint32_t version   = hdr[0];
+    if (version == 7) {
+        ifs.close();
+        std::filesystem::path csoDir = std::filesystem::path("shaders") / "d3d12";
+        if (exePath[0] != 0) {
+            csoDir = std::filesystem::path(exePath).parent_path() / "shaders" / "d3d12";
+        }
+        const bool ok = ifrNet_.Init(dev_->Dev(), dev_->Ctx(), dev_->Adapter(),
+                                     w_, h_, neuralFlowScale_,
+                                     foundPath.wstring(), csoDir.wstring());
+        if (ok) {
+            neuralHlslReady_ = true;
+            LOGI("Neural D3D12 FlowIFRNet (FSNW v7) active from %s", WideToUtf8(foundPath.wstring()).c_str());
+        } else {
+            LOGW("Neural D3D12 FlowIFRNet (FSNW v7) init failed");
+        }
+        return ok;
+    }
     const uint32_t scales    = hdr[1];
     const uint32_t baseCh    = hdr[2];
     const uint32_t b2MidCh   = hdr[3];
@@ -3373,6 +3406,7 @@ bool FrameGen::DispatchNeuralHlsl(double t, ID3D11UnorderedAccessView* destinati
 }
 
 void FrameGen::Shutdown() {
+    ifrNet_.Shutdown();
     neural_.Shutdown();
 #if defined(FS_SURFACE_LIVE_AB)
     surfaceLiveBlend_ = {};
