@@ -113,6 +113,7 @@ private:
     bool CreateSharedInterop(uint32_t outW, uint32_t outH);
     bool CreatePyramidResources(uint32_t flowW, uint32_t flowH);
     void WaitD3D12Idle();
+    void WaitD3D12Fence(uint64_t target);
     void Transition(ID3D12Resource* res, uint32_t targetState);
 
     // Host D3D11 pointers (non-owning)
@@ -139,6 +140,7 @@ private:
     CPtr<ID3D11Fence>     d11Fence_;
     CPtr<ID3D12Fence>     d12Fence_;
     uint64_t              fenceVal_ = 0;
+    uint64_t              lastD12Fence_ = 0;
     void*                 fenceEvent_ = nullptr;
 
     // FSNW v7 GPU weight buffers
@@ -160,6 +162,8 @@ private:
     uint64_t              tsFreq_ = 0;
 
     std::unordered_map<ID3D12Resource*, uint32_t> resStates_;
+    uint32_t inFormat_ = 87;   // DXGI_FORMAT_B8G8R8A8_UNORM
+    uint32_t outFormat_ = 87;  // DXGI_FORMAT_B8G8R8A8_UNORM
     uint32_t outW_ = 0, outH_ = 0;
     uint32_t flowW_ = 0, flowH_ = 0;
     float    flowScale_ = 0.60f;

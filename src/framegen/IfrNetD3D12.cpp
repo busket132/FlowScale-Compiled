@@ -368,6 +368,7 @@ void IfrNetD3D12::Shutdown() {
     d11Dev_ = nullptr;
     d11Ctx_ = nullptr;
     resStates_.clear();
+    lastD12Fence_ = 0;
     ready_ = false;
     hasA_ = false;
     hasB_ = false;
@@ -395,6 +396,14 @@ void IfrNetD3D12::Transition(ID3D12Resource* res, uint32_t targetState) {
 void IfrNetD3D12::ResetHistory() {
     hasA_ = false;
     hasB_ = false;
+}
+
+void IfrNetD3D12::WaitD3D12Fence(uint64_t target) {
+    if (!d12Fence_ || !fenceEvent_ || target == 0) return;
+    if (d12Fence_->GetCompletedValue() < target) {
+        d12Fence_->SetEventOnCompletion(target, fenceEvent_);
+        WaitForSingleObject(fenceEvent_, 5000);
+    }
 }
 
 void IfrNetD3D12::WaitD3D12Idle() {
@@ -530,13 +539,13 @@ bool IfrNetD3D12::CreateSharedInterop(uint32_t outW, uint32_t outH) {
     d12SharedA_.Reset(); d12SharedB_.Reset(); d12SharedOut_.Reset();
     d11SharedA_.Reset(); d11SharedB_.Reset(); d11SharedOut_.Reset();
 
-    auto makePair = [&](bool uav, CPtr<ID3D11Texture2D>& d11Tex, CPtr<ID3D12Resource>& d12Res) -> bool {
+    auto makePair = [&](DXGI_FORMAT fmt, bool uav, CPtr<ID3D11Texture2D>& d11Tex, CPtr<ID3D12Resource>& d12Res) -> bool {
         D3D11_TEXTURE2D_DESC td{};
         td.Width = outW;
         td.Height = outH;
         td.MipLevels = 1;
         td.ArraySize = 1;
-        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        td.Format = fmt;
         td.SampleDesc.Count = 1;
         td.Usage = D3D11_USAGE_DEFAULT;
         td.BindFlags = D3D11_BIND_SHADER_RESOURCE | (uav ? D3D11_BIND_UNORDERED_ACCESS : 0u);
@@ -551,9 +560,15 @@ bool IfrNetD3D12::CreateSharedInterop(uint32_t outW, uint32_t outH) {
         return SUCCEEDED(hr);
     };
 
-    return makePair(false, d11SharedA_, d12SharedA_) &&
-           makePair(false, d11SharedB_, d12SharedB_) &&
-           makePair(true,  d11SharedOut_, d12SharedOut_);
+    const auto inFmt  = static_cast<DXGI_FORMAT>(inFormat_);
+    const auto outFmt = static_cast<DXGI_FORMAT>(outFormat_);
+    const bool ok = makePair(inFmt,  false, d11SharedA_, d12SharedA_) &&
+                    makePair(inFmt,  false, d11SharedB_, d12SharedB_) &&
+                    makePair(outFmt, true,  d11SharedOut_, d12SharedOut_);
+    if (!ok) {
+        LOGW("IfrNetD3D12: CreateSharedInterop failed (inFmt=%u outFmt=%u)", inFormat_, outFormat_);
+    }
+    return ok;
 }
 
 bool IfrNetD3D12::CreatePyramidResources(uint32_t flowW, uint32_t flowH) {
@@ -619,6 +634,21 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
         hasA_ = true;
     }
 
+    // Match exact source DXGI_FORMAT (FlowScale uses B8G8R8A8_UNORM, whereas CopyResource ignores R8G8B8A8 <-> B8G8R8A8!)
+    D3D11_TEXTURE2D_DESC srcDesc{};
+    realFrameRgba->GetDesc(&srcDesc);
+    if (static_cast<uint32_t>(srcDesc.Format) != inFormat_) {
+        WaitD3D12Idle();
+        inFormat_ = static_cast<uint32_t>(srcDesc.Format);
+        resStates_.clear();
+        hasA_ = false;
+        hasB_ = false;
+        if (!CreateSharedInterop(outW_, outH_)) return false;
+    }
+
+    // Ensure previous D3D12 submission is finished before reusing alloc_, srvUavHeap_, cbRingBuf_
+    WaitD3D12Fence(lastD12Fence_);
+
     resStates_[d12SharedB_.Get()] = D3D12_RESOURCE_STATE_COMMON;
     // 2. Copy newly captured real frame into d11SharedB_ and signal D3D11 fence -> D3D12 queue
     d11Ctx_->CopyResource(d11SharedB_.Get(), realFrameRgba);
@@ -629,8 +659,10 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
     queue_->Wait(d12Fence_.Get(), fenceVal_);
 
     // 3. Record PyramidEncoder (s1..s5) on frame B + FrameRouter + CondConv blend (if hasA_)
-    alloc_->Reset();
-    cmd_->Reset(alloc_.Get(), nullptr);
+    if (FAILED(alloc_->Reset()) || FAILED(cmd_->Reset(alloc_.Get(), nullptr))) {
+        LOGW("IfrNetD3D12: OnNewRealFrame alloc/cmd Reset failed");
+        return false;
+    }
     ID3D12DescriptorHeap* heaps[] = { srvUavHeap_.Get() };
     cmd_->SetDescriptorHeaps(1, heaps);
     cmd_->SetComputeRootSignature(rootSig_.Get());
@@ -660,7 +692,7 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
         D3D12_CPU_DESCRIPTOR_HANDLE h = srvUavHeap_->GetCPUDescriptorHandleForHeapStart();
         h.ptr += static_cast<SIZE_T>(baseSlot + idx) * descSize_;
         D3D12_SHADER_RESOURCE_VIEW_DESC d{};
-        d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        d.Format = static_cast<DXGI_FORMAT>(inFormat_);
         d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         d.Texture2D.MipLevels = 1;
@@ -805,9 +837,15 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
         cmd_->ResourceBarrier(1, &b2);
     }
 
-    cmd_->Close();
+    if (FAILED(cmd_->Close())) {
+        LOGW("IfrNetD3D12: OnNewRealFrame cmd->Close failed");
+        return false;
+    }
     ID3D12CommandList* lists[] = { cmd_.Get() };
     queue_->ExecuteCommandLists(1, lists);
+    ++fenceVal_;
+    queue_->Signal(d12Fence_.Get(), fenceVal_);
+    lastD12Fence_ = fenceVal_;
     hasB_ = true;
     return true;
 }
@@ -815,8 +853,24 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
 bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
     if (!ready_ || !hasA_ || !hasB_ || !dstD3D11Rgba) return false;
 
-    alloc_->Reset();
-    cmd_->Reset(alloc_.Get(), nullptr);
+    D3D11_TEXTURE2D_DESC dstDesc{};
+    dstD3D11Rgba->GetDesc(&dstDesc);
+    if (static_cast<uint32_t>(dstDesc.Format) != outFormat_) {
+        WaitD3D12Idle();
+        outFormat_ = static_cast<uint32_t>(dstDesc.Format);
+        if (!CreateSharedInterop(outW_, outH_)) return false;
+        hasA_ = false;
+        hasB_ = false;
+        return false;
+    }
+
+    // Ensure previous D3D12 submission (e.g. OnNewRealFrame) is done before reusing alloc_/heap/cbRing
+    WaitD3D12Fence(lastD12Fence_);
+
+    if (FAILED(alloc_->Reset()) || FAILED(cmd_->Reset(alloc_.Get(), nullptr))) {
+        LOGW("IfrNetD3D12: Generate alloc/cmd Reset failed");
+        return false;
+    }
     ID3D12DescriptorHeap* heaps[] = { srvUavHeap_.Get() };
     cmd_->SetDescriptorHeaps(1, heaps);
     cmd_->SetComputeRootSignature(rootSig_.Get());
@@ -845,7 +899,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
         D3D12_CPU_DESCRIPTOR_HANDLE h = srvUavHeap_->GetCPUDescriptorHandleForHeapStart();
         h.ptr += static_cast<SIZE_T>(baseSlot + idx) * descSize_;
         D3D12_SHADER_RESOURCE_VIEW_DESC d{};
-        d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        d.Format = static_cast<DXGI_FORMAT>(inFormat_);
         d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         d.Texture2D.MipLevels = 1;
@@ -878,7 +932,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
         D3D12_CPU_DESCRIPTOR_HANDLE h = srvUavHeap_->GetCPUDescriptorHandleForHeapStart();
         h.ptr += static_cast<SIZE_T>(baseSlot + idx) * descSize_;
         D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
-        d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        d.Format = static_cast<DXGI_FORMAT>(outFormat_);
         d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
         d12Dev_->CreateUnorderedAccessView(tex, nullptr, &d, h);
     };
@@ -1045,13 +1099,17 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
         Transition(d12SharedOut_.Get(), D3D12_RESOURCE_STATE_COMMON);
     }
 
-    cmd_->Close();
+    if (FAILED(cmd_->Close())) {
+        LOGW("IfrNetD3D12: Generate cmd->Close failed");
+        return false;
+    }
     ID3D12CommandList* lists[] = { cmd_.Get() };
     queue_->ExecuteCommandLists(1, lists);
 
     // Signal D3D12 fence -> D3D11 waits on GPU (zero CPU stall!) -> copy sharedOut to caller dst
     ++fenceVal_;
     queue_->Signal(d12Fence_.Get(), fenceVal_);
+    lastD12Fence_ = fenceVal_;
     CPtr<ID3D11DeviceContext4> d11Ctx4;
     if (FAILED(d11Ctx_->QueryInterface(IID_PPV_ARGS(&d11Ctx4)))) return false;
     d11Ctx4->Wait(d11Fence_.Get(), fenceVal_);
