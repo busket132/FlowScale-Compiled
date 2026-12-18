@@ -214,6 +214,9 @@ CPtr<ID3D12RootSignature> BuildComputeRootSig(ID3D12Device* dev) {
 // Public API
 // ---------------------------------------------------------------------------
 
+IfrNetD3D12::IfrNetD3D12() = default;
+IfrNetD3D12::~IfrNetD3D12() { Shutdown(); }
+
 bool IfrNetD3D12::Init(ID3D11Device* d3d11Dev,
                        ID3D11DeviceContext* d3d11Ctx,
                        IDXGIAdapter1* adapter,

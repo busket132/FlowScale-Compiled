@@ -36,8 +36,8 @@ struct IfrNetTimings {
 
 class IfrNetD3D12 {
 public:
-    IfrNetD3D12() = default;
-    ~IfrNetD3D12() { Shutdown(); }
+    IfrNetD3D12();
+    ~IfrNetD3D12();
 
     IfrNetD3D12(const IfrNetD3D12&) = delete;
     IfrNetD3D12& operator=(const IfrNetD3D12&) = delete;
