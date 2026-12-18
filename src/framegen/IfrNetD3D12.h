@@ -78,6 +78,7 @@ public:
 private:
     static constexpr uint32_t kNumLayers = 43;
     static constexpr uint32_t kMaxExperts = 8;
+    static constexpr uint32_t kRingSize   = 3;
 
     enum PsoId : uint32_t {
         PSO_ENC_S1_CONV = 0,
@@ -115,6 +116,8 @@ private:
     void WaitD3D12Idle();
     void WaitD3D12Fence(uint64_t target);
     void Transition(ID3D12Resource* res, uint32_t targetState);
+    void PollTimestamps(FrameCtx& slot);
+    FrameCtx& AcquireSlot();
 
     // Host D3D11 pointers (non-owning)
     ID3D11Device*        d11Dev_ = nullptr;
@@ -123,11 +126,20 @@ private:
     // D3D12 core
     CPtr<ID3D12Device>              d12Dev_;
     CPtr<ID3D12CommandQueue>        queue_;
-    CPtr<ID3D12CommandAllocator>    alloc_;
+    struct FrameCtx {
+        CPtr<ID3D12CommandAllocator> alloc;
+        CPtr<ID3D12DescriptorHeap>   srvUavHeap;
+        CPtr<ID3D12Resource>         cbRingBuf;
+        uint8_t*                     cbMapped = nullptr;
+        CPtr<ID3D12Resource>         tsReadback;
+        uint64_t                     fence = 0;
+        uint32_t                     tsKind = 0; // 0=none, 1=enc, 2=dec+warp, 3=warp-only
+    };
+    std::array<FrameCtx, kRingSize> ring_{};
+    uint32_t                        ringIdx_ = 0;
     CPtr<ID3D12GraphicsCommandList> cmd_;
     CPtr<ID3D12RootSignature>       rootSig_;
     std::array<CPtr<ID3D12PipelineState>, PSO_COUNT> psos_;
-    CPtr<ID3D12DescriptorHeap>      srvUavHeap_;
     uint32_t                        descSize_ = 0;
 
     // Zero-copy D3D11 <-> D3D12 shared textures & fence
@@ -148,8 +160,6 @@ private:
     CPtr<ID3D12Resource> layerOffsetsBuf_; // StructuredBuffer<uint> (44 uints)
     CPtr<ID3D12Resource> alphaBuf_;        // RWStructuredBuffer<float> (8 floats)
     CPtr<ID3D12Resource> activeMoeBuf_;    // RWStructuredBuffer<float16_t4> (1658 vec4h)
-    CPtr<ID3D12Resource> cbRingBuf_;       // Upload heap ring for constant buffers
-    uint8_t*             cbMapped_ = nullptr;
 
     // 5 pyramid levels: [0]=1/2, [1]=1/4, [2]=1/8, [3]=1/16, [4]=1/32
     std::array<LevelRes, 5> lvls_;
@@ -158,7 +168,6 @@ private:
 
     // Timestamp query heap (optional non-blocking profiling)
     CPtr<ID3D12QueryHeap> tsHeap_;
-    CPtr<ID3D12Resource>  tsReadback_;
     uint64_t              tsFreq_ = 0;
 
     std::unordered_map<ID3D12Resource*, uint32_t> resStates_;
@@ -172,6 +181,7 @@ private:
     bool     ready_ = false;
     bool     hasA_ = false;
     bool     hasB_ = false;
+    bool     midFlowValid_ = false;
     IfrNetTimings timings_{};
 };
 

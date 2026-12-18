@@ -1105,6 +1105,9 @@ void FrameGen::OnNewRealFrame(CPtr<ID3D11Texture2D>& rgba, CPtr<ID3D11ShaderReso
     if (neuralHlslEnabled_) {
         if (ifrNet_.IsReady()) {
             ifrNet_.OnNewRealFrame(b_.rgba.Get());
+            const auto tm = ifrNet_.Timings();
+            flowGpuMs_  = tm.encMs + tm.decMs;
+            blendGpuMs_ = tm.warpMs;
         }
         EndGpuTimer(flowTimers_, timingSlot);
         return;
@@ -2327,7 +2330,11 @@ bool FrameGen::GenerateInto(double t, ID3D11UnorderedAccessView* destinationUav,
             destinationUav->GetResource(&dstRes);
             CPtr<ID3D11Texture2D> dstTex;
             if (dstRes && SUCCEEDED(dstRes->QueryInterface(IID_PPV_ARGS(&dstTex)))) {
-                return ifrNet_.Generate(t, dstTex.Get());
+                const bool ok = ifrNet_.Generate(t, dstTex.Get());
+                const auto tm = ifrNet_.Timings();
+                flowGpuMs_  = tm.encMs + tm.decMs;
+                blendGpuMs_ = tm.warpMs;
+                return ok;
             }
             return false;
         }
