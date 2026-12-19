@@ -247,12 +247,12 @@ void CS_BilateralUpsampleAndWarp(uint3 tid : SV_DispatchThreadID) {
     // crosshair, popups) from 1/4-res world-flow bleed without affecting moving
     // world pixels. Fires ONLY when prev(x,y) == cur(x,y) (static screen pixel)
     // AND the warped samples strongly disagree with that static pixel.
-    const float3 sA = gPrevRgb.SampleLevel(gLinearClamp, uv0, 0).rgb;
-    const float3 sB = gCurRgb.SampleLevel(gLinearClamp, uv0, 0).rgb;
-    const float3 sd = abs(sA - sB);
-    const float  staticErr = max(sd.r, max(sd.g, sd.b));
-    const float3 wdA = abs(wA - sA);
-    const float3 wdB = abs(wB - sB);
+    const float3 rawA = gPrevRgb.SampleLevel(gLinearClamp, uv0, 0).rgb;
+    const float3 rawB = gCurRgb.SampleLevel(gLinearClamp, uv0, 0).rgb;
+    const float3 staticDiff = abs(rawA - rawB);
+    const float  staticErr = max(staticDiff.r, max(staticDiff.g, staticDiff.b));
+    const float3 wdA = abs(wA - rawA);
+    const float3 wdB = abs(wB - rawB);
     const float  warpDisagree = max(max(wdA.r, max(wdA.g, wdA.b)),
                                     max(wdB.r, max(wdB.g, wdB.b)));
     const float  flowMag = max(length(f01), length(f10));
@@ -261,6 +261,6 @@ void CS_BilateralUpsampleAndWarp(uint3 tid : SV_DispatchThreadID) {
     const float  hasFlow   = SmoothstepF(0.50f,  1.50f,  flowMag);
     const float  hudLock   = isStatic * isDragged * hasFlow;
 
-    const float3 outRgb = lerp(outWarp, 0.5f * (sA + sB), hudLock);
+    const float3 outRgb = lerp(outWarp, 0.5f * (rawA + rawB), hudLock);
     gOutRgba[tid.xy] = float4(outRgb, 1.0f);
 }
