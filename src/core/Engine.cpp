@@ -648,6 +648,125 @@ void Engine::PresentLoop(std::stop_token st) {
                                       responsiveX2 && !effectiveVSync,hostStart);
             };
 
+            bool didPresent = false;
+            auto tryPresentDue = [&]() -> bool {
+                const double now = Timer::Now();
+                const auto gate = currentGate();
+                size_t dueCount = 0;
+                while (dueCount < output.size() && output[dueCount].pts <= now)
+                    ++dueCount;
+
+                bool presented = false;
+                const bool eligible = dueCount > 0 && gate.Open(now);
+                const bool acquired = eligible && presenter_.TryAcquireFrameSlot();
+                if (diagnostics && dueCount)
+                    diagnostics->Poll(now,gate.anchor,gate.interval,dueCount,eligible,acquired,
+                                      presenter_.OutputQueueTarget(),presenter_.HasWaitableSlot(),gate.fromStart);
+                if (!eligible) {
+                    firstSlotMiss = 0.0;
+                } else if (!acquired) {
+                    if (firstSlotMiss == 0.0) firstSlotMiss = now;
+                    ++slotMisses;
+                } else {
+                    const double slotWait = firstSlotMiss > 0.0 ? now - firstSlotMiss : 0.0;
+                    firstSlotMiss = 0.0;
+                    while (dueCount > 1) {
+                        dropOldestOutput(true,now);
+                        --dueCount;
+                    }
+
+                    const QueuedOutput item = output.front();
+                    ID3D11Texture2D* frame = slots[item.slot].texture.Get();
+
+                    HudState hud = stats.Snapshot();
+                    hud.extendedOverlay = s.overlayMode == OverlayMode::Extended;
+                    hud.sessionSeconds = static_cast<float>(std::max(0.0, now - activationStarted));
+                    hud.qualityLabel = Settings::FgQualityName(s.fgQuality);
+                    hud.generationFailures = static_cast<float>(generationFailures);
+                    if (s.fgMode == FgMode::Off) {
+                        hud.fgLabel = L"OFF";
+                    } else {
+                        const int hudFactor = FrameFactor(s.fgMode) + (s.predictive ? 1 : 0);
+                        hud.fgLabel = L"x" + std::to_wstring(hudFactor);
+                    }
+                    if (adaptive) hud.fgLabel = L"Auto " + std::to_wstring(int(std::round(targetHz)));
+                    hud.outputQueueDepth = static_cast<float>(output.size());
+                    hud.outputQueueTarget = static_cast<float>(outputQueueTarget);
+                    hud.outputQueueCapacity = static_cast<float>(outputQueueLimit);
+                    hud.dxgiFrameLimit = static_cast<float>(presenter_.OutputQueueTarget());
+                    if (wgcStats)
+                        hud.captureQueueDepth = static_cast<float>(wgcStats->PendingCount());
+
+                    const bool useVSync =
+                        s.presentMode == PresentMode::VSync ||
+                        (s.presentMode == PresentMode::ImmediateTearing &&
+                         !presenter_.TearingSupported());
+                    const bool allowTearing =
+                        s.presentMode == PresentMode::ImmediateTearing &&
+                        presenter_.TearingSupported();
+                    // Anchor even refused host calls, not missed polls. Only accepted
+                    // returns update lastPresentTime and the age/gap measurements.
+                    const double submit = Timer::Now();
+                    const bool accepted = s.showHud
+                        ? presenter_.Present(frame, useVSync, allowTearing, &hud)
+                        : presenter_.Present(frame, useVSync, allowTearing, nullptr);
+
+                    lastSubmitTime = submit;
+                    if (gate.fromStart) {
+                        ++hostGateAttempts;
+                        if (gate.anchor > 0.) {
+                            const double gap = submit - gate.anchor;
+                            if (minHostStartGap == 0. || gap < minHostStartGap) minHostStartGap = gap;
+                            if (!gate.Open(submit)) ++earlyHostStarts;
+                        }
+                    }
+                    if (accepted) {
+                        ++presents;
+                        ++totalPresents;
+                        if (responsiveX2 && presenter_.OutputQueueTarget() == 2u) ++twoSlotPresents;
+                        if (item.renderedEndpoint) ++acceptedRenderedEndpoints;
+                        if (item.generated) {
+                            ++generatedPresented;
+                            ++totalGeneratedPresented;
+                        }
+                        const double presentedAt = Timer::Now();
+                        presentTimes.push_back(presentedAt);
+                        if (presentTimes.size() > kPresentTimeWindow) {
+                            presentTimes.pop_front();
+                        }
+                        presentLateness.Push(std::max(0.0, presentedAt - item.pts));
+                        stats.OnPresent(presentedAt);
+                        stats.OnFrameLatency(std::max(0.0, presentedAt - item.sourceTime));
+                        if (activeCaptureDiagnostics) {
+                            if (readyQueueTrace && item.enqueuedAt >= tracingStarted && item.enqueuedAt > 0.)
+                                readyQueueTrace->enqueueToSubmit.Push(submit - item.enqueuedAt);
+                            PlayoutTrace::Event event{Outcome::Accepted,presentedAt,item.sourceTime,
+                                                      item.pts,output.size(),item.generated};
+                            event.submit = submit;
+                            event.slotWait = slotWait;
+                            record(event);
+                            if (trace.size() >= 4096) trace.pop_front();
+                            trace.push_back({item.sourceTime,item.pts,presentedAt,
+                                frameGen_.FlowGpuMs(),frameGen_.BlendGpuMs(),item.generated,
+                                output.size(),totalOutputDropped,submit,slotWait,presenter_.OutputQueueTarget()});
+                        }
+                        lastPresentTime = presentedAt;
+
+                        releaseOutput(item);
+                        output.pop_front();
+                        presented = true;
+                    } else if (diagnostics) {
+                        PlayoutTrace::Event event{Outcome::Refused,Timer::Now(),item.sourceTime,
+                                                  item.pts,output.size(),item.generated};
+                        event.submit = submit;
+                        event.slotWait = slotWait;
+                        record(event);
+                    }
+                }
+                if (presented) didPresent = true;
+                return presented;
+            };
+
             // Drain capture before waiting for a DXGI presentation slot.
             double captureTime = 0.0;
             bool newReal = false;
@@ -787,6 +906,7 @@ void Engine::PresentLoop(std::stop_token st) {
                             !s.generatedOnlyOutput && s.pacingPreset == PacingPreset::Responsive &&
                             s.fgQuality == FgQuality::Balanced &&
                             s.fgMode == FgMode::X2;
+                        tryPresentDue();
                         frameGen_.OnNewRealFrame(realTex_, realView_, delta, contourAb);
                         if (frameGen_.ContourAbActive()) ++contourAbPairs;
 #else
@@ -914,6 +1034,7 @@ void Engine::PresentLoop(std::stop_token st) {
                         outputFactor == 2 && !s.predictive && !generatedOnlyOutput;
 #endif
                     for (size_t i = 0; i < schedule.count; ++i) {
+                        tryPresentDue();
                         const ScheduledFrame& scheduled = schedule.frames[i];
                         if (scheduled.generated) {
                             const bool intermediate = scheduled.t < 1.0;
@@ -969,120 +1090,7 @@ void Engine::PresentLoop(std::stop_token st) {
                 lastSourceTime = captureTime;
             }
 
-            const double now = Timer::Now();
-            const auto gate = currentGate();
-            size_t dueCount = 0;
-            while (dueCount < output.size() && output[dueCount].pts <= now)
-                ++dueCount;
-
-            bool didPresent = false;
-            const bool eligible = dueCount > 0 && gate.Open(now);
-            const bool acquired = eligible && presenter_.TryAcquireFrameSlot();
-            if (diagnostics && dueCount)
-                diagnostics->Poll(now,gate.anchor,gate.interval,dueCount,eligible,acquired,
-                                  presenter_.OutputQueueTarget(),presenter_.HasWaitableSlot(),gate.fromStart);
-            if (!eligible) {
-                firstSlotMiss = 0.0;
-            } else if (!acquired) {
-                if (firstSlotMiss == 0.0) firstSlotMiss = now;
-                ++slotMisses;
-            } else {
-                const double slotWait = firstSlotMiss > 0.0 ? now - firstSlotMiss : 0.0;
-                firstSlotMiss = 0.0;
-                while (dueCount > 1) {
-                    dropOldestOutput(true,now);
-                    --dueCount;
-                }
-
-                const QueuedOutput item = output.front();
-                ID3D11Texture2D* frame = slots[item.slot].texture.Get();
-
-                HudState hud = stats.Snapshot();
-                hud.extendedOverlay = s.overlayMode == OverlayMode::Extended;
-                hud.sessionSeconds = static_cast<float>(std::max(0.0, now - activationStarted));
-                hud.qualityLabel = Settings::FgQualityName(s.fgQuality);
-                hud.generationFailures = static_cast<float>(generationFailures);
-                if (s.fgMode == FgMode::Off) {
-                    hud.fgLabel = L"OFF";
-                } else {
-                    const int hudFactor = FrameFactor(s.fgMode) + (s.predictive ? 1 : 0);
-                    hud.fgLabel = L"x" + std::to_wstring(hudFactor);
-                }
-                if (adaptive) hud.fgLabel = L"Auto " + std::to_wstring(int(std::round(targetHz)));
-                hud.outputQueueDepth = static_cast<float>(output.size());
-                hud.outputQueueTarget = static_cast<float>(outputQueueTarget);
-                hud.outputQueueCapacity = static_cast<float>(outputQueueLimit);
-                hud.dxgiFrameLimit = static_cast<float>(presenter_.OutputQueueTarget());
-                if (wgcStats)
-                    hud.captureQueueDepth = static_cast<float>(wgcStats->PendingCount());
-
-                const bool useVSync =
-                    s.presentMode == PresentMode::VSync ||
-                    (s.presentMode == PresentMode::ImmediateTearing &&
-                     !presenter_.TearingSupported());
-                const bool allowTearing =
-                    s.presentMode == PresentMode::ImmediateTearing &&
-                    presenter_.TearingSupported();
-                // Anchor even refused host calls, not missed polls. Only accepted
-                // returns update lastPresentTime and the age/gap measurements.
-                const double submit = Timer::Now();
-                const bool accepted = s.showHud
-                    ? presenter_.Present(frame, useVSync, allowTearing, &hud)
-                    : presenter_.Present(frame, useVSync, allowTearing, nullptr);
-
-                lastSubmitTime = submit;
-                if (gate.fromStart) {
-                    ++hostGateAttempts;
-                    if (gate.anchor > 0.) {
-                        const double gap = submit - gate.anchor;
-                        if (minHostStartGap == 0. || gap < minHostStartGap) minHostStartGap = gap;
-                        if (!gate.Open(submit)) ++earlyHostStarts;
-                    }
-                }
-                if (accepted) {
-                    ++presents;
-                    ++totalPresents;
-                    if (responsiveX2 && presenter_.OutputQueueTarget() == 2u) ++twoSlotPresents;
-                    if (item.renderedEndpoint) ++acceptedRenderedEndpoints;
-                    if (item.generated) {
-                        ++generatedPresented;
-                        ++totalGeneratedPresented;
-                    }
-                    const double presentedAt = Timer::Now();
-                    presentTimes.push_back(presentedAt);
-                    if (presentTimes.size() > kPresentTimeWindow) {
-                        presentTimes.pop_front();
-                    }
-                    presentLateness.Push(std::max(0.0, presentedAt - item.pts));
-                    stats.OnPresent(presentedAt);
-                    stats.OnFrameLatency(std::max(0.0, presentedAt - item.sourceTime));
-                    if (activeCaptureDiagnostics) {
-                        if (readyQueueTrace && item.enqueuedAt >= tracingStarted && item.enqueuedAt > 0.)
-                            readyQueueTrace->enqueueToSubmit.Push(submit - item.enqueuedAt);
-                        PlayoutTrace::Event event{Outcome::Accepted,presentedAt,item.sourceTime,
-                                                  item.pts,output.size(),item.generated};
-                        event.submit = submit;
-                        event.slotWait = slotWait;
-                        record(event);
-                        if (trace.size() >= 4096) trace.pop_front();
-                        trace.push_back({item.sourceTime,item.pts,presentedAt,
-                            frameGen_.FlowGpuMs(),frameGen_.BlendGpuMs(),item.generated,
-                            output.size(),totalOutputDropped,submit,slotWait,presenter_.OutputQueueTarget()});
-                    }
-                    lastPresentTime = presentedAt;
-
-                    releaseOutput(item);
-                    output.pop_front();
-                    didPresent = true;
-                } else if (diagnostics) {
-                    PlayoutTrace::Event event{Outcome::Refused,Timer::Now(),item.sourceTime,
-                                              item.pts,output.size(),item.generated};
-                    event.submit = submit;
-                    event.slotWait = slotWait;
-                    record(event);
-                }
-            }
-
+            tryPresentDue();
             const double statsNow = Timer::Now();
             if (statsNow - lastStatUpdate >= 1.0) {
                 const double elapsed = std::max(statsNow - lastStatUpdate, 1e-3);

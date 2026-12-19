@@ -286,7 +286,7 @@ void CS_IFRDec_DwMoe(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
         GroupMemoryBarrierWithGroupSync();
 
         if (inBounds) {
-            float4 acc = float4(gWeights[dwBase + s]);
+            float16_t4 acc = gWeights[dwBase + s];
             uint wBase = dwBase + mslices + s * 9u;
             [unroll]
             for (int ky = 0; ky < 3; ++ky) {
@@ -294,10 +294,10 @@ void CS_IFRDec_DwMoe(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
                 [unroll]
                 for (int kx = 0; kx < 3; ++kx) {
                     uint tx = gtid.x + (uint)(kx * dil);
-                    acc += float4(gsDwTile[ty][tx] * gWeights[wBase + (uint)(ky * 3 + kx)]);
+                    acc += gsDwTile[ty][tx] * gWeights[wBase + (uint)(ky * 3 + kx)];
                 }
             }
-            dwOut[s] = float16_t4(acc);
+            dwOut[s] = acc;
         }
         GroupMemoryBarrierWithGroupSync();
     }
@@ -306,18 +306,18 @@ void CS_IFRDec_DwMoe(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
 
     const uint moeBase = gMoeOffset;
     for (uint os = 0; os < mslices; ++os) {
-        float4 acc = float4(gActiveMoe[moeBase + os]);
+        float16_t4 acc = gActiveMoe[moeBase + os];
         [unroll]
         for (uint lane = 0; lane < 4; ++lane) {
             uint oc = os * 4u + lane;
             uint wBase = moeBase + mslices + oc * mslices;
-            float sum = 0.0f;
+            float16_t sum = 0.0h;
             for (uint isl = 0; isl < mslices; ++isl) {
-                sum += (float)dot(dwOut[isl], gActiveMoe[wBase + isl]);
+                sum += dot(dwOut[isl], gActiveMoe[wBase + isl]);
             }
             acc[lane] += sum;
         }
-        float16_t4 r = LeakyRelu01(float16_t4(acc));
+        float16_t4 r = LeakyRelu01(acc);
         if (addResidual) {
             r += gAuxIn0.Load(int4(tid.xy, (int)os, 0));
         }
@@ -404,54 +404,56 @@ void CS_IFRDec_Out(uint3 tid : SV_DispatchThreadID) {
         priorMask = (float)gAuxIn1.Load(int4(tid.xy, 1, 0)).x;
     }
 
-    // Cache current pixel slices for fast 1x1 path
-    float16_t4 center[12];
-    if (gOutKernel == 1u) {
-        for (uint isl = 0; isl < mslices; ++isl) {
-            center[isl] = gAuxIn0.Load(int4(tid.xy, (int)isl, 0));
-        }
+    // Inverted loop (isl outer, os inner) with FP16 accumulators: loads each
+    // 3x3 patch ONCE instead of oslices times (8-10x fewer texture loads on d32/d16).
+    float16_t4 outAcc[12];
+    for (uint os0 = 0; os0 < oslices; ++os0) {
+        outAcc[os0] = gWeights[outBase + os0];
     }
 
-    for (uint os = 0; os < oslices; ++os) {
-        float4 acc = float4(gWeights[outBase + os]);
-        if (gOutKernel == 1u) {
-            [unroll]
-            for (uint lane = 0; lane < 4; ++lane) {
-                uint oc = os * 4u + lane;
-                if (oc < gOutCh) {
-                    uint wBase = outBase + oslices + oc * mslices;
-                    float sum = 0.0f;
-                    for (uint isl = 0; isl < mslices; ++isl) {
-                        sum += (float)dot(center[isl], gWeights[wBase + isl]);
+    if (gOutKernel == 1u) {
+        for (uint isl = 0; isl < mslices; ++isl) {
+            float16_t4 xv = gAuxIn0.Load(int4(tid.xy, (int)isl, 0));
+            for (uint os = 0; os < oslices; ++os) {
+                [unroll]
+                for (uint lane = 0; lane < 4; ++lane) {
+                    uint oc = os * 4u + lane;
+                    if (oc < gOutCh) {
+                        outAcc[os][lane] += dot(xv, gWeights[outBase + oslices + oc * mslices + isl]);
                     }
-                    acc[lane] += sum;
                 }
             }
-        } else {
-            for (uint isl = 0; isl < mslices; ++isl) {
-                float16_t4 patch[9];
+        }
+    } else {
+        for (uint isl = 0; isl < mslices; ++isl) {
+            float16_t4 patch[9];
+            [unroll]
+            for (int ky = 0; ky < 3; ++ky) {
                 [unroll]
-                for (int ky = 0; ky < 3; ++ky) {
-                    [unroll]
-                    for (int kx = 0; kx < 3; ++kx) {
-                        patch[ky * 3 + kx] = LoadZeroPad(gAuxIn0, int2(tid.xy) + int2(kx - 1, ky - 1), isl, sz);
-                    }
+                for (int kx = 0; kx < 3; ++kx) {
+                    patch[ky * 3 + kx] = LoadZeroPad(gAuxIn0, int2(tid.xy) + int2(kx - 1, ky - 1), isl, sz);
                 }
+            }
+            for (uint os = 0; os < oslices; ++os) {
                 [unroll]
                 for (uint lane = 0; lane < 4; ++lane) {
                     uint oc = os * 4u + lane;
                     if (oc < gOutCh) {
                         uint wBase = outBase + oslices + (oc * mslices + isl) * 9u;
-                        float sum = 0.0f;
+                        float16_t sum = 0.0h;
                         [unroll]
                         for (uint k = 0; k < 9; ++k) {
-                            sum += (float)dot(patch[k], gWeights[wBase + k]);
+                            sum += dot(patch[k], gWeights[wBase + k]);
                         }
-                        acc[lane] += sum;
+                        outAcc[os][lane] += sum;
                     }
                 }
             }
         }
+    }
+
+    for (uint os = 0; os < oslices; ++os) {
+        float4 acc = float4(outAcc[os]);
 
         // Add upsampled flow/mask prior to channels 0..4 (for d16..d2)
         if ((gLevelFlags & 1u) == 0u) {

@@ -78,10 +78,10 @@ void CS_PostWarpSynthLite(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_Group
             x[6] = float16_t4(s3.w, s4.x, s4.y, s4.z);
             x[7] = float16_t4(s4.w, s5.x, (float16_t)0.0h, (float16_t)0.0h);
 
-            float4 acc[4];
+            float16_t4 acc[4];
             [unroll]
             for (uint os = 0; os < 4; ++os) {
-                acc[os] = float4(gWeights[inProjBase + os]);
+                acc[os] = gWeights[inProjBase + os];
             }
             const uint wStart = inProjBase + 4u;
             [unroll]
@@ -90,15 +90,15 @@ void CS_PostWarpSynthLite(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_Group
                 [unroll]
                 for (uint os = 0; os < 4; ++os) {
                     uint ocBase = os * 4u;
-                    acc[os].x += (float)dot(xv, gWeights[wStart + (ocBase + 0u) * 8u + isl]);
-                    acc[os].y += (float)dot(xv, gWeights[wStart + (ocBase + 1u) * 8u + isl]);
-                    acc[os].z += (float)dot(xv, gWeights[wStart + (ocBase + 2u) * 8u + isl]);
-                    acc[os].w += (float)dot(xv, gWeights[wStart + (ocBase + 3u) * 8u + isl]);
+                    acc[os].x += dot(xv, gWeights[wStart + (ocBase + 0u) * 8u + isl]);
+                    acc[os].y += dot(xv, gWeights[wStart + (ocBase + 1u) * 8u + isl]);
+                    acc[os].z += dot(xv, gWeights[wStart + (ocBase + 2u) * 8u + isl]);
+                    acc[os].w += dot(xv, gWeights[wStart + (ocBase + 3u) * 8u + isl]);
                 }
             }
             [unroll]
             for (uint os = 0; os < 4; ++os) {
-                gsSynthH[ty][tx][os] = LeakyRelu01(float16_t4(acc[os]));
+                gsSynthH[ty][tx][os] = LeakyRelu01(acc[os]);
             }
         }
     }
@@ -141,12 +141,6 @@ void CS_PostWarpSynthLite(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_Group
     float maskFinal = mskCenter + synOut.x;
     float3 resFinal = 0.25f * tanh(synOut.yzw);
 
-    float2 uv0 = (float2(tid.xy) + 0.5f) * invSz4;
-    float3 p4 = gPrevRgb.SampleLevel(gLinearClamp, uv0, 0).rgb;
-    float3 c4 = gCurRgb.SampleLevel(gLinearClamp, uv0, 0).rgb;
-    float guideLr = 0.5f * (dot(p4, float3(0.299f, 0.587f, 0.114f)) + dot(c4, float3(0.299f, 0.587f, 0.114f)));
-
     gPacked4Out[uint3(tid.xy, 0)] = s0Center;
     gPacked4Out[uint3(tid.xy, 1)] = float16_t4((float16_t)maskFinal, (float16_t)resFinal.r, (float16_t)resFinal.g, (float16_t)resFinal.b);
-    gPacked4Out[uint3(tid.xy, 2)] = float16_t4((float16_t)guideLr, (float16_t)0.0h, (float16_t)0.0h, (float16_t)0.0h);
 }
