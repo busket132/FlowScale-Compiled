@@ -791,6 +791,46 @@ static void TestAdaptiveClock() {
     CHECK(FramePacingScheduler::Adaptive(1.,2.,0.,next,false).count==0);
     CHECK(FramePacingScheduler::Adaptive(1.,1.005,60.,next,false).count==0);
     CHECK(FramePacingScheduler::Adaptive(1.005,1.020,60.,next,false).count==1);
+
+    // Real-frame passthrough under WGC-like jitter: 60->120 and 60->90 should
+    // reuse real endpoints (generated=false) instead of warping 100% of frames,
+    // while keeping output PTS spacing strictly uniform.
+    {
+        double jNext = 0.0, jPrev = 100.0;
+        int realCount = 0, genCount = 0;
+        double start = 100.0;
+        for (int i = 0; i < 600; ++i) {
+            const double jitter = ((i % 3) - 1) * 0.0004; // +-0.4 ms WGC jitter
+            const double end = 100.0 + double(i + 1) / 60.0 + jitter;
+            const auto p120 = FramePacingScheduler::Adaptive(start, end, 120.0, jNext, false);
+            for (size_t j = 0; j < p120.count; ++j) {
+                const auto& f = p120.frames[j];
+                CHECK(Near(f.pts - jPrev, 1.0 / 120.0, 1e-7));
+                jPrev = f.pts;
+                if (f.generated) ++genCount; else ++realCount;
+            }
+            start = end;
+        }
+        CHECK(realCount >= 550 && genCount <= 650);
+    }
+    {
+        double jNext = 0.0, jPrev = 200.0;
+        int realCount = 0, genCount = 0;
+        double start = 200.0;
+        for (int i = 0; i < 600; ++i) {
+            const double jitter = ((i % 5) - 2) * 0.00025;
+            const double end = 200.0 + double(i + 1) / 60.0 + jitter;
+            const auto p90 = FramePacingScheduler::Adaptive(start, end, 90.0, jNext, false);
+            for (size_t j = 0; j < p90.count; ++j) {
+                const auto& f = p90.frames[j];
+                CHECK(Near(f.pts - jPrev, 1.0 / 90.0, 1e-7));
+                jPrev = f.pts;
+                if (f.generated) ++genCount; else ++realCount;
+            }
+            start = end;
+        }
+        CHECK(realCount >= 280 && genCount <= 620);
+    }
 }
 
 static void TestBurstAndRecovery() {

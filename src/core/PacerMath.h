@@ -225,12 +225,24 @@ public:
             }
             return result;
         }
-        if (!std::isfinite(next) || next <= start + 1e-8 || next > start + period + 1e-8)
+        // Symmetric real-frame snap window around `end` (up to 10% of source
+        // interval, capped at 25% of an output period) so near-aligned ticks
+        // (e.g. 59.94->120, 60->90, 30->50 with WGC jitter) reuse the real
+        // frame at zero warp cost while keeping `pts = next` strictly uniform.
+        const double snapMargin = renderEndpoint
+            ? 0.0
+            : std::min(0.10 * span, 0.25 * period);
+        if (!std::isfinite(next) || next <= start + 1e-8 ||
+            next > start + period + 0.25 * period + 1e-8)
             next = start + period;
-        while (next <= end + 1e-8 && result.count < static_cast<std::size_t>(safeMax)) {
-            const bool endpoint = next >= end - 1e-8;
+        while (next <= end + snapMargin + 1e-8 &&
+               result.count < static_cast<std::size_t>(safeMax)) {
+            const bool exactEnd = std::abs(next - end) <= 1e-8;
+            const bool endpoint = exactEnd || (!renderEndpoint && next >= end - snapMargin - 1e-8);
+            const double rawT = (next - start) / span;
             result.frames[result.count++] = {
-                endpoint ? 1.0 : (next - start) / span, endpoint ? end : next,
+                endpoint ? 1.0 : std::clamp(rawT, 1e-6, 1.0 - 1e-6),
+                exactEnd ? end : next,
                 renderEndpoint || !endpoint };
             next += period;
         }
