@@ -35,8 +35,10 @@ struct ScheduledFrame {
     bool generated = false;
 };
 
+inline constexpr int kMaxAdaptiveFactor = 12;
+
 struct FrameSchedule {
-    std::array<ScheduledFrame, 5> frames{};
+    std::array<ScheduledFrame, 16> frames{};
     std::size_t count = 0;
 };
 
@@ -45,8 +47,8 @@ struct FrameSchedule {
 inline size_t BurstCapacity(size_t target, int factor, size_t maxSlots) {
     target = std::min(target, maxSlots);
     if (factor < 2) return target;
-    const size_t reserve = static_cast<size_t>(std::clamp(factor,2,5)) + 1;
-    return target + std::min(reserve, maxSlots-target);
+    const size_t reserve = static_cast<size_t>(std::clamp(factor, 2, kMaxAdaptiveFactor)) + 1;
+    return target + std::min(reserve, maxSlots - target);
 }
 
 // After a stall the old phase can put an entire new segment in the past.
@@ -201,27 +203,35 @@ public:
         return result;
     }
 
-    // Keep an absolute output clock across pairs. At 60 -> 144, for
-    // example, a pair may have two or three samples at nonuniform phases.
+    // LSFG-style fractional Adaptive clock: keeps an absolute target-FPS output
+    // clock across source intervals up to maxFactor (default 12x, supporting
+    // 24->165, 30->165, 48->165, 60->165, 30->240, and fluctuating framerates).
     static FrameSchedule Adaptive(double start, double end, double hz,
-                                  double& next, bool renderEndpoint) {
+                                  double& next, bool renderEndpoint,
+                                  int maxFactor = kMaxAdaptiveFactor) {
         FrameSchedule result{};
+        const int safeMax = std::clamp(maxFactor, 2, kMaxAdaptiveFactor);
         if (!std::isfinite(start) || !std::isfinite(end) || end <= start ||
             !std::isfinite(hz) || hz <= 0.0) { next = 0.0; return result; }
         const double period = 1.0 / hz;
         const double span = end - start;
-        if (span > period * 4.0 + 1e-8) {
+        if (span > period * double(safeMax) + 1e-8) {
             next = 0.0;
-            return renderEndpoint ? BuildGeneratedOnlySegment(start,end,4)
-                                  : BuildSegment(start,end,4);
+            for (int slot = 1; slot <= safeMax; ++slot) {
+                const double t = double(slot) / double(safeMax);
+                result.frames[result.count++] = {
+                    t, start + span * t, renderEndpoint || (slot < safeMax)
+                };
+            }
+            return result;
         }
         if (!std::isfinite(next) || next <= start + 1e-8 || next > start + period + 1e-8)
             next = start + period;
-        while (next <= end + 1e-8 && result.count < 4) {
+        while (next <= end + 1e-8 && result.count < static_cast<std::size_t>(safeMax)) {
             const bool endpoint = next >= end - 1e-8;
             result.frames[result.count++] = {
-                endpoint ? 1.0 : (next-start)/span, endpoint ? end : next,
-                renderEndpoint || !endpoint};
+                endpoint ? 1.0 : (next - start) / span, endpoint ? end : next,
+                renderEndpoint || !endpoint };
             next += period;
         }
         return result;
@@ -246,7 +256,7 @@ inline double RecommendedPlayoutDelay(double sourceInterval, int factor,
                                       double refreshHz,
                                       double minDelay = 0.008,
                                       double maxDelay = 0.120) {
-    const int safeFactor = std::clamp(factor, 1, 5);
+    const int safeFactor = std::clamp(factor, 1, kMaxAdaptiveFactor);
     const double interval = std::isfinite(sourceInterval)
         ? std::clamp(sourceInterval, 0.0, 0.250) : 0.0;
     const double flow = std::isfinite(flowGpuMs)

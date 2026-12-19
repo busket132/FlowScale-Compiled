@@ -253,8 +253,8 @@ void Engine::PresentLoop(std::stop_token st) {
     };
 
     // Total memory bound, including temporary burst reserve.
-    constexpr size_t kMaxOutputQueue = 10;
-    constexpr size_t kMaxOutputSlots = 10;
+    constexpr size_t kMaxOutputQueue = 16;
+    constexpr size_t kMaxOutputSlots = 16;
     constexpr double kMinPlayoutDelay = 0.008;
     constexpr double kMaxPlayoutDelay = 0.120;
 
@@ -698,12 +698,12 @@ void Engine::PresentLoop(std::stop_token st) {
 
                 const int configuredFactor = FrameFactor(s.fgMode);
                 const double ratio = sourceIntervalEma * targetHz;
-                if (!adaptive || !validSourceDelta || sourceIntervalEma > .100 || ratio <= 1.0)
+                if (!adaptive || !validSourceDelta || sourceIntervalEma > .125 || ratio <= 1.0)
                     adaptiveGenerating = false;
                 else if (ratio > 1.03)
                     adaptiveGenerating = true;
                 const int factor = adaptive ? (adaptiveGenerating
-                    ? std::clamp(int(std::ceil(ratio)),2,4) : 1) : configuredFactor;
+                    ? std::clamp(int(std::ceil(ratio)), 2, kMaxAdaptiveFactor) : 1) : configuredFactor;
                 const int outputFactor = (!adaptive && s.fgMode != FgMode::Off && s.predictive)
                     ? factor + 1 : factor;
                 const double queueSegments = s.pacingPreset == PacingPreset::Responsive ? 1.0

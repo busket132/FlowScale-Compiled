@@ -758,7 +758,8 @@ static void TestSmoothMotionRecovery() {
 }
 
 static void TestAdaptiveClock() {
-    for (auto rates : {std::pair{20,80}, {27,60}, {60,144}, {50,75}, {24,90}}) {
+    for (auto rates : {std::pair{20,80}, {27,60}, {60,144}, {50,75}, {24,90},
+                       {24,165}, {30,165}, {48,165}, {60,165}, {30,240}}) {
         const auto [source,target] = rates;
         double next = 0.0, previous = 67716.0;
         int count = 0;
@@ -766,7 +767,7 @@ static void TestAdaptiveClock() {
             const double start = 67716.0 + double(i)/source;
             const auto plan = FramePacingScheduler::Adaptive(start, start+1.0/source,
                                                               target,next,false);
-            CHECK(plan.count <= 4);
+            CHECK(plan.count <= static_cast<size_t>(kMaxAdaptiveFactor));
             for (size_t j=0; j<plan.count; ++j) {
                 const auto& f = plan.frames[j];
                 CHECK(f.t > 0.0 && f.t <= 1.0);
@@ -780,10 +781,12 @@ static void TestAdaptiveClock() {
     }
     double next=0.;
     const auto plan = FramePacingScheduler::Adaptive(1.,1.05,144.,next,true);
-    CHECK(plan.count==4 && plan.frames[3].generated && plan.frames[3].t==1.);
-    CHECK(FramePacingScheduler::Superseded(plan,0,1.026));
-    CHECK(!FramePacingScheduler::Superseded(plan,1,1.026));
-    CHECK(!FramePacingScheduler::Superseded(plan,3,2.0));
+    CHECK(plan.count==7 && plan.frames[6].generated && plan.frames[6].t < 1.0);
+    const auto capped = FramePacingScheduler::Adaptive(1.,1.10,200.,next,true);
+    CHECK(capped.count==12 && capped.frames[11].generated && capped.frames[11].t==1.);
+    CHECK(FramePacingScheduler::Superseded(plan,0,1.015));
+    CHECK(!FramePacingScheduler::Superseded(plan,1,1.014));
+    CHECK(!FramePacingScheduler::Superseded(plan,6,2.0));
     CHECK(FramePacingScheduler::Adaptive(2.,1.,60.,next,false).count==0);
     CHECK(FramePacingScheduler::Adaptive(1.,2.,0.,next,false).count==0);
     CHECK(FramePacingScheduler::Adaptive(1.,1.005,60.,next,false).count==0);
