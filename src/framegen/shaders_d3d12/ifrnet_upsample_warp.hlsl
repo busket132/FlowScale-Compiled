@@ -1,30 +1,28 @@
-// OSFG / FlowIFRNet — FUSED Convex 3x3 2x Upsampler + Soft-Occlusion Bidirectional Warp (D3D12 cs_6_2).
-// Optimized drop-in for Intel Iris Xe / low-bandwidth GPUs (exact 1:1 math parity):
-//   - Cooperatively caches gPacked2 (<= 7x7 tile) in groupshared memory (up to ~50x fewer gPacked2 loads)
-//   - Evaluates 9-tap gUpMask softmax + 3x3 convex sum ONCE per unique flowFull pixel per 8x8 tile
-//     (4x..7x fewer gUpMask loads & exp() calls at 35%..50% flow scale, zero C++ changes required!)
+// OSFG / FlowIFRNet & FlowIFRNetLite — Fused Upsampler + Soft-Occlusion Bidirectional Warp (D3D12 cs_6_2).
+//   - CS_ConvexUpsampleAndWarp (FSNW v7): groupshared 7x7 gPacked2 + deduplicated 9-tap softmax per flowPx
+//   - CS_BilateralUpsampleAndWarp (FSNW v8): 4-tap Lorentzian edge-aware joint bilateral upsample from 1/4 res
 #include "ifrnet_common.hlsli"
 
 cbuffer WarpCb : register(b0) {
     uint2  gOutSize;    // Full output resolution (e.g. 2560 x 1440)
-    uint2  gHalfSize;   // d2 resolution (e.g. 768 x 432 at 60% flow scale, or 640 x 360 at 50%)
-    float2 gFlowScale;  // Scale from flow-grid full-res (2*gHalfSize) to gOutSize (e.g. 2560/1536)
+    uint2  gHalfSize;   // v7: d2 res (1/2 flow); v8: d4 res (1/4 flow, e.g. 320 x 180)
+    float2 gFlowScale;  // v7: outSize/(2*gHalfSize); v8: outSize/gHalfSize
     float  gTParam;     // Target interpolation time t in [0, 1]
     float  _pad;
 };
 
 Texture2D<float4>           gPrevRgb     : register(t0);
 Texture2D<float4>           gCurRgb      : register(t1);
-Texture2DArray<float16_t4>  gPacked2     : register(t2); // 2 slices: [f01*2, f10*2], [mask_2, res_2.rgb]
-Texture2DArray<float16_t4>  gUpMask      : register(t3); // 9 slices (36ch): k*4 + sy*2 + sx
+Texture2DArray<float16_t4>  gPacked2     : register(t2); // v7: 2 slices packed_2; v8: 3 slices packed_4 (+ guide_lr)
+Texture2DArray<float16_t4>  gUpMask      : register(t3); // v7 only: 9 slices (36ch)
 RWTexture2D<unorm float4>   gOutRgba     : register(u0);
 SamplerState                gLinearClamp : register(s0);
 
-// Groupshared caches for fast convex 3x3 upsampling (total ~2.8 KB — zero occupancy penalty)
-groupshared float16_t4 gsP0[7][7];   // gPacked2 slice 0 covering [minBase2 - 1 .. maxBase2 + 1]
-groupshared float16_t4 gsP1[7][7];   // gPacked2 slice 1 covering [minBase2 - 1 .. maxBase2 + 1]
-groupshared float4     gsAcc0[8][8]; // Upsampled [f01.xy, f10.xy] per unique flowPx in group
-groupshared float4     gsAcc1[8][8]; // Upsampled [mask_logit, res.rgb] per unique flowPx in group
+// Groupshared caches for fast convex 3x3 upsampling (v7)
+groupshared float16_t4 gsP0[7][7];
+groupshared float16_t4 gsP1[7][7];
+groupshared float4     gsAcc0[8][8];
+groupshared float4     gsAcc1[8][8];
 
 [numthreads(8, 8, 1)]
 void CS_ConvexUpsampleAndWarp(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
@@ -33,7 +31,6 @@ void CS_ConvexUpsampleAndWarp(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_G
     const int2 maxFlowCoord = int2(flowFull) - int2(1, 1);
     const int2 halfSz = (int2)gHalfSize;
 
-    // Uniform group-wide bounds in flowFull and gHalfSize coordinates
     const int2 gOrigin = int2(gid.xy) * 8;
     const int2 gEnd    = min(gOrigin + int2(7, 7), int2(gOutSize) - int2(1, 1));
 
@@ -45,7 +42,6 @@ void CS_ConvexUpsampleAndWarp(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_G
     const int2 maxBase2  = maxFlowPx >> 1;
     const int2 spanBase  = maxBase2 - minBase2 + int2(1, 1);
 
-    // Always true whenever flow scale <= 100% (100% uniform across all 64 threads in the group)
     const bool useFastShared = (spanFlow.x >= 1 && spanFlow.y >= 1 &&
                                 spanFlow.x <= 8 && spanFlow.y <= 8 &&
                                 spanBase.x >= 1 && spanBase.y >= 1 &&
@@ -58,7 +54,6 @@ void CS_ConvexUpsampleAndWarp(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_G
     float4 acc1 = 0.0f;
 
     if (useFastShared) {
-        // Step 1: Cooperative load of gPacked2 [minBase2 - 1 .. maxBase2 + 1] (<= 7x7 = 49 texels <= 64 threads)
         const uint pW = (uint)(spanBase.x + 2);
         const uint pH = (uint)(spanBase.y + 2);
         const uint pTotal = pW * pH;
@@ -76,7 +71,6 @@ void CS_ConvexUpsampleAndWarp(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_G
         }
         GroupMemoryBarrierWithGroupSync();
 
-        // Step 2: Evaluate 9-tap softmax + 3x3 convex sum ONCE per unique flowPx in this 8x8 tile
         const uint fW = (uint)spanFlow.x;
         const uint fTotal = fW * (uint)spanFlow.y;
         if (lid < fTotal) {
@@ -105,7 +99,7 @@ void CS_ConvexUpsampleAndWarp(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_G
             }
             const float invSum = 1.0f / max(sumW, 1e-12f);
 
-            int2 locB = b2 - minBase2; // offset into gsP0/gsP1 (shifted by +1 for border halo)
+            int2 locB = b2 - minBase2;
             float4 a0 = 0.0f;
             float4 a1 = 0.0f;
             [unroll]
@@ -132,7 +126,6 @@ void CS_ConvexUpsampleAndWarp(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_G
     } else {
         if (!inBounds) return;
 
-        // Direct fallback (only used if flow scale > 100%)
         const float2 fPos = (float2(tid.xy) + 0.5f) * ratio - 0.5f;
         const int2 flowPx = clamp(int2(round(fPos)), int2(0, 0), maxFlowCoord);
         const int2 base2 = flowPx >> 1;
@@ -171,7 +164,6 @@ void CS_ConvexUpsampleAndWarp(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_G
         }
     }
 
-    // Scale cached midpoint flow (t=0.5) to requested time t
     const float tClamped = saturate(gTParam);
     const float sA = 2.0f * tClamped;
     const float sB = 2.0f * (1.0f - tClamped);
@@ -188,7 +180,6 @@ void CS_ConvexUpsampleAndWarp(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_G
     const float3 wA = gPrevRgb.SampleLevel(gLinearClamp, uvA, 0).rgb;
     const float3 wB = gCurRgb.SampleLevel(gLinearClamp, uvB, 0).rgb;
 
-    // Fade residual gently toward real endpoints (1.0 at t=0.5, 0.0 at t=0 or t=1)
     const float midWeight = saturate(4.0f * tClamped * (1.0f - tClamped));
     const float3 diff = abs(wA - wB);
     const float err = (diff.r + diff.g + diff.b) * (1.0f / 3.0f);
@@ -196,7 +187,92 @@ void CS_ConvexUpsampleAndWarp(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_G
     const float failFade = 1.0f - SmoothstepF(0.22f, 0.42f, err);
     const float3 resGated = resFull * (occ * failFade * midWeight);
 
-    // Distance-aware visibility mask (exact sigmoid(maskLogit) at t=0.5)
+    const float maskSig = SigmoidF(maskLogit);
+    const float wa = maskSig * (1.0f - tClamped);
+    const float wb = (1.0f - maskSig) * tClamped;
+    const float blendA = wa / max(wa + wb, 1e-5f);
+
+    const float3 outRgb = saturate(wA * blendA + wB * (1.0f - blendA) + resGated);
+    gOutRgba[tid.xy] = float4(outRgb, 1.0f);
+}
+
+// ===========================================================================
+// FSNW v8 (FlowIFRNetLite): 4-Tap Lorentzian Joint Bilateral Upsample + Warp
+// Exact 1:1 math parity with joint_bilateral_upsample(sigma=0.06) in train_triplets.py.
+// Barrier-free for maximum wave occupancy on Intel Iris Xe (~1.3-1.6 ms at 1440p).
+// ===========================================================================
+[numthreads(8, 8, 1)]
+void CS_BilateralUpsampleAndWarp(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= gOutSize.x || tid.y >= gOutSize.y) return;
+
+    const float2 invOut = 1.0f / float2(gOutSize);
+    const float2 qSizeF = float2(gHalfSize); // 1/4 flow grid size (w4, h4)
+    const int2   qMax   = int2(gHalfSize) - int2(1, 1);
+
+    // High-res edge-aware luma guide at output pixel
+    const float2 uv0 = (float2(tid.xy) + 0.5f) * invOut;
+    const float3 a0 = gPrevRgb.SampleLevel(gLinearClamp, uv0, 0).rgb;
+    const float3 b0 = gCurRgb.SampleLevel(gLinearClamp, uv0, 0).rgb;
+    const float  guideHr = 0.5f * (dot(a0, float3(0.299f, 0.587f, 0.114f)) + dot(b0, float3(0.299f, 0.587f, 0.114f)));
+
+    // Continuous 1/4-grid coordinate matching PyTorch align_corners=False
+    const float2 fPos = clamp((float2(tid.xy) + 0.5f) * (qSizeF * invOut) - 0.5f, float2(0.0f, 0.0f), qSizeF - 1.0f);
+    const int2   p0   = int2(floor(fPos));
+    const int2   p1   = min(p0 + int2(1, 1), qMax);
+    const float2 wf   = fPos - float2(p0);
+
+    // Load 4 corners of packed_4 (slice 0=flows, slice 1=mask+res, slice 2.x=guide_lr)
+    const float g00 = (float)gPacked2.Load(int4(p0.x, p0.y, 2, 0)).x;
+    const float g01 = (float)gPacked2.Load(int4(p1.x, p0.y, 2, 0)).x;
+    const float g10 = (float)gPacked2.Load(int4(p0.x, p1.y, 2, 0)).x;
+    const float g11 = (float)gPacked2.Load(int4(p1.x, p1.y, 2, 0)).x;
+
+    // Lorentzian bilateral weights: sigma = 0.06 -> 1 / sigma^2 = 277.777778
+    const float invSig2 = 277.777778f;
+    const float d00 = guideHr - g00;
+    const float d01 = guideHr - g01;
+    const float d10 = guideHr - g10;
+    const float d11 = guideHr - g11;
+
+    const float w00 = (1.0f - wf.x) * (1.0f - wf.y) / (1.0f + d00 * d00 * invSig2) + 1e-5f;
+    const float w01 = wf.x          * (1.0f - wf.y) / (1.0f + d01 * d01 * invSig2) + 1e-5f;
+    const float w10 = (1.0f - wf.x) * wf.y          / (1.0f + d10 * d10 * invSig2) + 1e-5f;
+    const float w11 = wf.x          * wf.y          / (1.0f + d11 * d11 * invSig2) + 1e-5f;
+    const float invW = 1.0f / (w00 + w01 + w10 + w11);
+
+    const float4 acc0 = (float4(gPacked2.Load(int4(p0.x, p0.y, 0, 0))) * w00 +
+                         float4(gPacked2.Load(int4(p1.x, p0.y, 0, 0))) * w01 +
+                         float4(gPacked2.Load(int4(p0.x, p1.y, 0, 0))) * w10 +
+                         float4(gPacked2.Load(int4(p1.x, p1.y, 0, 0))) * w11) * invW;
+
+    const float4 acc1 = (float4(gPacked2.Load(int4(p0.x, p0.y, 1, 0))) * w00 +
+                         float4(gPacked2.Load(int4(p1.x, p0.y, 1, 0))) * w01 +
+                         float4(gPacked2.Load(int4(p0.x, p1.y, 1, 0))) * w10 +
+                         float4(gPacked2.Load(int4(p1.x, p1.y, 1, 0))) * w11) * invW;
+
+    // Scale cached midpoint flow (t=0.5) to requested time t
+    const float tClamped = saturate(gTParam);
+    const float sA = 2.0f * tClamped;
+    const float sB = 2.0f * (1.0f - tClamped);
+
+    const float2 f01 = acc0.xy * gFlowScale * sA;
+    const float2 f10 = acc0.zw * gFlowScale * sB;
+    const float  maskLogit = acc1.x;
+    const float3 resFull   = acc1.yzw;
+
+    const float2 uvA = (float2(tid.xy) + 0.5f + f01) * invOut;
+    const float2 uvB = (float2(tid.xy) + 0.5f + f10) * invOut;
+
+    const float3 wA = gPrevRgb.SampleLevel(gLinearClamp, uvA, 0).rgb;
+    const float3 wB = gCurRgb.SampleLevel(gLinearClamp, uvB, 0).rgb;
+
+    const float midWeight = saturate(4.0f * tClamped * (1.0f - tClamped));
+    const float3 diff = abs(wA - wB);
+    const float err = (diff.r + diff.g + diff.b) * (1.0f / 3.0f);
+    const float occ = SmoothstepF(0.02f, 0.10f, err);
+    const float failFade = 1.0f - SmoothstepF(0.24f, 0.45f, err);
+    const float3 resGated = resFull * (occ * failFade * midWeight);
+
     const float maskSig = SigmoidF(maskLogit);
     const float wa = maskSig * (1.0f - tClamped);
     const float wb = (1.0f - maskSig) * tClamped;

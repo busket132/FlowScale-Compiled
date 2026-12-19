@@ -1,24 +1,26 @@
-// OSFG / FlowIFRNet — Multi-scale IFR Decoder (d32 -> d16 -> d8 -> d4 -> d2) in D3D12 cs_6_2 FP16.
-// Optimized drop-in for Intel Iris Xe / low-bandwidth GPUs (exact 1:1 math parity with FlowIFRNet):
-//   - CS_BuildInputLevel: caches fa/fb slices on d16 to eliminate 24 redundant SampleLevel calls/px
-//   - CS_IFRDec_InProj: inverted loop (loads each input slice ONCE instead of mslices times — 4x..12x less traffic)
-//   - CS_IFRDec_DwMoe & CS_IFRDec_Dw2Pw2Res: groupshared 10x10 / 12x12 tiling (~4x..5.7x fewer global loads)
+// OSFG / FlowIFRNet & FlowIFRNetLite — Multi-scale IFR Decoder in D3D12 cs_6_2 FP16.
+// Optimized for Intel Iris Xe / low-bandwidth GPUs (exact 1:1 math parity with PyTorch):
+//   - Dynamic featSlices (12 for v7 48ch, 10 for v8 40ch) in CS_BuildInputD32 & CS_BuildInputLevel
+//   - CS_IFRDec_InProj: inverted loop (loads each input slice ONCE instead of mslices times)
+//   - CS_IFRDec_DwMoe & CS_IFRDec_Dw2Pw2Res: groupshared 10x10 / 12x12 tiling
+//   - FSNW v8 (gLevelFlags & 8u): single-block IFRDecBlockLite adds residual (+ h) right inside CS_IFRDec_DwMoe
+//     and reads out_conv from gBaseLayer + 3 in CS_IFRDec_Out (skipping CS_IFRDec_Dw2Pw2Res completely!).
 #include "ifrnet_common.hlsli"
 
 cbuffer DecCb : register(b0) {
     uint2 gSize;        // Current level W, H
     uint2 gPrevSize;    // Coarser level W, H (for upsampling prior/ctx)
-    uint  gInCh;        // Logical input channels (133, 143, 102, 78, 54)
-    uint  gMidCh;       // cmid (48, 48, 32, 24, 16)
-    uint  gOutCh;       // cout (37, 37, 29, 21, 44)
-    uint  gFeatCh;      // Encoder feature channels at this level (48, 48, 32, 24, 16)
-    uint  gCtxInCh;     // Upsampled context channels from coarser level (0, 32, 32, 24, 16)
+    uint  gInCh;        // Logical input channels
+    uint  gMidCh;       // cmid (v7: 48..16; v8: 40, 32, 24, 20)
+    uint  gOutCh;       // cout (v7: 37..44; v8: 29, 29, 21, 21)
+    uint  gFeatCh;      // Encoder feature channels at this level (v7: 48..16; v8: 40, 40, 32, 24)
+    uint  gCtxInCh;     // Upsampled context channels from coarser level
     uint  gDwDilation;  // 2 for d32/d16, 1 for d8/d4/d2
     uint  gOutKernel;   // 3 for d32/d16, 1 for d8/d4/d2
-    uint  gBaseLayer;   // L_D32_IN / L_D16_IN / L_D8_IN / L_D4_IN / L_D2_IN
-    uint  gMoeOffset;   // MOE_OFF_D32 .. MOE_OFF_D2
+    uint  gBaseLayer;   // Layer index of in_proj for this block
+    uint  gMoeOffset;   // Offset in gActiveMoe
     float gTParam;      // Interpolation time t in (0, 1)
-    uint  gLevelFlags;  // bit0: isD32, bit1: isD16 (has warped corr), bit2: isD2 (final packed output)
+    uint  gLevelFlags;  // bit0: isD32, bit1: isD16 (warped corr), bit2: isD2 (v7 final split), bit3: isLite (v8)
     uint  _pad;
 };
 
@@ -30,7 +32,7 @@ Texture2DArray<float16_t4>   gFa           : register(t3); // Encoder features A
 Texture2DArray<float16_t4>   gFb           : register(t4); // Encoder features B at this level
 Texture2DArray<float16_t4>   gPrevOut      : register(t5); // Coarser decoder output [p(5), ctx(...)]
 Texture2DArray<float16_t4>   gAuxIn0       : register(t6); // Stage intermediate input 0 (assembled / h)
-Texture2DArray<float16_t4>   gAuxIn1       : register(t7); // Stage intermediate input 1 (dw / r)
+Texture2DArray<float16_t4>   gAuxIn1       : register(t7); // Stage intermediate input 1 (dw / r / prior_up)
 
 RWTexture2DArray<float16_t4> gOut0         : register(u0); // Primary output
 RWTexture2DArray<float16_t4> gOut1         : register(u1); // Optional secondary output (prior_up / up_mask)
@@ -41,7 +43,9 @@ SamplerState gLinearClamp : register(s0);
 groupshared float16_t4 gsDwTile[12][12];
 
 // ---------------------------------------------------------------------------
-// Pass A1: Assemble d32 input [fa32(48), fb32(48), corr_d1,2,4,8(36), t(1)] = 133ch (34 slices)
+// Pass A1: Assemble d32 input [fa32(featCh), fb32(featCh), corr_d1,2,4,8(36), t(1)]
+//   v7: 48+48+36+1 = 133ch (34 slices, featSlices = 12)
+//   v8: 40+40+36+1 = 117ch (30 slices, featSlices = 10)
 // ---------------------------------------------------------------------------
 [numthreads(8, 8, 1)]
 void CS_BuildInputD32(uint3 tid : SV_DispatchThreadID) {
@@ -49,17 +53,17 @@ void CS_BuildInputD32(uint3 tid : SV_DispatchThreadID) {
 
     const int2 p = int2(tid.xy);
     const int2 sz = (int2)gSize;
+    const uint featSlices = gFeatCh / 4u; // 12 (v7) or 10 (v8)
 
     float4 fa[12];
     float4 fbCenter[12];
     float sqA = 0.0f;
     float sqB0 = 0.0f;
-    [unroll]
-    for (uint s = 0; s < 12; ++s) {
-        float16_t4 a = gFa.Load(int4(p.x, p.y, s, 0));
-        float16_t4 b = gFb.Load(int4(p.x, p.y, s, 0));
-        gOut0[uint3(tid.xy, s)]      = a;
-        gOut0[uint3(tid.xy, 12 + s)] = b;
+    for (uint s = 0; s < featSlices; ++s) {
+        float16_t4 a = gFa.Load(int4(p.x, p.y, (int)s, 0));
+        float16_t4 b = gFb.Load(int4(p.x, p.y, (int)s, 0));
+        gOut0[uint3(tid.xy, s)]              = a;
+        gOut0[uint3(tid.xy, featSlices + s)] = b;
         fa[s] = float4(a);
         fbCenter[s] = float4(b);
         sqA  += dot(fa[s], fa[s]);
@@ -67,14 +71,13 @@ void CS_BuildInputD32(uint3 tid : SV_DispatchThreadID) {
     }
     float invA = rsqrt(sqA + 1e-4f);
     float dotCenter = 0.0f;
-    [unroll]
-    for (uint s = 0; s < 12; ++s) {
+    for (uint s = 0; s < featSlices; ++s) {
         fa[s] *= invA;
         dotCenter += dot(fa[s], fbCenter[s]);
     }
     const float corrCenter = dotCenter * rsqrt(sqB0 + 1e-4f);
 
-    // 36 correlation channels (d=1, 2, 4, 8) + 1 t channel = 37ch -> slices 24..33 (10 slices)
+    // 36 correlation channels (d=1, 2, 4, 8) + 1 t channel = 37ch -> 10 slices starting at featSlices*2
     float corrBuf[40];
     [unroll]
     for (uint i = 0; i < 40; ++i) corrBuf[i] = 0.0f;
@@ -94,9 +97,8 @@ void CS_BuildInputD32(uint3 tid : SV_DispatchThreadID) {
                     int2 q = clamp(p + int2(dx * dil, dy * dil), int2(0, 0), sz - 1);
                     float sqB = 0.0f;
                     float dotAB = 0.0f;
-                    [unroll]
-                    for (uint s = 0; s < 12; ++s) {
-                        float4 bv = float4(gFb.Load(int4(q.x, q.y, s, 0)));
+                    for (uint s = 0; s < featSlices; ++s) {
+                        float4 bv = float4(gFb.Load(int4(q.x, q.y, (int)s, 0)));
                         sqB += dot(bv, bv);
                         dotAB += dot(fa[s], bv);
                     }
@@ -107,9 +109,10 @@ void CS_BuildInputD32(uint3 tid : SV_DispatchThreadID) {
     }
     corrBuf[36] = gTParam;
 
+    const uint corrBaseSlice = featSlices * 2u;
     [unroll]
     for (uint cs = 0; cs < 10; ++cs) {
-        gOut0[uint3(tid.xy, 24 + cs)] = float16_t4(
+        gOut0[uint3(tid.xy, corrBaseSlice + cs)] = float16_t4(
             (float16_t)corrBuf[cs * 4 + 0],
             (float16_t)corrBuf[cs * 4 + 1],
             (float16_t)corrBuf[cs * 4 + 2],
@@ -148,7 +151,7 @@ void CS_BuildInputLevel(uint3 tid : SV_DispatchThreadID) {
 
     const bool isD16 = ((gLevelFlags & 2u) != 0u);
 
-    // 1) wfa (featSlices), 2) wfb (featSlices) — cache on d16 to avoid 24 redundant SampleLevel calls
+    // 1) wfa (featSlices), 2) wfb (featSlices) — cache on d16 to avoid redundant SampleLevel calls
     float4 na[12];
     float4 fbCenter[12];
     float sqA = 0.0f;
@@ -189,8 +192,7 @@ void CS_BuildInputLevel(uint3 tid : SV_DispatchThreadID) {
         // d16: [mask, t, corr0..corr8] = 11 floats -> 3 slices (tailBase + 1..3)
         float invA = rsqrt(sqA + 1e-4f);
         float dotCenter = 0.0f;
-        [unroll]
-        for (uint s = 0; s < 12; ++s) {
+        for (uint s = 0; s < featSlices; ++s) {
             na[s] *= invA;
             dotCenter += dot(na[s], fbCenter[s]);
         }
@@ -207,8 +209,7 @@ void CS_BuildInputLevel(uint3 tid : SV_DispatchThreadID) {
                     float2 uvBn = (float2(tid.xy) + 0.5f + f10 + float2((float)dx, (float)dy)) * invDst;
                     float sqB = 0.0f;
                     float d = 0.0f;
-                    [unroll]
-                    for (uint s = 0; s < 12; ++s) {
+                    for (uint s = 0; s < featSlices; ++s) {
                         float4 bv = float4(gFb.SampleLevel(gLinearClamp, float3(uvBn, (float)s), 0));
                         sqB += dot(bv, bv);
                         d += dot(na[s], bv);
@@ -224,8 +225,7 @@ void CS_BuildInputLevel(uint3 tid : SV_DispatchThreadID) {
 }
 
 // ---------------------------------------------------------------------------
-// Pass B1: IFRDecBlock — in_proj (PW1x1 + LeakyReLU) -> writes h to gOut0
-// Optimized: reads each input slice ONCE instead of mslices times (4x..12x fewer loads!)
+// Pass B1: IFRDecBlock / IFRDecBlockLite — in_proj (PW1x1 + LeakyReLU) -> writes h to gOut0
 // ---------------------------------------------------------------------------
 [numthreads(8, 8, 1)]
 void CS_IFRDec_InProj(uint3 tid : SV_DispatchThreadID) {
@@ -258,8 +258,9 @@ void CS_IFRDec_InProj(uint3 tid : SV_DispatchThreadID) {
 }
 
 // ---------------------------------------------------------------------------
-// Pass B2: IFRDecBlock — Fused DW3x3 (groupshared tiled, dil 1 or 2) + Active CondConv PW1x1 + LeakyReLU(0.1)
-// Reads h from gAuxIn0, writes r1 to gOut0.
+// Pass B2: Fused DW3x3 (groupshared tiled, dil 1 or 2) + Active CondConv PW1x1 + LeakyReLU(0.1)
+//   v7 (gLevelFlags & 8u == 0): writes r1 to gOut0.
+//   v8 (gLevelFlags & 8u != 0): adds residual (+ h) right here and writes (h + r1) to gOut0!
 // ---------------------------------------------------------------------------
 [numthreads(8, 8, 1)]
 void CS_IFRDec_DwMoe(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
@@ -269,6 +270,7 @@ void CS_IFRDec_DwMoe(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
     const uint mslices = gMidCh / 4u;
     const uint lid = gtid.y * 8u + gtid.x;
     const bool inBounds = (tid.x < gSize.x && tid.y < gSize.y);
+    const bool addResidual = ((gLevelFlags & 8u) != 0u);
 
     const int2 groupOrigin = int2(gid.xy) * 8 - int2(dil, dil);
     const uint tileW = (uint)(8 + 2 * dil); // 10 for dil=1, 12 for dil=2
@@ -276,7 +278,6 @@ void CS_IFRDec_DwMoe(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
 
     float16_t4 dwOut[12]; // max mslices == 12 (48ch)
     for (uint s = 0; s < mslices; ++s) {
-        // Cooperative load of (8+2*dil)^2 halo tile into groupshared memory
         for (uint idx = lid; idx < totalTexels; idx += 64u) {
             uint ty = idx / tileW;
             uint tx = idx - ty * tileW;
@@ -303,7 +304,6 @@ void CS_IFRDec_DwMoe(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
 
     if (!inBounds) return;
 
-    // Active per-frame blended CondConv 1x1 from gActiveMoe
     const uint moeBase = gMoeOffset;
     for (uint os = 0; os < mslices; ++os) {
         float4 acc = float4(gActiveMoe[moeBase + os]);
@@ -317,13 +317,16 @@ void CS_IFRDec_DwMoe(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
             }
             acc[lane] += sum;
         }
-        gOut0[uint3(tid.xy, os)] = LeakyRelu01(float16_t4(acc));
+        float16_t4 r = LeakyRelu01(float16_t4(acc));
+        if (addResidual) {
+            r += gAuxIn0.Load(int4(tid.xy, (int)os, 0));
+        }
+        gOut0[uint3(tid.xy, os)] = r;
     }
 }
 
 // ---------------------------------------------------------------------------
-// Pass B3: IFRDecBlock — Fused DW2 (groupshared 10x10 tiled, 3x3 d=1) + PW2 (1x1 + LeakyReLU) + Residual (+ h)
-// Reads h from gAuxIn0, r1 from gAuxIn1, writes (h + r2) to gOut0.
+// Pass B3 (v7 only): Fused DW2 (groupshared 10x10 tiled, 3x3 d=1) + PW2 (1x1 + LeakyReLU) + Residual (+ h)
 // ---------------------------------------------------------------------------
 [numthreads(8, 8, 1)]
 void CS_IFRDec_Dw2Pw2Res(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
@@ -338,7 +341,6 @@ void CS_IFRDec_Dw2Pw2Res(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupT
 
     float16_t4 dwOut[12];
     for (uint s = 0; s < mslices; ++s) {
-        // 10x10 = 100 texels loaded cooperatively by 64 threads (at most 2 loads/thread instead of 9!)
         for (uint idx = lid; idx < 100u; idx += 64u) {
             uint ty = idx / 10u;
             uint tx = idx - ty * 10u;
@@ -381,18 +383,17 @@ void CS_IFRDec_Dw2Pw2Res(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupT
 }
 
 // ---------------------------------------------------------------------------
-// Pass B4: IFRDecBlock — out_conv (Conv3x3 for d32/d16, PW1x1 for d8/d4/d2) + prior residual add.
-// Reads (h+r) from gAuxIn0, upsampled prior from gAuxIn1 (for d16..d2).
-// For d32..d4: writes [p(5), ctx(...)] to gOut0.
-// For d2 (gLevelFlags & 4): writes packed_2 [f01*2, f10*2, mask_2, res_2] (2 slices) to gOut0,
-//                           and up_mask (36ch = 9 slices) to gOut1.
+// Pass B4: out_conv (Conv3x3 for d32/d16, PW1x1 for d8/d4/d2) + prior residual add.
+//   v7: out_conv is at gBaseLayer + 5
+//   v8 (gLevelFlags & 8u): out_conv is at gBaseLayer + 3
 // ---------------------------------------------------------------------------
 [numthreads(8, 8, 1)]
 void CS_IFRDec_Out(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= gSize.x || tid.y >= gSize.y) return;
 
     const int2 sz = (int2)gSize;
-    const uint outBase = gLayerOffsets[gBaseLayer + 5];
+    const uint outLayerOff = ((gLevelFlags & 8u) != 0u) ? 3u : 5u;
+    const uint outBase = gLayerOffsets[gBaseLayer + outLayerOff];
     const uint mslices = gMidCh / 4u;
     const uint oslices = (gOutCh + 3u) / 4u;
 
@@ -459,7 +460,7 @@ void CS_IFRDec_Out(uint3 tid : SV_DispatchThreadID) {
         }
 
         if ((gLevelFlags & 4u) != 0u) {
-            // d2 final split:
+            // v7 d2 final split:
             //   slice 0: [f01_2 * 2, f10_2 * 2] -> gOut0 slice 0
             //   slice 1: [mask_2, 0.20*tanh(res_2.rgb)] -> gOut0 slice 1
             //   slices 2..10: up_mask (36ch = 9 slices) -> gOut1 slices 0..8

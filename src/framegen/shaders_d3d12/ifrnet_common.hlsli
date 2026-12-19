@@ -1,9 +1,11 @@
-// OSFG / FlowIFRNet — D3D12 Compute Shader Model 6.2 (-enable-16bit-types)
-// Shared constants, FSNW v7 layer indices, and FP16 math helpers.
+// OSFG / FlowIFRNet & FlowIFRNetLite — D3D12 Compute Shader Model 6.2 (-enable-16bit-types)
+// Shared constants, FSNW v7 & v8 layer indices, and FP16 math helpers.
 #ifndef IFRNET_COMMON_HLSLI
 #define IFRNET_COMMON_HLSLI
 
-// Exact 43-layer indices matching export_hlsl_weights.py (FSNW v7)
+// ===========================================================================
+// FSNW v7 (FlowIFRNet, arch_id = 7, 43 layers)
+// ===========================================================================
 static const uint L_ENC_S1_0 = 0;   // Conv3x3 s2 (3 -> 16)
 static const uint L_ENC_S1_2 = 1;   // DW3x3   s1 (16)
 static const uint L_ENC_S1_3 = 2;   // PW1x1      (16 -> 16)
@@ -54,20 +56,39 @@ static const uint L_D2_DW2   = 40;  // DW3x3 d1 (16)
 static const uint L_D2_PW2   = 41;  // PW1x1 (16 -> 16)
 static const uint L_D2_OUT   = 42;  // PW1x1 (16 -> 44)
 
-// Blended active MoE buffer offsets (in float16_t4 elements) for 5 decoder blocks:
+// Blended active MoE buffer offsets (in float16_t4 elements) for v7 (5 decoder blocks):
 //   slab_size(cmid) = (cmid/4) + cmid*(cmid/4)
-//   d32 (48): 12 + 48*12 = 588
-//   d16 (48): 12 + 48*12 = 588
-//   d8  (32):  8 + 32*8  = 264
-//   d4  (24):  6 + 24*6  = 150
-//   d2  (16):  4 + 16*4  =  68
-//   Total = 1658 float16_t4 (13,264 bytes)
-static const uint MOE_OFF_D32 = 0;
-static const uint MOE_OFF_D16 = 588;
-static const uint MOE_OFF_D8  = 1176;
-static const uint MOE_OFF_D4  = 1440;
-static const uint MOE_OFF_D2  = 1590;
+//   d32 (48): 588 | d16 (48): 588 | d8 (32): 264 | d4 (24): 150 | d2 (16): 68 -> Total = 1658
+static const uint MOE_OFF_D32    = 0;
+static const uint MOE_OFF_D16    = 588;
+static const uint MOE_OFF_D8     = 1176;
+static const uint MOE_OFF_D4     = 1440;
+static const uint MOE_OFF_D2     = 1590;
 static const uint MOE_TOTAL_VEC4 = 1658;
+
+// ===========================================================================
+// FSNW v8 (FlowIFRNetLite, arch_id = 8, 29 layers)
+// ===========================================================================
+static const uint L8_ROUTER_0   = 8;   // Linear (120 -> 32)
+static const uint L8_ROUTER_2   = 9;   // Linear (32 -> K)
+
+static const uint L8_D32_MOE    = 12;  // CondConv1x1 (K, 40 -> 40)
+static const uint L8_D16_MOE    = 16;  // CondConv1x1 (K, 32 -> 32)
+static const uint L8_D8_MOE     = 20;  // CondConv1x1 (K, 24 -> 24)
+static const uint L8_D4_MOE     = 24;  // CondConv1x1 (K, 20 -> 20)
+static const uint L8_SYNTH_IN   = 26;  // PW1x1 (30 -> 16), DW(27), Out(28)
+
+// Blended active MoE buffer offsets (in float16_t4 elements) for v8 (4 decoder blocks):
+//   d32 (40): 10 + 40*10 = 410
+//   d16 (32):  8 + 32*8  = 264
+//   d8  (24):  6 + 24*6  = 150
+//   d4  (20):  5 + 20*5  = 105
+//   Total = 929 float16_t4 (7,432 bytes)
+static const uint MOE8_OFF_D32    = 0;
+static const uint MOE8_OFF_D16    = 410;
+static const uint MOE8_OFF_D8     = 674;
+static const uint MOE8_OFF_D4     = 824;
+static const uint MOE8_TOTAL_VEC4 = 929;
 
 inline float16_t4 LeakyRelu01(float16_t4 x) {
     return max(x, x * (float16_t)0.1h);

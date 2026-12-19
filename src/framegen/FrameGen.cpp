@@ -2698,7 +2698,7 @@ bool FrameGen::InitNeuralHlsl() {
         return false;
     }
     const uint32_t version   = hdr[0];
-    if (version == 7) {
+    if (version == 7 || version == 8) {
         ifs.close();
         std::filesystem::path csoDir = std::filesystem::path("shaders") / "d3d12";
         if (exePath[0] != 0) {
@@ -2709,9 +2709,13 @@ bool FrameGen::InitNeuralHlsl() {
                                      foundPath.wstring(), csoDir.wstring());
         if (ok) {
             neuralHlslReady_ = true;
-            LOGI("Neural D3D12 FlowIFRNet (FSNW v7) active from %s", WideToUtf8(foundPath.wstring()).c_str());
+            neuralHlslVersion_ = version;
+            LOGI("Neural D3D12 %s (FSNW v%u) active from %s",
+                 (version == 8) ? "FlowIFRNetLite" : "FlowIFRNet",
+                 version, WideToUtf8(foundPath.wstring()).c_str());
         } else {
-            LOGW("Neural D3D12 FlowIFRNet (FSNW v7) init failed");
+            LOGW("Neural D3D12 %s (FSNW v%u) init failed",
+                 (version == 8) ? "FlowIFRNetLite" : "FlowIFRNet", version);
         }
         return ok;
     }
