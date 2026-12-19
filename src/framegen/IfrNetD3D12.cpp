@@ -593,43 +593,7 @@ bool IfrNetD3D12::CreateRootSigAndPsos(const std::wstring& csoDir) {
                    id == PSO_FAST_DEC_DWPWOUT || id == PSO_DEC_OUT ||
                    id == PSO_SYNTH_LITE || id == PSO_BILATERAL_WARP;
         }
-        if (archId_ == 9) {
-        // FSNW v9 (FlowFastNet): 3 active levels [1]=1/4, [2]=1/8, [3]=1/16 (zero encTmp, zero d32)
-        static constexpr uint32_t kFeatCh[5]  = { 0, 24, 32, 40, 0 };
-        static constexpr uint32_t kMidCh[5]   = { 0, 24, 32, 32, 0 };
-        static constexpr uint32_t kOutCh[5]   = { 0, 21, 21, 21, 0 };
-
-        uint32_t w = flowW, h = flowH;
-        for (int i = 0; i < 5; ++i) {
-            w = std::max<uint32_t>(1u, w / 2u);
-            h = std::max<uint32_t>(1u, h / 2u);
-            auto& L = lvls_[i];
-            L = {};
-            L.w = w;
-            L.h = h;
-            if (i == 0 || i == 4) continue;
-            L.featA  = CreateTex2DArrayFP16(d12Dev_.Get(), w, h, DivCeil(kFeatCh[i], 4));
-            L.featB  = CreateTex2DArrayFP16(d12Dev_.Get(), w, h, DivCeil(kFeatCh[i], 4));
-            L.decH   = CreateTex2DArrayFP16(d12Dev_.Get(), w, h, DivCeil(kMidCh[i], 4));
-            L.decOut = CreateTex2DArrayFP16(d12Dev_.Get(), w, h, DivCeil(kOutCh[i], 4));
-            if (!L.featA || !L.featB || !L.decH || !L.decOut) return false;
-            if (i == 3) {
-                L.decHR = CreateTex2DArrayFP16(d12Dev_.Get(), w, h, DivCeil(kMidCh[i], 4));
-                if (!L.decHR) return false;
-            } else {
-                L.priorUp = CreateTex2DArrayFP16(d12Dev_.Get(), w, h, 2u);
-                if (!L.priorUp) return false;
-            }
-            if (i == 1) {
-                // Reused for 3-slice packed_4 output of CS_PostWarpSynthLite
-                L.decIn = CreateTex2DArrayFP16(d12Dev_.Get(), w, h, 3u);
-                if (!L.decIn) return false;
-            }
-        }
-        return true;
-    }
-
-    if (archId_ == 8) {
+        if (archId_ == 8) {
             return id != PSO_ENC_S1_DWPW && id != PSO_ENC_FAST_CONV4X4S4 &&
                    id != PSO_DEC_DW2_PW2_RES && id != PSO_FAST_DEC16_IN &&
                    id != PSO_FAST_DECLVL_IN && id != PSO_FAST_DEC_DWPWOUT &&
@@ -703,6 +667,42 @@ bool IfrNetD3D12::CreateSharedInterop(uint32_t outW, uint32_t outH) {
 bool IfrNetD3D12::CreatePyramidResources(uint32_t flowW, uint32_t flowH) {
     encTmpS1_.Reset();
     for (auto& t : encTmp_) t.Reset();
+
+    if (archId_ == 9) {
+        // FSNW v9 (FlowFastNet): 3 active levels [1]=1/4, [2]=1/8, [3]=1/16 (zero encTmp, zero d32)
+        static constexpr uint32_t kFeatCh[5]  = { 0, 24, 32, 40, 0 };
+        static constexpr uint32_t kMidCh[5]   = { 0, 24, 32, 32, 0 };
+        static constexpr uint32_t kOutCh[5]   = { 0, 21, 21, 21, 0 };
+
+        uint32_t w = flowW, h = flowH;
+        for (int i = 0; i < 5; ++i) {
+            w = std::max<uint32_t>(1u, w / 2u);
+            h = std::max<uint32_t>(1u, h / 2u);
+            auto& L = lvls_[i];
+            L = {};
+            L.w = w;
+            L.h = h;
+            if (i == 0 || i == 4) continue;
+            L.featA  = CreateTex2DArrayFP16(d12Dev_.Get(), w, h, DivCeil(kFeatCh[i], 4));
+            L.featB  = CreateTex2DArrayFP16(d12Dev_.Get(), w, h, DivCeil(kFeatCh[i], 4));
+            L.decH   = CreateTex2DArrayFP16(d12Dev_.Get(), w, h, DivCeil(kMidCh[i], 4));
+            L.decOut = CreateTex2DArrayFP16(d12Dev_.Get(), w, h, DivCeil(kOutCh[i], 4));
+            if (!L.featA || !L.featB || !L.decH || !L.decOut) return false;
+            if (i == 3) {
+                L.decHR = CreateTex2DArrayFP16(d12Dev_.Get(), w, h, DivCeil(kMidCh[i], 4));
+                if (!L.decHR) return false;
+            } else {
+                L.priorUp = CreateTex2DArrayFP16(d12Dev_.Get(), w, h, 2u);
+                if (!L.priorUp) return false;
+            }
+            if (i == 1) {
+                // Reused for 3-slice packed_4 output of CS_PostWarpSynthLite
+                L.decIn = CreateTex2DArrayFP16(d12Dev_.Get(), w, h, 3u);
+                if (!L.decIn) return false;
+            }
+        }
+        return true;
+    }
 
     if (archId_ == 8) {
         // FSNW v8 (FlowIFRNetLite): 4 levels [1]=1/4, [2]=1/8, [3]=1/16, [4]=1/32
