@@ -241,6 +241,26 @@ void CS_BilateralUpsampleAndWarp(uint3 tid : SV_DispatchThreadID) {
     const float wb = (1.0f - maskSig) * tClamped;
     const float blendA = wa / max(wa + wb, 1e-5f);
 
-    const float3 outRgb = saturate(wA * blendA + wB * (1.0f - blendA) + resGated);
+    const float3 outWarp = saturate(wA * blendA + wB * (1.0f - blendA) + resGated);
+
+    // Static HUD Guard: protects thin static UI (minimap, quest text, icons,
+    // crosshair, popups) from 1/4-res world-flow bleed without affecting moving
+    // world pixels. Fires ONLY when prev(x,y) == cur(x,y) (static screen pixel)
+    // AND the warped samples strongly disagree with that static pixel.
+    const float3 sA = gPrevRgb.SampleLevel(gLinearClamp, uv0, 0).rgb;
+    const float3 sB = gCurRgb.SampleLevel(gLinearClamp, uv0, 0).rgb;
+    const float3 sd = abs(sA - sB);
+    const float  staticErr = max(sd.r, max(sd.g, sd.b));
+    const float3 wdA = abs(wA - sA);
+    const float3 wdB = abs(wB - sB);
+    const float  warpDisagree = max(max(wdA.r, max(wdA.g, wdA.b)),
+                                    max(wdB.r, max(wdB.g, wdB.b)));
+    const float  flowMag = max(length(f01), length(f10));
+    const float  isStatic  = 1.0f - SmoothstepF(0.012f, 0.045f, staticErr);
+    const float  isDragged = SmoothstepF(0.035f, 0.110f, warpDisagree);
+    const float  hasFlow   = SmoothstepF(0.50f,  1.50f,  flowMag);
+    const float  hudLock   = isStatic * isDragged * hasFlow;
+
+    const float3 outRgb = lerp(outWarp, 0.5f * (sA + sB), hudLock);
     gOutRgba[tid.xy] = float4(outRgb, 1.0f);
 }

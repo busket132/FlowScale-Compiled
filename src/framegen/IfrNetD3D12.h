@@ -1,6 +1,6 @@
-// OSFG / FlowIFRNet & FlowIFRNetLite — D3D12 Compute (cs_6_2 FP16) backend with zero-copy D3D11 interop.
+// OSFG / FlowIFRNet, FlowIFRNetLite & FlowFastNet — D3D12 Compute (cs_6_2 FP16) backend with zero-copy D3D11 interop.
 // Runs on the exact same IDXGIAdapter1 as the host D3D11 device (Intel Iris Xe or dGPU).
-// Supports both FSNW v7 (FlowIFRNet, 43 layers) and FSNW v8 (FlowIFRNetLite, 29 layers).
+// Supports FSNW v7 (FlowIFRNet, 43 layers), FSNW v8 (FlowIFRNetLite, 29 layers), and FSNW v9 (FlowFastNet, 18 layers).
 #pragma once
 
 #include "util/Common.h"
@@ -29,8 +29,8 @@ struct ID3D12QueryHeap;
 namespace fs {
 
 struct IfrNetTimings {
-    float encMs   = 0.0f; // PyramidEncoder + Router + CondConv blend (runs 1x per real frame)
-    float decMs   = 0.0f; // Multi-scale IFR Decoder (+ PostWarpSynthLite for v8, runs 1x per frame pair)
+    float encMs   = 0.0f; // PyramidEncoder (+ Router/CondConv blend for v7/v8, runs 1x per real frame)
+    float decMs   = 0.0f; // Multi-scale IFR Decoder (+ PostWarpSynthLite for v8/v9, runs 1x per frame pair)
     float warpMs  = 0.0f; // Fused Upsample + Soft-Occlusion Warp (runs per generated frame t)
     float totalMs = 0.0f;
 };
@@ -43,8 +43,8 @@ public:
     IfrNetD3D12(const IfrNetD3D12&) = delete;
     IfrNetD3D12& operator=(const IfrNetD3D12&) = delete;
 
-    // Initialize D3D12 device on the same adapter as d3d11Dev, load FSNW v7/v8 weights and cs_6_2 PSOs.
-    // Returns false cleanly if adapter lacks D3D12/SM6.2 FP16, weights are not FSNW v7/v8, or .cso shaders are missing.
+    // Initialize D3D12 device on the same adapter as d3d11Dev, load FSNW v7/v8/v9 weights and cs_6_2 PSOs.
+    // Returns false cleanly if adapter lacks D3D12/SM6.2 FP16, weights are not FSNW v7/v8/v9, or .cso shaders are missing.
     bool Init(ID3D11Device* d3d11Dev,
               ID3D11DeviceContext* d3d11Ctx,
               IDXGIAdapter1* adapter,
@@ -65,7 +65,7 @@ public:
 
     // Feed a new real D3D11 RGBA8 frame.
     // Swaps cached feature pyramid B -> A, copies new frame into sharedB, runs PyramidEncoder ONCE
-    // on frame B, and runs FrameRouter + CondConv blend once both A and B are valid.
+    // on frame B, and (for v7/v8) runs FrameRouter + CondConv blend once both A and B are valid.
     bool OnNewRealFrame(ID3D11Texture2D* realFrameRgba);
 
     // Generate interpolated frame at t in (0, 1) and copy result into caller's D3D11 output texture.
@@ -80,6 +80,7 @@ public:
 private:
     static constexpr uint32_t kNumLayersV7 = 43;
     static constexpr uint32_t kNumLayersV8 = 29;
+    static constexpr uint32_t kNumLayersV9 = 18;
     static constexpr uint32_t kMoeVec4V7   = 1658;
     static constexpr uint32_t kMoeVec4V8   = 929;
     static constexpr uint32_t kMaxExperts  = 8;
@@ -89,6 +90,7 @@ private:
         PSO_ENC_S1_CONV = 0,
         PSO_ENC_S1_DWPW,
         PSO_ENC_CONV3X3,
+        PSO_ENC_FAST_CONV4X4S4,
         PSO_ROUTER,
         PSO_BLEND_MOE,
         PSO_BUILD_D32,
@@ -97,6 +99,9 @@ private:
         PSO_DEC_DW_MOE,
         PSO_DEC_DW2_PW2_RES,
         PSO_DEC_OUT,
+        PSO_FAST_DEC16_IN,
+        PSO_FAST_DECLVL_IN,
+        PSO_FAST_DEC_DWPWOUT,
         PSO_SYNTH_LITE,
         PSO_CONVEX_WARP,
         PSO_BILATERAL_WARP,
@@ -108,10 +113,10 @@ private:
         uint32_t h = 0;
         CPtr<ID3D12Resource> featA;   // Texture2DArray R16G16B16A16_FLOAT
         CPtr<ID3D12Resource> featB;
-        CPtr<ID3D12Resource> decIn;   // Assembled decoder input (reused for up_mask in v7 d2, packed_4 in v8 d4)
+        CPtr<ID3D12Resource> decIn;   // Assembled decoder input (reused for up_mask in v7 d2, packed_4 in v8/v9 d4)
         CPtr<ID3D12Resource> decH;    // in_proj output h
         CPtr<ID3D12Resource> decR1;   // dw+moe output r1 (v7 only)
-        CPtr<ID3D12Resource> decHR;   // h + r
+        CPtr<ID3D12Resource> decHR;   // h + r (v7/v8 all levels; v9 d16 only)
         CPtr<ID3D12Resource> decOut;  // [p(5), ctx(...)] (or packed_2 for v7 d2)
         CPtr<ID3D12Resource> priorUp; // upsampled prior (2 slices) or up_mask (9 slices for v7 d2)
     };
@@ -162,15 +167,15 @@ private:
     uint64_t              lastD12Fence_ = 0;
     void*                 fenceEvent_ = nullptr;
 
-    // FSNW v7/v8 GPU weight buffers
+    // FSNW v7/v8/v9 GPU weight buffers
     CPtr<ID3D12Resource> weightsBuf_;      // StructuredBuffer<float16_t4>
     CPtr<ID3D12Resource> layerOffsetsBuf_; // StructuredBuffer<uint> (numLayers_ + 1 uints)
     CPtr<ID3D12Resource> alphaBuf_;        // RWStructuredBuffer<float> (8 floats)
     CPtr<ID3D12Resource> activeMoeBuf_;    // RWStructuredBuffer<float16_t4> (up to 1658 vec4h)
 
-    // Pyramid levels: [0]=1/2 (v7 only), [1]=1/4, [2]=1/8, [3]=1/16, [4]=1/32
+    // Pyramid levels: [0]=1/2 (v7 only), [1]=1/4, [2]=1/8, [3]=1/16, [4]=1/32 (v7/v8 only)
     std::array<LevelRes, 5> lvls_;
-    CPtr<ID3D12Resource> encTmpS1_; // Intermediate at 1/2 res after s1.0
+    CPtr<ID3D12Resource> encTmpS1_; // Intermediate at 1/2 res after s1.0 (v7/v8 only)
     std::array<CPtr<ID3D12Resource>, 4> encTmp_; // Intermediates for s2..s5 (v7) or s2..s4 (v8: [1..3])
 
     // Timestamp query heap (optional non-blocking profiling)

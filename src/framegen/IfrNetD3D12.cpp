@@ -1,5 +1,5 @@
 // OSFG / FlowIFRNet & FlowIFRNetLite — D3D12 Compute (cs_6_2 FP16) backend implementation.
-// Supports both FSNW v7 (FlowIFRNet, 43 layers) and FSNW v8 (FlowIFRNetLite, 29 layers).
+// Supports FSNW v7 (FlowIFRNet, 43 layers), FSNW v8 (FlowIFRNetLite, 29 layers), and FSNW v9 (FlowFastNet, 18 layers).
 #include "framegen/IfrNetD3D12.h"
 #include "util/Log.h"
 
@@ -335,9 +335,11 @@ bool IfrNetD3D12::Init(ID3D11Device* d3d11Dev,
     }
 
     ready_ = true;
+    const char* archName = (archId_ == 9) ? "FlowFastNet"
+                         : (archId_ == 8) ? "FlowIFRNetLite"
+                                          : "FlowIFRNet";
     LOGI("IfrNetD3D12: Initialized %s (FSNW v%u, experts=%u, flow=%ux%u -> out=%ux%u)",
-         (archId_ == 8) ? "FlowIFRNetLite" : "FlowIFRNet",
-         archId_, experts_, flowW_, flowH_, outW_, outH_);
+         archName, archId_, experts_, flowW_, flowH_, outW_, outH_);
     return true;
 }
 
@@ -492,8 +494,9 @@ bool IfrNetD3D12::LoadFsnwWeights(const std::wstring& path) {
 
     const bool validV7 = (version == 7 && archId == 7 && numLayers == kNumLayersV7);
     const bool validV8 = (version == 8 && archId == 8 && numLayers == kNumLayersV8);
-    if ((!validV7 && !validV8) || experts < 1 || experts > kMaxExperts) {
-        LOGW("IfrNetD3D12: Not a valid FSNW v7/v8 file (v=%u arch=%u layers=%u experts=%u)",
+    const bool validV9 = (version == 9 && archId == 9 && numLayers == kNumLayersV9);
+    if ((!validV7 && !validV8 && !validV9) || experts < 1 || experts > kMaxExperts) {
+        LOGW("IfrNetD3D12: Not a valid FSNW v7/v8/v9 file (v=%u arch=%u layers=%u experts=%u)",
              version, archId, numLayers, experts);
         return false;
     }
@@ -518,7 +521,7 @@ bool IfrNetD3D12::LoadFsnwWeights(const std::wstring& path) {
 
     archId_ = archId;
     numLayers_ = numLayers;
-    moeVec4s_ = (archId == 8) ? kMoeVec4V8 : kMoeVec4V7;
+    moeVec4s_ = (archId == 9) ? 0u : ((archId == 8) ? kMoeVec4V8 : kMoeVec4V7);
     experts_ = experts;
     totalVec4s_ = totalVec4s;
 
@@ -566,6 +569,7 @@ bool IfrNetD3D12::CreateRootSigAndPsos(const std::wstring& csoDir) {
         L"CS_EncS1_Conv3x3S2.cso",
         L"CS_EncS1_DwPw.cso",
         L"CS_EncConv3x3.cso",
+        L"CS_FastEnc_Conv4x4S4.cso",
         L"CS_FrameRouter.cso",
         L"CS_BlendCondConvWeights.cso",
         L"CS_BuildInputD32.cso",
@@ -574,16 +578,66 @@ bool IfrNetD3D12::CreateRootSigAndPsos(const std::wstring& csoDir) {
         L"CS_IFRDec_DwMoe.cso",
         L"CS_IFRDec_Dw2Pw2Res.cso",
         L"CS_IFRDec_Out.cso",
+        L"CS_FastDec16_In.cso",
+        L"CS_FastDecLvl_In.cso",
+        L"CS_FastDec_DwPwOut.cso",
         L"CS_PostWarpSynthLite.cso",
         L"CS_ConvexUpsampleAndWarp.cso",
         L"CS_BilateralUpsampleAndWarp.cso",
     };
 
     auto isRequired = [&](uint32_t id) -> bool {
-        if (archId_ == 8) {
-            return id != PSO_ENC_S1_DWPW && id != PSO_DEC_DW2_PW2_RES && id != PSO_CONVEX_WARP;
+        if (archId_ == 9) {
+            return id == PSO_ENC_FAST_CONV4X4S4 || id == PSO_ENC_CONV3X3 ||
+                   id == PSO_FAST_DEC16_IN || id == PSO_FAST_DECLVL_IN ||
+                   id == PSO_FAST_DEC_DWPWOUT || id == PSO_DEC_OUT ||
+                   id == PSO_SYNTH_LITE || id == PSO_BILATERAL_WARP;
         }
-        return id != PSO_SYNTH_LITE && id != PSO_BILATERAL_WARP;
+        if (archId_ == 9) {
+        // FSNW v9 (FlowFastNet): 3 active levels [1]=1/4, [2]=1/8, [3]=1/16 (zero encTmp, zero d32)
+        static constexpr uint32_t kFeatCh[5]  = { 0, 24, 32, 40, 0 };
+        static constexpr uint32_t kMidCh[5]   = { 0, 24, 32, 32, 0 };
+        static constexpr uint32_t kOutCh[5]   = { 0, 21, 21, 21, 0 };
+
+        uint32_t w = flowW, h = flowH;
+        for (int i = 0; i < 5; ++i) {
+            w = std::max<uint32_t>(1u, w / 2u);
+            h = std::max<uint32_t>(1u, h / 2u);
+            auto& L = lvls_[i];
+            L = {};
+            L.w = w;
+            L.h = h;
+            if (i == 0 || i == 4) continue;
+            L.featA  = CreateTex2DArrayFP16(d12Dev_.Get(), w, h, DivCeil(kFeatCh[i], 4));
+            L.featB  = CreateTex2DArrayFP16(d12Dev_.Get(), w, h, DivCeil(kFeatCh[i], 4));
+            L.decH   = CreateTex2DArrayFP16(d12Dev_.Get(), w, h, DivCeil(kMidCh[i], 4));
+            L.decOut = CreateTex2DArrayFP16(d12Dev_.Get(), w, h, DivCeil(kOutCh[i], 4));
+            if (!L.featA || !L.featB || !L.decH || !L.decOut) return false;
+            if (i == 3) {
+                L.decHR = CreateTex2DArrayFP16(d12Dev_.Get(), w, h, DivCeil(kMidCh[i], 4));
+                if (!L.decHR) return false;
+            } else {
+                L.priorUp = CreateTex2DArrayFP16(d12Dev_.Get(), w, h, 2u);
+                if (!L.priorUp) return false;
+            }
+            if (i == 1) {
+                // Reused for 3-slice packed_4 output of CS_PostWarpSynthLite
+                L.decIn = CreateTex2DArrayFP16(d12Dev_.Get(), w, h, 3u);
+                if (!L.decIn) return false;
+            }
+        }
+        return true;
+    }
+
+    if (archId_ == 8) {
+            return id != PSO_ENC_S1_DWPW && id != PSO_ENC_FAST_CONV4X4S4 &&
+                   id != PSO_DEC_DW2_PW2_RES && id != PSO_FAST_DEC16_IN &&
+                   id != PSO_FAST_DECLVL_IN && id != PSO_FAST_DEC_DWPWOUT &&
+                   id != PSO_CONVEX_WARP;
+        }
+        return id != PSO_ENC_FAST_CONV4X4S4 && id != PSO_FAST_DEC16_IN &&
+               id != PSO_FAST_DECLVL_IN && id != PSO_FAST_DEC_DWPWOUT &&
+               id != PSO_SYNTH_LITE && id != PSO_BILATERAL_WARP;
     };
 
     for (uint32_t i = 0; i < PSO_COUNT; ++i) {
@@ -745,8 +799,9 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
     if (hasB_) {
         std::swap(d11SharedA_, d11SharedB_);
         std::swap(d12SharedA_, d12SharedB_);
-        const int startLvl = (archId_ == 8) ? 1 : 0;
-        for (int i = startLvl; i < 5; ++i) {
+        const int startLvl = (archId_ == 8 || archId_ == 9) ? 1 : 0;
+        const int endLvl   = (archId_ == 9) ? 4 : 5;
+        for (int i = startLvl; i < endLvl; ++i) {
             std::swap(lvls_[i].featA, lvls_[i].featB);
         }
         hasA_ = true;
@@ -861,6 +916,57 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
 
     const uint32_t numOffsetElems = numLayers_ + 1u;
 
+    if (archId_ == 9) {
+        // v9 FastEncoder (3 dispatches total):
+        //   0: RGB -> lvls_[1].featB (1/4 res, 24ch, Conv4x4 s4)
+        {
+            EncCb cb{ { flowW_, flowH_ }, { lvls_[1].w, lvls_[1].h }, 1, 6, 24, 0, 0, 4, { 0, 0 } };
+            const uint32_t sb = descCursor; descCursor += 8;
+            const uint32_t ub = descCursor; descCursor += 2;
+            bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+            bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
+            bindSrvTex2D(sb, 2, d12SharedB_.Get());
+            bindUavArr(ub, 0, lvls_[1].featB.Get(), 6);
+            cmd_->SetPipelineState(psos_[PSO_ENC_FAST_CONV4X4S4].Get());
+            cmd_->SetComputeRootConstantBufferView(0, pushCb(&cb, sizeof(cb)));
+            setTables(sb, ub);
+            cmd_->Dispatch(DivCeil(lvls_[1].w, 8), DivCeil(lvls_[1].h, 8), 1);
+            auto bar = UavBarrier(lvls_[1].featB.Get());
+            cmd_->ResourceBarrier(1, &bar);
+        }
+        //   1: lvls_[1].featB (1/4, 24ch) -> lvls_[2].featB (1/8, 32ch, Conv3x3 s2)
+        {
+            EncCb cb{ { lvls_[1].w, lvls_[1].h }, { lvls_[2].w, lvls_[2].h }, 6, 8, 32, 1, 0, 2, { 0, 0 } };
+            const uint32_t sb = descCursor; descCursor += 8;
+            const uint32_t ub = descCursor; descCursor += 2;
+            bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+            bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
+            bindSrvArr(sb, 3, lvls_[1].featB.Get(), 6);
+            bindUavArr(ub, 0, lvls_[2].featB.Get(), 8);
+            cmd_->SetPipelineState(psos_[PSO_ENC_CONV3X3].Get());
+            cmd_->SetComputeRootConstantBufferView(0, pushCb(&cb, sizeof(cb)));
+            setTables(sb, ub);
+            cmd_->Dispatch(DivCeil(lvls_[2].w, 8), DivCeil(lvls_[2].h, 8), 1);
+            auto bar = UavBarrier(lvls_[2].featB.Get());
+            cmd_->ResourceBarrier(1, &bar);
+        }
+        //   2: lvls_[2].featB (1/8, 32ch) -> lvls_[3].featB (1/16, 40ch, Conv3x3 s2)
+        {
+            EncCb cb{ { lvls_[2].w, lvls_[2].h }, { lvls_[3].w, lvls_[3].h }, 8, 10, 40, 2, 0, 2, { 0, 0 } };
+            const uint32_t sb = descCursor; descCursor += 8;
+            const uint32_t ub = descCursor; descCursor += 2;
+            bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+            bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
+            bindSrvArr(sb, 3, lvls_[2].featB.Get(), 8);
+            bindUavArr(ub, 0, lvls_[3].featB.Get(), 10);
+            cmd_->SetPipelineState(psos_[PSO_ENC_CONV3X3].Get());
+            cmd_->SetComputeRootConstantBufferView(0, pushCb(&cb, sizeof(cb)));
+            setTables(sb, ub);
+            cmd_->Dispatch(DivCeil(lvls_[3].w, 8), DivCeil(lvls_[3].h, 8), 1);
+            auto bar = UavBarrier(lvls_[3].featB.Get());
+            cmd_->ResourceBarrier(1, &bar);
+        }
+    } else {
     // s1.0: RGB -> encTmpS1_ (16ch at 1/2 res) — identical for both v7 and v8
     {
         EncCb cb{ { flowW_, flowH_ }, { lvls_[0].w, lvls_[0].h }, 1, 4, 16, 0, 0, 2, { 0, 0 } };
@@ -996,8 +1102,10 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
         }
     }
 
-    // 4. FrameRouter + CondConv MoE weight blend once both A and B are present
-    if (hasA_) {
+    }
+
+    // 4. FrameRouter + CondConv MoE weight blend once both A and B are present (v7/v8 only)
+    if (hasA_ && archId_ != 9) {
         const uint32_t slices32 = (archId_ == 8) ? 10u : 12u;
         RouterCb rcb{ { lvls_[4].w, lvls_[4].h }, experts_, archId_ };
         const uint32_t sb = descCursor; descCursor += 8;
@@ -1158,11 +1266,118 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
         { 1,  70, 20, 21, 24, 16, 1, 1, 22, 824, 0u | 8u }, // d4
     };
 
+    const bool isV9 = (archId_ == 9);
     const bool isV8 = (archId_ == 8);
     const DecSpec* specs = isV8 ? kSpecsV8 : kSpecsV7;
     const uint32_t numSpecs = isV8 ? 4u : 5u;
 
-    if (runDecoder) {
+    if (runDecoder && isV9) {
+        // FSNW v9 (FlowFastNet): 7 decoder dispatches + 1 synth dispatch = 8 total
+        static constexpr DecSpec kSpecsV9[3] = {
+            { 3, 99, 32, 21, 40,  0, 2, 3,  3, 0, 1u | 8u }, // d16 (3 dispatches)
+            { 2, 86, 32, 21, 32, 16, 1, 1,  7, 0, 0u | 8u }, // d8  (2 dispatches)
+            { 1, 70, 24, 21, 24, 16, 1, 1, 11, 0, 0u | 8u }, // d4  (2 dispatches)
+        };
+        for (uint32_t si = 0; si < 3u; ++si) {
+            const auto& sp = kSpecsV9[si];
+            const auto& L = lvls_[sp.lvlIdx];
+            const uint32_t prevW = (sp.lvlIdx < 3) ? lvls_[sp.lvlIdx + 1].w : L.w;
+            const uint32_t prevH = (sp.lvlIdx < 3) ? lvls_[sp.lvlIdx + 1].h : L.h;
+            DecCb cb{
+                { L.w, L.h }, { prevW, prevH },
+                sp.inCh, sp.midCh, sp.outCh, sp.featCh, sp.ctxInCh,
+                sp.dwDil, sp.outK, sp.baseLayer, 0u,
+                0.5f, sp.flags, 0
+            };
+            const D3D12_GPU_VIRTUAL_ADDRESS cbAddr = pushCb(&cb, sizeof(cb));
+            const uint32_t gx = DivCeil(L.w, 8), gy = DivCeil(L.h, 8);
+            const uint32_t midSl = sp.midCh / 4u;
+            const uint32_t featSl = sp.featCh / 4u;
+
+            // Pass 1: Fused BuildInput + in_proj -> decH (+ priorUp for d8/d4)
+            {
+                const uint32_t sb = descCursor; descCursor += 8;
+                const uint32_t ub = descCursor; descCursor += 2;
+                bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+                bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
+                bindSrvArr(sb, 3, L.featA.Get(), featSl);
+                bindSrvArr(sb, 4, L.featB.Get(), featSl);
+                if (sp.lvlIdx < 3) {
+                    bindSrvArr(sb, 5, lvls_[sp.lvlIdx + 1].decOut.Get(), 6u);
+                }
+                bindUavArr(ub, 0, L.decH.Get(), midSl);
+                if (sp.lvlIdx < 3) {
+                    bindUavArr(ub, 1, L.priorUp.Get(), 2u);
+                }
+                cmd_->SetPipelineState(psos_[(sp.lvlIdx == 3) ? PSO_FAST_DEC16_IN : PSO_FAST_DECLVL_IN].Get());
+                cmd_->SetComputeRootConstantBufferView(0, cbAddr);
+                setTables(sb, ub);
+                cmd_->Dispatch(gx, gy, 1);
+                auto b = UavBarrier();
+                cmd_->ResourceBarrier(1, &b);
+            }
+
+            // Pass 2: Fused DW + PW + Res (+ 1x1 out_conv + priorUp for d8/d4)
+            {
+                ID3D12Resource* dstRes = (sp.outK == 1u) ? L.decOut.Get() : L.decHR.Get();
+                const uint32_t dstSl = (sp.outK == 1u) ? 6u : midSl;
+                const uint32_t sb = descCursor; descCursor += 8;
+                const uint32_t ub = descCursor; descCursor += 2;
+                bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+                bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
+                bindSrvArr(sb, 6, L.decH.Get(), midSl);
+                if (sp.outK == 1u) {
+                    bindSrvArr(sb, 7, L.priorUp.Get(), 2u);
+                }
+                bindUavArr(ub, 0, dstRes, dstSl);
+                cmd_->SetPipelineState(psos_[PSO_FAST_DEC_DWPWOUT].Get());
+                cmd_->SetComputeRootConstantBufferView(0, cbAddr);
+                setTables(sb, ub);
+                cmd_->Dispatch(gx, gy, 1);
+                auto b = UavBarrier(dstRes);
+                cmd_->ResourceBarrier(1, &b);
+            }
+
+            // Pass 3 (d16 only): 3x3 out_conv -> decOut
+            if (sp.outK != 1u) {
+                const uint32_t sb = descCursor; descCursor += 8;
+                const uint32_t ub = descCursor; descCursor += 2;
+                bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+                bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
+                bindSrvArr(sb, 6, L.decHR.Get(), midSl);
+                bindUavArr(ub, 0, L.decOut.Get(), 6u);
+                cmd_->SetPipelineState(psos_[PSO_DEC_OUT].Get());
+                cmd_->SetComputeRootConstantBufferView(0, cbAddr);
+                setTables(sb, ub);
+                cmd_->Dispatch(gx, gy, 1);
+                auto b = UavBarrier(L.decOut.Get());
+                cmd_->ResourceBarrier(1, &b);
+            }
+        }
+
+        // Pass 8: Fused PostWarpSynthHead at 1/4 res (layers 15, 16, 17) -> L4.decIn (3 slices)
+        {
+            const auto& L4 = lvls_[1];
+            SynthCb scb{ { L4.w, L4.h }, 15u, 0u };
+            const uint32_t sb = descCursor; descCursor += 8;
+            const uint32_t ub = descCursor; descCursor += 2;
+            bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+            bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
+            bindSrvTex2D(sb, 2, d12SharedA_.Get());
+            bindSrvTex2D(sb, 3, d12SharedB_.Get());
+            bindSrvArr(sb, 4, L4.decOut.Get(), 6u);
+            bindUavArr(ub, 0, L4.decIn.Get(), 3u);
+            cmd_->SetPipelineState(psos_[PSO_SYNTH_LITE].Get());
+            cmd_->SetComputeRootConstantBufferView(0, pushCb(&scb, sizeof(scb)));
+            setTables(sb, ub);
+            cmd_->Dispatch(DivCeil(L4.w, 8), DivCeil(L4.h, 8), 1);
+            auto b = UavBarrier(L4.decIn.Get());
+            cmd_->ResourceBarrier(1, &b);
+        }
+
+        if (tsHeap_) cmd_->EndQuery(tsHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 3);
+        midFlowValid_ = true;
+    } else if (runDecoder) {
         for (uint32_t si = 0; si < numSpecs; ++si) {
             const auto& sp = specs[si];
             const auto& L = lvls_[sp.lvlIdx];
@@ -1311,7 +1526,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
     if (tsHeap_) cmd_->EndQuery(tsHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 4);
 
     // Final Pass: Fused Upsampler + Soft-Occlusion Warp directly into d12SharedOut_
-    if (isV8) {
+    if (isV8 || isV9) {
         const auto& L4 = lvls_[1];
         WarpCb wcb{
             { outW_, outH_ },

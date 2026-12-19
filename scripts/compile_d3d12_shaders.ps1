@@ -23,6 +23,7 @@ $jobs = @(
     @{ File = "ifrnet_enc.hlsl";           Entry = "CS_EncS1_Conv3x3S2" },
     @{ File = "ifrnet_enc.hlsl";           Entry = "CS_EncS1_DwPw" },
     @{ File = "ifrnet_enc.hlsl";           Entry = "CS_EncConv3x3" },
+    @{ File = "ifrnet_enc.hlsl";           Entry = "CS_FastEnc_Conv4x4S4" },
     @{ File = "ifrnet_router.hlsl";        Entry = "CS_FrameRouter" },
     @{ File = "ifrnet_router.hlsl";        Entry = "CS_BlendCondConvWeights" },
     @{ File = "ifrnet_dec.hlsl";           Entry = "CS_BuildInputD32" },
@@ -31,6 +32,9 @@ $jobs = @(
     @{ File = "ifrnet_dec.hlsl";           Entry = "CS_IFRDec_DwMoe" },
     @{ File = "ifrnet_dec.hlsl";           Entry = "CS_IFRDec_Dw2Pw2Res" },
     @{ File = "ifrnet_dec.hlsl";           Entry = "CS_IFRDec_Out" },
+    @{ File = "fastnet_v9.hlsl";           Entry = "CS_FastDec16_In" },
+    @{ File = "fastnet_v9.hlsl";           Entry = "CS_FastDecLvl_In" },
+    @{ File = "fastnet_v9.hlsl";           Entry = "CS_FastDec_DwPwOut" },
     @{ File = "ifrnet_synth.hlsl";         Entry = "CS_PostWarpSynthLite" },
     @{ File = "ifrnet_upsample_warp.hlsl"; Entry = "CS_ConvexUpsampleAndWarp" },
     @{ File = "ifrnet_upsample_warp.hlsl"; Entry = "CS_BilateralUpsampleAndWarp" }
@@ -46,4 +50,4 @@ foreach ($j in $jobs) {
     }
 }
 
-Write-Host "OK: Compiled all $($jobs.Count) FlowIFRNet / FlowIFRNetLite D3D12 cs_6_2 shaders into $OutDir"
+Write-Host "OK: Compiled all $($jobs.Count) FlowIFRNet / FlowIFRNetLite / FlowFastNet D3D12 cs_6_2 shaders into $OutDir"

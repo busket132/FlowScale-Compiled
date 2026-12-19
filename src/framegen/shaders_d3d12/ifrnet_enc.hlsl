@@ -211,3 +211,46 @@ void CS_EncConv3x3(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadI
         gFeatOut[uint3(tid.xy, os2)] = LeakyRelu01(acc[os2]);
     }
 }
+
+// Entry 4 (FSNW v9 / FlowFastNet): s4 — Conv4x4 stride=4 pad=0 from RGB -> 24ch (6 slices) + LeakyReLU(0.1)
+// Non-overlapping 4x4 input blocks: zero SLM needed, inverted loop -> ~20 VGPRs.
+[numthreads(8, 8, 1)]
+void CS_FastEnc_Conv4x4S4(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= gDstSize.x || tid.y >= gDstSize.y) return;
+
+    const uint base = gLayerOffsets[gLayerId];
+    const uint wStart = base + 6u; // 6 bias vec4s for 24ch
+    const float2 invSrc = 1.0f / float2(gSrcSize);
+    const int2 srcBase = int2(tid.xy) * 4;
+
+    float16_t4 acc[6];
+    [unroll]
+    for (uint os0 = 0; os0 < 6u; ++os0) {
+        acc[os0] = gWeights[base + os0];
+    }
+
+    [unroll]
+    for (uint ky = 0; ky < 4u; ++ky) {
+        [unroll]
+        for (uint kx = 0; kx < 4u; ++kx) {
+            uint k = ky * 4u + kx;
+            float2 uv = (float2(srcBase + int2((int)kx, (int)ky)) + 0.5f) * invSrc;
+            float3 c = gRgbIn.SampleLevel(gLinearClamp, uv, 0).rgb;
+            float16_t4 xv = float16_t4((float16_t)c.r, (float16_t)c.g, (float16_t)c.b, (float16_t)0.0h);
+
+            [unroll]
+            for (uint os = 0; os < 6u; ++os) {
+                uint ocBase = os * 4u;
+                acc[os].x += dot(xv, gWeights[wStart + (ocBase + 0u) * 16u + k]);
+                acc[os].y += dot(xv, gWeights[wStart + (ocBase + 1u) * 16u + k]);
+                acc[os].z += dot(xv, gWeights[wStart + (ocBase + 2u) * 16u + k]);
+                acc[os].w += dot(xv, gWeights[wStart + (ocBase + 3u) * 16u + k]);
+            }
+        }
+    }
+
+    [unroll]
+    for (uint os2 = 0; os2 < 6u; ++os2) {
+        gFeatOut[uint3(tid.xy, os2)] = LeakyRelu01(acc[os2]);
+    }
+}

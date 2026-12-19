@@ -1,5 +1,5 @@
-// OSFG / FlowIFRNet & FlowIFRNetLite — D3D12 Compute Shader Model 6.2 (-enable-16bit-types)
-// Shared constants, FSNW v7 & v8 layer indices, and FP16 math helpers.
+// OSFG / FlowIFRNet, FlowIFRNetLite & FlowFastNet — D3D12 Compute Shader Model 6.2 (-enable-16bit-types)
+// Shared constants, FSNW v7/v8/v9 layer indices, and FP16 math helpers.
 #ifndef IFRNET_COMMON_HLSLI
 #define IFRNET_COMMON_HLSLI
 
@@ -56,9 +56,6 @@ static const uint L_D2_DW2   = 40;  // DW3x3 d1 (16)
 static const uint L_D2_PW2   = 41;  // PW1x1 (16 -> 16)
 static const uint L_D2_OUT   = 42;  // PW1x1 (16 -> 44)
 
-// Blended active MoE buffer offsets (in float16_t4 elements) for v7 (5 decoder blocks):
-//   slab_size(cmid) = (cmid/4) + cmid*(cmid/4)
-//   d32 (48): 588 | d16 (48): 588 | d8 (32): 264 | d4 (24): 150 | d2 (16): 68 -> Total = 1658
 static const uint MOE_OFF_D32    = 0;
 static const uint MOE_OFF_D16    = 588;
 static const uint MOE_OFF_D8     = 1176;
@@ -78,17 +75,22 @@ static const uint L8_D8_MOE     = 20;  // CondConv1x1 (K, 24 -> 24)
 static const uint L8_D4_MOE     = 24;  // CondConv1x1 (K, 20 -> 20)
 static const uint L8_SYNTH_IN   = 26;  // PW1x1 (30 -> 16), DW(27), Out(28)
 
-// Blended active MoE buffer offsets (in float16_t4 elements) for v8 (4 decoder blocks):
-//   d32 (40): 10 + 40*10 = 410
-//   d16 (32):  8 + 32*8  = 264
-//   d8  (24):  6 + 24*6  = 150
-//   d4  (20):  5 + 20*5  = 105
-//   Total = 929 float16_t4 (7,432 bytes)
 static const uint MOE8_OFF_D32    = 0;
 static const uint MOE8_OFF_D16    = 410;
 static const uint MOE8_OFF_D8     = 674;
 static const uint MOE8_OFF_D4     = 824;
 static const uint MOE8_TOTAL_VEC4 = 929;
+
+// ===========================================================================
+// FSNW v9 (FlowFastNet, arch_id = 9, 18 layers, zero-MoE)
+// ===========================================================================
+static const uint L9_ENC_S4     = 0;   // Conv4x4 s4 (3 -> 24)
+static const uint L9_ENC_S8     = 1;   // Conv3x3 s2 (24 -> 32)
+static const uint L9_ENC_S16    = 2;   // Conv3x3 s2 (32 -> 40)
+static const uint L9_D16_IN     = 3;   // PW1x1 (99 -> 32), DW(4), PW(5), Out3x3(6)
+static const uint L9_D8_IN      = 7;   // PW1x1 (86 -> 32), DW(8), PW(9), Out1x1(10)
+static const uint L9_D4_IN      = 11;  // PW1x1 (70 -> 24), DW(12), PW(13), Out1x1(14)
+static const uint L9_SYNTH_IN   = 15;  // PW1x1 (30 -> 16), DW(16), Out1x1(17)
 
 inline float16_t4 LeakyRelu01(float16_t4 x) {
     return max(x, x * (float16_t)0.1h);
