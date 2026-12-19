@@ -47,18 +47,6 @@ groupshared float16_t4 gsDwTile[12][12];
 //   v7: 48+48+36+1 = 133ch (34 slices, featSlices = 12)
 //   v8: 40+40+36+1 = 117ch (30 slices, featSlices = 10)
 // ---------------------------------------------------------------------------
-#define ACCUM_INPROJ_SLICE(ISL, XVAL) do { \
-    const uint _isl = (ISL); \
-    const float16_t4 _x = (XVAL); \
-    for (uint _os = 0; _os < mslices; ++_os) { \
-        uint _ocBase = _os * 4u; \
-        inAcc[_os].x += (float)dot(_x, gWeights[wStart + (_ocBase + 0u) * islices + _isl]); \
-        inAcc[_os].y += (float)dot(_x, gWeights[wStart + (_ocBase + 1u) * islices + _isl]); \
-        inAcc[_os].z += (float)dot(_x, gWeights[wStart + (_ocBase + 2u) * islices + _isl]); \
-        inAcc[_os].w += (float)dot(_x, gWeights[wStart + (_ocBase + 3u) * islices + _isl]); \
-    } \
-} while (false)
-
 [numthreads(8, 8, 1)]
 void CS_BuildInputD32(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= gSize.x || tid.y >= gSize.y) return;
@@ -67,16 +55,6 @@ void CS_BuildInputD32(uint3 tid : SV_DispatchThreadID) {
     const int2 sz = (int2)gSize;
     const uint featSlices = gFeatCh / 4u; // 12 (v7) or 10 (v8)
 
-    const uint base = gLayerOffsets[gBaseLayer + 0];
-    const uint islices = (gInCh + 3u) / 4u;
-    const uint mslices = gMidCh / 4u;
-    const uint wStart = base + mslices;
-
-    float4 inAcc[12];
-    for (uint os = 0; os < mslices; ++os) {
-        inAcc[os] = float4(gWeights[base + os]);
-    }
-
     float4 fa[12];
     float4 fbCenter[12];
     float sqA = 0.0f;
@@ -84,8 +62,8 @@ void CS_BuildInputD32(uint3 tid : SV_DispatchThreadID) {
     for (uint s = 0; s < featSlices; ++s) {
         float16_t4 a = gFa.Load(int4(p.x, p.y, (int)s, 0));
         float16_t4 b = gFb.Load(int4(p.x, p.y, (int)s, 0));
-        ACCUM_INPROJ_SLICE(s, a);
-        ACCUM_INPROJ_SLICE(featSlices + s, b);
+        gOut0[uint3(tid.xy, s)]              = a;
+        gOut0[uint3(tid.xy, featSlices + s)] = b;
         fa[s] = float4(a);
         fbCenter[s] = float4(b);
         sqA  += dot(fa[s], fa[s]);
@@ -134,17 +112,12 @@ void CS_BuildInputD32(uint3 tid : SV_DispatchThreadID) {
     const uint corrBaseSlice = featSlices * 2u;
     [unroll]
     for (uint cs = 0; cs < 10; ++cs) {
-        float16_t4 cx = float16_t4(
+        gOut0[uint3(tid.xy, corrBaseSlice + cs)] = float16_t4(
             (float16_t)corrBuf[cs * 4 + 0],
             (float16_t)corrBuf[cs * 4 + 1],
             (float16_t)corrBuf[cs * 4 + 2],
             (float16_t)corrBuf[cs * 4 + 3]
         );
-        ACCUM_INPROJ_SLICE(corrBaseSlice + cs, cx);
-    }
-
-    for (uint os2 = 0; os2 < mslices; ++os2) {
-        gOut0[uint3(tid.xy, os2)] = LeakyRelu01(float16_t4(inAcc[os2]));
     }
 }
 
@@ -161,16 +134,6 @@ void CS_BuildInputLevel(uint3 tid : SV_DispatchThreadID) {
     const float2 uv = (float2(tid.xy) + 0.5f) * invDst;
     const float2 flowRatio = float2(gSize) / float2(max(gPrevSize, uint2(1, 1)));
 
-    const uint base = gLayerOffsets[gBaseLayer + 0];
-    const uint islices = (gInCh + 3u) / 4u;
-    const uint mslices = gMidCh / 4u;
-    const uint wStart = base + mslices;
-
-    float4 inAcc[12];
-    for (uint os = 0; os < mslices; ++os) {
-        inAcc[os] = float4(gWeights[base + os]);
-    }
-
     // Upsample prior [f01(2), f10(2), mask(1)] from gPrevOut slices 0..1
     float4 p0 = float4(gPrevOut.SampleLevel(gLinearClamp, float3(uv, 0.0f), 0));
     float4 p1 = float4(gPrevOut.SampleLevel(gLinearClamp, float3(uv, 1.0f), 0));
@@ -178,7 +141,7 @@ void CS_BuildInputLevel(uint3 tid : SV_DispatchThreadID) {
     float2 f10 = p0.zw * flowRatio;
     float  msk = p1.x;
 
-    // Save upsampled prior for final residual add in CS_IFRDec_Out / fused DwMoe
+    // Save upsampled prior for final residual add in CS_IFRDec_Out
     gOut1[uint3(tid.xy, 0)] = float16_t4(float4(f01, f10));
     gOut1[uint3(tid.xy, 1)] = float16_t4((float16_t)msk, (float16_t)0.0h, (float16_t)0.0h, (float16_t)0.0h);
 
@@ -188,7 +151,7 @@ void CS_BuildInputLevel(uint3 tid : SV_DispatchThreadID) {
 
     const bool isD16 = ((gLevelFlags & 2u) != 0u);
 
-    // 1) wfa (featSlices), 2) wfb (featSlices) — fused directly into in_proj accumulator
+    // 1) wfa (featSlices), 2) wfb (featSlices) — cache on d16 to avoid redundant SampleLevel calls
     float4 na[12];
     float4 fbCenter[12];
     float sqA = 0.0f;
@@ -196,8 +159,8 @@ void CS_BuildInputLevel(uint3 tid : SV_DispatchThreadID) {
     for (uint s = 0; s < featSlices; ++s) {
         float16_t4 va = gFa.SampleLevel(gLinearClamp, float3(uvA, (float)s), 0);
         float16_t4 vb = gFb.SampleLevel(gLinearClamp, float3(uvB, (float)s), 0);
-        ACCUM_INPROJ_SLICE(s, va);
-        ACCUM_INPROJ_SLICE(featSlices + s, vb);
+        gOut0[uint3(tid.xy, s)]              = va;
+        gOut0[uint3(tid.xy, featSlices + s)] = vb;
         if (isD16) {
             float4 fa4 = float4(va);
             float4 fb4 = float4(vb);
@@ -214,18 +177,17 @@ void CS_BuildInputLevel(uint3 tid : SV_DispatchThreadID) {
     float4 prevLo = p1; // slice 1 already sampled above!
     for (uint cs = 0; cs < ctxSlices; ++cs) {
         float4 hi = float4(gPrevOut.SampleLevel(gLinearClamp, float3(uv, (float)(cs + 2u)), 0));
-        float16_t4 ctxVal = float16_t4(float4(prevLo.y, prevLo.z, prevLo.w, hi.x));
-        ACCUM_INPROJ_SLICE(baseCtxSlice + cs, ctxVal);
+        gOut0[uint3(tid.xy, baseCtxSlice + cs)] = float16_t4(float4(prevLo.y, prevLo.z, prevLo.w, hi.x));
         prevLo = hi;
     }
 
     // 4) Tail: [f01.x, f01.y, f10.x, f10.y, mask, t, (optional 9 warped corr for d16)]
     const uint tailBase = baseCtxSlice + ctxSlices;
-    ACCUM_INPROJ_SLICE(tailBase + 0u, float16_t4(float4(f01, f10)));
+    gOut0[uint3(tid.xy, tailBase + 0)] = float16_t4(float4(f01, f10));
 
     if (!isD16) {
         // d8 / d4 / d2: only [mask, t, 0, 0]
-        ACCUM_INPROJ_SLICE(tailBase + 1u, float16_t4((float16_t)msk, (float16_t)gTParam, (float16_t)0.0h, (float16_t)0.0h));
+        gOut0[uint3(tid.xy, tailBase + 1)] = float16_t4((float16_t)msk, (float16_t)gTParam, (float16_t)0.0h, (float16_t)0.0h);
     } else {
         // d16: [mask, t, corr0..corr8] = 11 floats -> 3 slices (tailBase + 1..3)
         float invA = rsqrt(sqA + 1e-4f);
@@ -256,13 +218,9 @@ void CS_BuildInputLevel(uint3 tid : SV_DispatchThreadID) {
                 }
             }
         }
-        ACCUM_INPROJ_SLICE(tailBase + 1u, float16_t4((float16_t)msk, (float16_t)gTParam, (float16_t)c9[0], (float16_t)c9[1]));
-        ACCUM_INPROJ_SLICE(tailBase + 2u, float16_t4((float16_t)c9[2], (float16_t)c9[3], (float16_t)c9[4], (float16_t)c9[5]));
-        ACCUM_INPROJ_SLICE(tailBase + 3u, float16_t4((float16_t)c9[6], (float16_t)c9[7], (float16_t)c9[8], (float16_t)0.0h));
-    }
-
-    for (uint os2 = 0; os2 < mslices; ++os2) {
-        gOut0[uint3(tid.xy, os2)] = LeakyRelu01(float16_t4(inAcc[os2]));
+        gOut0[uint3(tid.xy, tailBase + 1)] = float16_t4((float16_t)msk, (float16_t)gTParam, (float16_t)c9[0], (float16_t)c9[1]);
+        gOut0[uint3(tid.xy, tailBase + 2)] = float16_t4((float16_t)c9[2], (float16_t)c9[3], (float16_t)c9[4], (float16_t)c9[5]);
+        gOut0[uint3(tid.xy, tailBase + 3)] = float16_t4((float16_t)c9[6], (float16_t)c9[7], (float16_t)c9[8], (float16_t)0.0h);
     }
 }
 
@@ -277,9 +235,9 @@ void CS_IFRDec_InProj(uint3 tid : SV_DispatchThreadID) {
     const uint islices = (gInCh + 3u) / 4u;
     const uint mslices = gMidCh / 4u;
 
-    float4 acc[12];
+    float16_t4 acc[12];
     for (uint os = 0; os < mslices; ++os) {
-        acc[os] = float4(gWeights[base + os]);
+        acc[os] = gWeights[base + os];
     }
 
     const uint wStart = base + mslices;
@@ -287,15 +245,15 @@ void CS_IFRDec_InProj(uint3 tid : SV_DispatchThreadID) {
         float16_t4 x = gAuxIn0.Load(int4(tid.xy, (int)isl, 0));
         for (uint os = 0; os < mslices; ++os) {
             uint ocBase = os * 4u;
-            acc[os].x += (float)dot(x, gWeights[wStart + (ocBase + 0u) * islices + isl]);
-            acc[os].y += (float)dot(x, gWeights[wStart + (ocBase + 1u) * islices + isl]);
-            acc[os].z += (float)dot(x, gWeights[wStart + (ocBase + 2u) * islices + isl]);
-            acc[os].w += (float)dot(x, gWeights[wStart + (ocBase + 3u) * islices + isl]);
+            acc[os].x += dot(x, gWeights[wStart + (ocBase + 0u) * islices + isl]);
+            acc[os].y += dot(x, gWeights[wStart + (ocBase + 1u) * islices + isl]);
+            acc[os].z += dot(x, gWeights[wStart + (ocBase + 2u) * islices + isl]);
+            acc[os].w += dot(x, gWeights[wStart + (ocBase + 3u) * islices + isl]);
         }
     }
 
-    for (uint os = 0; os < mslices; ++os) {
-        gOut0[uint3(tid.xy, os)] = LeakyRelu01(float16_t4(acc[os]));
+    for (uint os2 = 0; os2 < mslices; ++os2) {
+        gOut0[uint3(tid.xy, os2)] = LeakyRelu01(acc[os2]);
     }
 }
 
@@ -346,9 +304,7 @@ void CS_IFRDec_DwMoe(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
 
     if (!inBounds) return;
 
-    const bool fuseOut1x1 = addResidual && (gOutKernel == 1u);
     const uint moeBase = gMoeOffset;
-    float16_t4 hr[12];
     for (uint os = 0; os < mslices; ++os) {
         float4 acc = float4(gActiveMoe[moeBase + os]);
         [unroll]
@@ -365,36 +321,7 @@ void CS_IFRDec_DwMoe(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThrea
         if (addResidual) {
             r += gAuxIn0.Load(int4(tid.xy, (int)os, 0));
         }
-        if (fuseOut1x1) {
-            hr[os] = r;
-        } else {
-            gOut0[uint3(tid.xy, os)] = r;
-        }
-    }
-
-    if (fuseOut1x1) {
-        const uint outBase = gLayerOffsets[gBaseLayer + 3u];
-        const uint oslices = (gOutCh + 3u) / 4u;
-        const float4 prior0 = float4(gAuxIn1.Load(int4(tid.xy, 0, 0)));
-        const float  priorMask = (float)gAuxIn1.Load(int4(tid.xy, 1, 0)).x;
-        for (uint os2 = 0; os2 < oslices; ++os2) {
-            float4 oAcc = float4(gWeights[outBase + os2]);
-            [unroll]
-            for (uint lane = 0; lane < 4; ++lane) {
-                uint oc = os2 * 4u + lane;
-                if (oc < gOutCh) {
-                    uint wBase = outBase + oslices + oc * mslices;
-                    float sum = 0.0f;
-                    for (uint isl = 0; isl < mslices; ++isl) {
-                        sum += (float)dot(hr[isl], gWeights[wBase + isl]);
-                    }
-                    oAcc[lane] += sum;
-                }
-            }
-            if (os2 == 0u) oAcc += prior0;
-            if (os2 == 1u) oAcc.x += priorMask;
-            gOut0[uint3(tid.xy, os2)] = float16_t4(oAcc);
-        }
+        gOut0[uint3(tid.xy, os)] = r;
     }
 }
 
