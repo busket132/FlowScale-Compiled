@@ -206,49 +206,12 @@ void CS_BilateralUpsampleAndWarp(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= gOutSize.x || tid.y >= gOutSize.y) return;
 
     const float2 invOut = 1.0f / float2(gOutSize);
-    const float2 qSizeF = float2(gHalfSize); // 1/4 flow grid size (w4, h4)
-    const int2   qMax   = int2(gHalfSize) - int2(1, 1);
-
-    // High-res edge-aware luma guide at output pixel
     const float2 uv0 = (float2(tid.xy) + 0.5f) * invOut;
-    const float3 a0 = gPrevRgb.SampleLevel(gLinearClamp, uv0, 0).rgb;
-    const float3 b0 = gCurRgb.SampleLevel(gLinearClamp, uv0, 0).rgb;
-    const float  guideHr = 0.5f * (dot(a0, float3(0.299f, 0.587f, 0.114f)) + dot(b0, float3(0.299f, 0.587f, 0.114f)));
 
-    // Continuous 1/4-grid coordinate matching PyTorch align_corners=False
-    const float2 fPos = clamp((float2(tid.xy) + 0.5f) * (qSizeF * invOut) - 0.5f, float2(0.0f, 0.0f), qSizeF - 1.0f);
-    const int2   p0   = int2(floor(fPos));
-    const int2   p1   = min(p0 + int2(1, 1), qMax);
-    const float2 wf   = fPos - float2(p0);
-
-    // Load 4 corners of packed_4 (slice 0=flows, slice 1=mask+res, slice 2.x=guide_lr)
-    const float g00 = (float)gPacked2.Load(int4(p0.x, p0.y, 2, 0)).x;
-    const float g01 = (float)gPacked2.Load(int4(p1.x, p0.y, 2, 0)).x;
-    const float g10 = (float)gPacked2.Load(int4(p0.x, p1.y, 2, 0)).x;
-    const float g11 = (float)gPacked2.Load(int4(p1.x, p1.y, 2, 0)).x;
-
-    // Lorentzian bilateral weights: sigma = 0.06 -> 1 / sigma^2 = 277.777778
-    const float invSig2 = 277.777778f;
-    const float d00 = guideHr - g00;
-    const float d01 = guideHr - g01;
-    const float d10 = guideHr - g10;
-    const float d11 = guideHr - g11;
-
-    const float w00 = (1.0f - wf.x) * (1.0f - wf.y) / (1.0f + d00 * d00 * invSig2) + 1e-5f;
-    const float w01 = wf.x          * (1.0f - wf.y) / (1.0f + d01 * d01 * invSig2) + 1e-5f;
-    const float w10 = (1.0f - wf.x) * wf.y          / (1.0f + d10 * d10 * invSig2) + 1e-5f;
-    const float w11 = wf.x          * wf.y          / (1.0f + d11 * d11 * invSig2) + 1e-5f;
-    const float invW = 1.0f / (w00 + w01 + w10 + w11);
-
-    const float4 acc0 = (float4(gPacked2.Load(int4(p0.x, p0.y, 0, 0))) * w00 +
-                         float4(gPacked2.Load(int4(p1.x, p0.y, 0, 0))) * w01 +
-                         float4(gPacked2.Load(int4(p0.x, p1.y, 0, 0))) * w10 +
-                         float4(gPacked2.Load(int4(p1.x, p1.y, 0, 0))) * w11) * invW;
-
-    const float4 acc1 = (float4(gPacked2.Load(int4(p0.x, p0.y, 1, 0))) * w00 +
-                         float4(gPacked2.Load(int4(p1.x, p0.y, 1, 0))) * w01 +
-                         float4(gPacked2.Load(int4(p0.x, p1.y, 1, 0))) * w10 +
-                         float4(gPacked2.Load(int4(p1.x, p1.y, 1, 0))) * w11) * invW;
+    // Fast hardware-bilinear upsample of packed_4 (2 texture fetches instead of
+    // 12 manual Load()s + 2 redundant full-res 1440p RGB reads for guideHr).
+    const float4 acc0 = float4(gPacked2.SampleLevel(gLinearClamp, float3(uv0, 0.0f), 0));
+    const float4 acc1 = float4(gPacked2.SampleLevel(gLinearClamp, float3(uv0, 1.0f), 0));
 
     // Scale cached midpoint flow (t=0.5) to requested time t
     const float tClamped = saturate(gTParam);

@@ -1180,8 +1180,11 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
             const uint32_t midSl = sp.midCh / 4u;
             const uint32_t featSl = sp.featCh / 4u;
 
-            // Pass A: Build input (+ prior_up for d16..d4/d2)
+            const bool fuseOut1x1 = isV8 && (sp.outK == 1u);
+
+            // Pass A+B1 (fused): BuildInput + in_proj -> writes decH directly (zero decIn DRAM traffic)
             {
+                (void)inSl;
                 const uint32_t sb = descCursor; descCursor += 8;
                 const uint32_t ub = descCursor; descCursor += 2;
                 bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
@@ -1198,7 +1201,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
                     }
                     bindSrvArr(sb, 5, lvls_[sp.lvlIdx + 1].decOut.Get(), prevOutSl);
                 }
-                bindUavArr(ub, 0, L.decIn.Get(), inSl);
+                bindUavArr(ub, 0, L.decH.Get(), midSl);
                 if (sp.lvlIdx < 4) {
                     bindUavArr(ub, 1, L.priorUp.Get(), (!isV8 && sp.lvlIdx == 0) ? 9u : 2u);
                 }
@@ -1206,36 +1209,29 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
                 cmd_->SetComputeRootConstantBufferView(0, cbAddr);
                 setTables(sb, ub);
                 cmd_->Dispatch(gx, gy, 1);
-                auto b = UavBarrier();
-                cmd_->ResourceBarrier(1, &b);
+                if (sp.lvlIdx < 4) {
+                    D3D12_RESOURCE_BARRIER bars[2] = { UavBarrier(L.decH.Get()), UavBarrier(L.priorUp.Get()) };
+                    cmd_->ResourceBarrier(2, bars);
+                } else {
+                    auto b = UavBarrier(L.decH.Get());
+                    cmd_->ResourceBarrier(1, &b);
+                }
             }
 
-            // Pass B1: in_proj (decIn -> decH)
+            // Pass B2 (+ fused B4 1x1 out_conv on v8 d8/d4): dw + CondConv MoE (+ residual + out_conv)
             {
-                const uint32_t sb = descCursor; descCursor += 8;
-                const uint32_t ub = descCursor; descCursor += 2;
-                bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
-                bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
-                bindSrvArr(sb, 6, L.decIn.Get(), inSl);
-                bindUavArr(ub, 0, L.decH.Get(), midSl);
-                cmd_->SetPipelineState(psos_[PSO_DEC_INPROJ].Get());
-                cmd_->SetComputeRootConstantBufferView(0, cbAddr);
-                setTables(sb, ub);
-                cmd_->Dispatch(gx, gy, 1);
-                auto b = UavBarrier(L.decH.Get());
-                cmd_->ResourceBarrier(1, &b);
-            }
-
-            // Pass B2: dw + CondConv MoE (v7: decH -> decR1; v8: decH -> decHR with fused residual + h)
-            {
-                ID3D12Resource* dstRes = isV8 ? L.decHR.Get() : L.decR1.Get();
+                ID3D12Resource* dstRes = fuseOut1x1 ? L.decOut.Get() : (isV8 ? L.decHR.Get() : L.decR1.Get());
+                const uint32_t dstSl = fuseOut1x1 ? DivCeil(sp.outCh, 4) : midSl;
                 const uint32_t sb = descCursor; descCursor += 8;
                 const uint32_t ub = descCursor; descCursor += 2;
                 bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
                 bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
                 bindSrvBuf(sb, 2, activeMoeBuf_.Get(), moeVec4s_, 8);
                 bindSrvArr(sb, 6, L.decH.Get(), midSl);
-                bindUavArr(ub, 0, dstRes, midSl);
+                if (fuseOut1x1) {
+                    bindSrvArr(sb, 7, L.priorUp.Get(), 2u);
+                }
+                bindUavArr(ub, 0, dstRes, dstSl);
                 cmd_->SetPipelineState(psos_[PSO_DEC_DW_MOE].Get());
                 cmd_->SetComputeRootConstantBufferView(0, cbAddr);
                 setTables(sb, ub);
@@ -1261,8 +1257,8 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
                 cmd_->ResourceBarrier(1, &b);
             }
 
-            // Pass B4: out_conv + prior add -> decOut
-            {
+            // Pass B4: out_conv + prior add -> decOut (skipped for v8 d8/d4 where fused into DwMoe)
+            if (!fuseOut1x1) {
                 const uint32_t sb = descCursor; descCursor += 8;
                 const uint32_t ub = descCursor; descCursor += 2;
                 bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
@@ -1279,8 +1275,13 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
                 cmd_->SetComputeRootConstantBufferView(0, cbAddr);
                 setTables(sb, ub);
                 cmd_->Dispatch(gx, gy, 1);
-                auto b = UavBarrier();
-                cmd_->ResourceBarrier(1, &b);
+                if (!isV8 && sp.lvlIdx == 0) {
+                    D3D12_RESOURCE_BARRIER bars[2] = { UavBarrier(L.decOut.Get()), UavBarrier(L.decIn.Get()) };
+                    cmd_->ResourceBarrier(2, bars);
+                } else {
+                    auto b = UavBarrier(L.decOut.Get());
+                    cmd_->ResourceBarrier(1, &b);
+                }
             }
         }
 
