@@ -255,8 +255,7 @@ bool IfrNetD3D12::Init(ID3D11Device* d3d11Dev,
         return false;
     }
 
-    DXGI_ADAPTER_DESC1 desc{};
-    schedule_ = SUCCEEDED(adapter->GetDesc1(&desc)) && desc.VendorId == 0x10deu ? 1u : 0u;
+    schedule_ = gpu::DefaultMode;
     wchar_t mode[8]{};
     const DWORD len = GetEnvironmentVariableW(L"FLOWSCALE_GPU_SCHED", mode, 8);
     if (len == 1 && mode[0] >= L'0' && mode[0] <= L'4')
@@ -265,19 +264,21 @@ bool IfrNetD3D12::Init(ID3D11Device* d3d11Dev,
     const unsigned requestedSchedule = schedule_;
     // 2. Command queue, allocator, list
     D3D12_COMMAND_QUEUE_DESC qd{};
-    qd.Type = gpu::Compute(schedule_) ? D3D12_COMMAND_LIST_TYPE_COMPUTE : D3D12_COMMAND_LIST_TYPE_DIRECT;
-    qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
-    auto createQueue = [&]() {
+    auto createQueue = [&](unsigned candidate, bool high) {
+        qd.Type = gpu::Compute(candidate) ? D3D12_COMMAND_LIST_TYPE_COMPUTE : D3D12_COMMAND_LIST_TYPE_DIRECT;
+        qd.Priority = high ? D3D12_COMMAND_QUEUE_PRIORITY_HIGH : D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
         queue_.Reset();
-        return SUCCEEDED(d12Dev_->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue_)));
-    };
-    if (!createQueue()) {
-        qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
-        if (!createQueue()) {
-            schedule_ = gpu::DirectMode(schedule_);
-            qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-            if (!createQueue()) { Shutdown(); return false; }
+        const HRESULT hr = d12Dev_->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue_));
+        if (FAILED(hr)) {
+            LOGW("GPU Scheduling queue creation failed mode=%u priority=%d hr=0x%08X",
+                 candidate, static_cast<int>(qd.Priority), static_cast<unsigned>(hr));
+            return false;
         }
+        return true;
+    };
+    if (!gpu::CreateQueue(schedule_, createQueue)) {
+        Shutdown();
+        return false;
     }
     ringSize_ = gpu::RingSize(schedule_);
     LOGI("GPU Scheduling v1 requested=%u active=%u queue=%s priority=%d slots=%u deferredX2=%u",

@@ -5,6 +5,21 @@
 
 int main() {
     using namespace fs::gpu;
+    static_assert(DefaultMode == 2 && Compute(DefaultMode) && !Deferred(DefaultMode));
+    // Exercise every possible first successful attempt and full failure.
+    for (unsigned initial=0; initial<=4; ++initial) {
+        const unsigned limit = (initial==2 || initial==4) ? 4u : 2u;
+        for (unsigned first=0; first<=limit; ++first) {
+            unsigned active=initial, calls=0;
+            bool valid=true;
+            const bool ok=CreateQueue(active, [&](unsigned mode, bool high) {
+                if (mode!=(calls<2 ? initial : initial-1) || high!=(calls%2==0)) valid=false;
+                return calls++==first;
+            });
+            if (!valid || ok!=(first<limit) || calls!=(ok ? first+1 : limit)) return 4;
+            if (ok && active!=(first<2 ? initial : initial-1)) return 5;
+        }
+    }
     struct Slot { std::uint64_t fence; };
     static_assert(RingSize(0)==3 && RingSize(1)==4);
     static_assert(!Compute(1) && Compute(2) && !Compute(3) && Compute(4));

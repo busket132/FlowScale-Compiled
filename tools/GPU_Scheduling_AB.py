@@ -21,8 +21,8 @@ def extract(text, mode):
     settings = one(r"Activation #1 started: .*?exe=([^\r\n]+)", default="")
     summary = one(r"Activation #1 summary: ([^\r\n]+)", default="")
     flags = []
-    if not re.search(r"RTX\s+3070\b", gpu, re.I):
-        flags.append("wrongGPU")
+    if not gpu:
+        flags.append("missingGPU")
     if actual != str(mode):
         flags.append("checkScheduler")
     if mask != "1223" or "restoring packed layout" in text:
@@ -45,7 +45,7 @@ def extract(text, mode):
         flags.append("incomplete")
     if seconds < 55 or len(rows)<8:
         flags.append("short")
-    r = dict(requested=mode,active=actual,mask=mask,seconds=seconds,profiles=len(rows))
+    r = dict(gpu=gpu,requested=mode,active=actual,mask=mask,seconds=seconds,profiles=len(rows))
     for k in ("enc","dec","warp","total"):
         r[k] = round(statistics.mean(x[k] for x in rows),3) if rows else None
     for k,pattern in (("capture",r"capture=\d+ \(([\d.]+)"),("source",r"consumed=\d+ \(([\d.]+)"),
@@ -71,8 +71,11 @@ def extract(text, mode):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--modes",type=int,nargs="+",choices=range(5),default=[1,3,4,0])
+    parser.add_argument("--modes",type=int,nargs="+",choices=range(5),default=[2,0,0,2])
+    parser.add_argument("--auto",action="store_true",help="One run using application defaults")
     args = parser.parse_args()
+    if args.auto:
+        args.modes = [2]
     exe = Path(__file__).resolve().with_name("FlowScale.exe")
     if os.name!="nt" or not exe.is_file():
         raise SystemExit("Положи скрипт рядом с FlowScale.exe на Windows.")
@@ -81,7 +84,7 @@ def main():
     dest.mkdir()
     if log.exists():
         (dest/"previous.log").write_bytes(log.read_bytes())
-    print("Закрой FlowScale. Выбери RTX 3070, x2 Balanced Low latency, 1440p, 80%.")
+    print("Закрой FlowScale. Используй одну и ту же видеокарту, x2 Balanced Low latency, 1440p, 80%.")
     print("Каждый раз повтори одну сцену 60–90 с, останови генерацию и выйди из трея.")
     runs = []
     reference = None
@@ -89,7 +92,11 @@ def main():
         input(f"Прогон {i}/{len(args.modes)}, XeOpt 1223, планировщик {mode}. Enter > ")
         before = log.stat().st_mtime_ns if log.exists() else None
         env = os.environ.copy()
-        env.update(FLOWSCALE_XEOPT="1223",FLOWSCALE_GPU_SCHED=str(mode))
+        if args.auto:
+            env.pop("FLOWSCALE_XEOPT",None)
+            env.pop("FLOWSCALE_GPU_SCHED",None)
+        else:
+            env.update(FLOWSCALE_XEOPT="1223",FLOWSCALE_GPU_SCHED=str(mode))
         result = subprocess.run([str(exe)],cwd=exe.parent,env=env)
         if not log.exists() or log.stat().st_mtime_ns==before:
             raise SystemExit("Нового лога нет. Полностью закрой старый FlowScale и повтори запуск.")
