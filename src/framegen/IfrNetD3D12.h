@@ -95,6 +95,7 @@ private:
         PSO_ROUTER,
         PSO_BLEND_MOE,
         PSO_BUILD_D32,
+        PSO_BUILD_D32_TEMP,
         PSO_BUILD_LVL,
         PSO_DEC_INPROJ,
         PSO_DEC_DW_MOE,
@@ -127,7 +128,7 @@ private:
     bool CreateSharedInterop(uint32_t outW, uint32_t outH);
     bool CreatePyramidResources(uint32_t flowW, uint32_t flowH);
     void WaitD3D12Idle();
-    void WaitD3D12Fence(uint64_t target);
+    bool WaitD3D12Fence(uint64_t target);
     void Transition(ID3D12Resource* res, uint32_t targetState);
     struct FrameCtx {
         CPtr<ID3D12CommandAllocator> alloc;
@@ -198,6 +199,8 @@ private:
     bool     hasA_ = false;
     bool     hasB_ = false;
     bool     midFlowValid_ = false;
+    CPtr<ID3D12Resource> prevD32Flow_; // FSNW v11 temporal flow prior [f01.xy, f10.xy] at 1/32 (1 slice FP16)
+    bool     hasPrevFlow_ = false;
     IfrNetTimings timings_{};
 };
 
