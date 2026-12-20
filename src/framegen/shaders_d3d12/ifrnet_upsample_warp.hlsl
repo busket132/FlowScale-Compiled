@@ -208,30 +208,107 @@ void CS_BilateralUpsampleAndWarp(uint3 tid : SV_DispatchThreadID) {
     const float2 invOut = 1.0f / float2(gOutSize);
     const float2 uv0 = (float2(tid.xy) + 0.5f) * invOut;
 
-    // Fast hardware-bilinear upsample of packed_4 (2 texture fetches instead of
-    // 12 manual Load()s + 2 redundant full-res 1440p RGB reads for guideHr).
-    const float4 acc0 = float4(gPacked2.SampleLevel(gLinearClamp, float3(uv0, 0.0f), 0));
-    const float4 acc1 = float4(gPacked2.SampleLevel(gLinearClamp, float3(uv0, 1.0f), 0));
+    // Fast hardware-bilinear upsample of packed_4 + motion-boundary spread marker (slice 2.y)
+    float4 acc0 = float4(gPacked2.SampleLevel(gLinearClamp, float3(uv0, 0.0f), 0));
+    float4 acc1 = float4(gPacked2.SampleLevel(gLinearClamp, float3(uv0, 1.0f), 0));
+    const float flowSpread = (float)gPacked2.SampleLevel(gLinearClamp, float3(uv0, 2.0f), 0).y;
 
     // Scale cached midpoint flow (t=0.5) to requested time t
     const float tClamped = saturate(gTParam);
     const float sA = 2.0f * tClamped;
     const float sB = 2.0f * (1.0f - tClamped);
 
-    const float2 f01 = acc0.xy * gFlowScale * sA;
-    const float2 f10 = acc0.zw * gFlowScale * sB;
-    const float  maskLogit = acc1.x;
-    const float3 resFull   = acc1.yzw;
+    float2 f01 = acc0.xy * gFlowScale * sA;
+    float2 f10 = acc0.zw * gFlowScale * sB;
+    float  maskLogit = acc1.x;
+    float3 resFull   = acc1.yzw;
 
-    const float2 uvA = (float2(tid.xy) + 0.5f + f01) * invOut;
-    const float2 uvB = (float2(tid.xy) + 0.5f + f10) * invOut;
+    float2 uvA = (float2(tid.xy) + 0.5f + f01) * invOut;
+    float2 uvB = (float2(tid.xy) + 0.5f + f10) * invOut;
 
-    const float3 wA = gPrevRgb.SampleLevel(gLinearClamp, uvA, 0).rgb;
-    const float3 wB = gCurRgb.SampleLevel(gLinearClamp, uvB, 0).rgb;
+    float3 wA = gPrevRgb.SampleLevel(gLinearClamp, uvA, 0).rgb;
+    float3 wB = gCurRgb.SampleLevel(gLinearClamp, uvB, 0).rgb;
 
     const float midWeight = saturate(4.0f * tClamped * (1.0f - tClamped));
-    const float3 diff = abs(wA - wB);
-    const float err = (diff.r + diff.g + diff.b) * (1.0f / 3.0f);
+    float3 diff = abs(wA - wB);
+    float err = (diff.r + diff.g + diff.b) * (1.0f / 3.0f);
+
+    // Motion-Boundary Candidate Selection (fires only on ~15-20% pixels with strong flow discontinuity):
+    // Prevents bilinear flow smearing across foreground/background silhouettes by testing the nearest
+    // d4 corner vs. the most opposing d4 corner in the 2x2 quad, using occlusion-attenuated consistency.
+    if (flowSpread >= 1.25f) {
+        const float2 pos4 = uv0 * float2(gHalfSize) - 0.5f;
+        const int2   p0   = int2(floor(pos4));
+        const float2 fr   = saturate(pos4 - float2(p0));
+        const int2   max4 = int2(gHalfSize) - int2(1, 1);
+
+        int2 coords[4];
+        coords[0] = clamp(p0,                int2(0, 0), max4);
+        coords[1] = clamp(p0 + int2(1, 0),   int2(0, 0), max4);
+        coords[2] = clamp(p0 + int2(0, 1),   int2(0, 0), max4);
+        coords[3] = clamp(p0 + int2(1, 1),   int2(0, 0), max4);
+
+        float bw[4];
+        bw[0] = (1.0f - fr.x) * (1.0f - fr.y);
+        bw[1] = fr.x          * (1.0f - fr.y);
+        bw[2] = (1.0f - fr.x) * fr.y;
+        bw[3] = fr.x          * fr.y;
+
+        float4 cf[4];
+        [unroll]
+        for (uint k = 0; k < 4u; ++k) {
+            cf[k] = float4(gPacked2.Load(int4(coords[k].x, coords[k].y, 0, 0)));
+        }
+
+        // Candidate A: spatially nearest corner; Candidate B: most opposing motion corner
+        uint idxA = (fr.x >= 0.5f ? 1u : 0u) + (fr.y >= 0.5f ? 2u : 0u);
+        uint idxB = idxA;
+        float maxDiff = 0.0f;
+        [unroll]
+        for (uint k = 0; k < 4u; ++k) {
+            float d = max(length(cf[k].xy - cf[idxA].xy), length(cf[k].zw - cf[idxA].zw));
+            if (d > maxDiff) {
+                maxDiff = d;
+                idxB = k;
+            }
+        }
+
+        if (maxDiff >= 1.0f && idxB != idxA) {
+            const float4 cmA = float4(gPacked2.Load(int4(coords[idxA].x, coords[idxA].y, 1, 0)));
+            const float4 cmB = float4(gPacked2.Load(int4(coords[idxB].x, coords[idxB].y, 1, 0)));
+
+            const float2 f01A = cf[idxA].xy * gFlowScale * sA;
+            const float2 f10A = cf[idxA].zw * gFlowScale * sB;
+            const float3 wAa  = gPrevRgb.SampleLevel(gLinearClamp, (float2(tid.xy) + 0.5f + f01A) * invOut, 0).rgb;
+            const float3 wBa  = gCurRgb.SampleLevel(gLinearClamp,  (float2(tid.xy) + 0.5f + f10A) * invOut, 0).rgb;
+            const float3 dA   = abs(wAa - wBa);
+            const float  errA = (dA.r + dA.g + dA.b) * (1.0f / 3.0f);
+
+            const float2 f01B = cf[idxB].xy * gFlowScale * sA;
+            const float2 f10B = cf[idxB].zw * gFlowScale * sB;
+            const float3 wAb  = gPrevRgb.SampleLevel(gLinearClamp, (float2(tid.xy) + 0.5f + f01B) * invOut, 0).rgb;
+            const float3 wBb  = gCurRgb.SampleLevel(gLinearClamp,  (float2(tid.xy) + 0.5f + f10B) * invOut, 0).rgb;
+            const float3 dB   = abs(wAb - wBb);
+            const float  errB = (dB.r + dB.g + dB.b) * (1.0f / 3.0f);
+
+            // Attenuate photometric penalty on genuine one-sided disocclusions (large |maskLogit|)
+            const float occAtten0 = 1.0f - 0.45f * abs(tanh(maskLogit * 0.5f));
+            const float occAttenA = 1.0f - 0.45f * abs(tanh(cmA.x     * 0.5f));
+            const float occAttenB = 1.0f - 0.45f * abs(tanh(cmB.x     * 0.5f));
+
+            const float cost0 = err  * occAtten0;
+            const float costA = errA * occAttenA + 0.018f * (1.0f - bw[idxA]);
+            const float costB = errB * occAttenB + 0.018f * (1.0f - bw[idxB]);
+
+            if (costA < costB && costA + 0.010f < cost0) {
+                f01 = f01A; f10 = f10A; maskLogit = cmA.x; resFull = cmA.yzw;
+                wA = wAa; wB = wBa; err = errA;
+            } else if (costB + 0.010f < cost0) {
+                f01 = f01B; f10 = f10B; maskLogit = cmB.x; resFull = cmB.yzw;
+                wA = wAb; wB = wBb; err = errB;
+            }
+        }
+    }
     const float occ = SmoothstepF(0.02f, 0.10f, err);
     const float failFade = 1.0f - SmoothstepF(0.24f, 0.45f, err);
     const float3 resGated = resFull * (occ * failFade * midWeight);

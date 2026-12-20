@@ -7,7 +7,7 @@
 //   5. Outputs 3-slice packed_4:
 //        slice 0: [f01_4.x, f01_4.y, f10_4.x, f10_4.y]
 //        slice 1: [mask_4 + delta_mask, res_rgb.r, res_rgb.g, res_rgb.b]
-//        slice 2: [guide_lr, 0, 0, 0]  (low-res luma guide for 4-tap bilateral upsample)
+//        slice 2: [guide_lr, flow_spread, 0, 0]  (luma guide + 3x3 max motion-boundary spread)
 #include "ifrnet_common.hlsli"
 
 cbuffer SynthCb : register(b0) {
@@ -25,8 +25,9 @@ Texture2DArray<float16_t4>   gDec4Out      : register(t4); // 6 slices: [f01(2),
 RWTexture2DArray<float16_t4> gPacked4Out   : register(u0); // 3 slices output
 SamplerState                 gLinearClamp  : register(s0);
 
-// 10x10x4 * 8 bytes = 3,200 bytes TGSM
+// 10x10x4 * 8 bytes (3,200 B) + 10x10 * 8 bytes (800 B) = 4,000 bytes TGSM
 groupshared float16_t4 gsSynthH[10][10][4];
+groupshared float16_t4 gsFlow[10][10];
 
 [numthreads(8, 8, 1)]
 void CS_PostWarpSynthLite(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
@@ -45,12 +46,15 @@ void CS_PostWarpSynthLite(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_Group
         uint tx = idx - ty * 10u;
         int2 p = groupOrigin + int2((int)tx, (int)ty);
         if (p.x < 0 || p.y < 0 || p.x >= sz4.x || p.y >= sz4.y) {
+            int2 pc = clamp(p, int2(0, 0), sz4 - int2(1, 1));
+            gsFlow[ty][tx] = gDec4Out.Load(int4(pc.x, pc.y, 0, 0));
             [unroll]
             for (uint os = 0; os < 4; ++os) {
                 gsSynthH[ty][tx][os] = (float16_t4)0.0h;
             }
         } else {
             float16_t4 s0 = gDec4Out.Load(int4(p.x, p.y, 0, 0));
+            gsFlow[ty][tx] = s0;
             float16_t4 s1 = gDec4Out.Load(int4(p.x, p.y, 1, 0));
             float16_t4 s2 = gDec4Out.Load(int4(p.x, p.y, 2, 0));
             float16_t4 s3 = gDec4Out.Load(int4(p.x, p.y, 3, 0));
@@ -78,10 +82,10 @@ void CS_PostWarpSynthLite(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_Group
             x[6] = float16_t4(s3.w, s4.x, s4.y, s4.z);
             x[7] = float16_t4(s4.w, s5.x, (float16_t)0.0h, (float16_t)0.0h);
 
-            float16_t4 acc[4];
+            float4 acc[4];
             [unroll]
             for (uint os = 0; os < 4; ++os) {
-                acc[os] = gWeights[inProjBase + os];
+                acc[os] = float4(gWeights[inProjBase + os]);
             }
             const uint wStart = inProjBase + 4u;
             [unroll]
@@ -90,15 +94,15 @@ void CS_PostWarpSynthLite(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_Group
                 [unroll]
                 for (uint os = 0; os < 4; ++os) {
                     uint ocBase = os * 4u;
-                    acc[os].x += dot(xv, gWeights[wStart + (ocBase + 0u) * 8u + isl]);
-                    acc[os].y += dot(xv, gWeights[wStart + (ocBase + 1u) * 8u + isl]);
-                    acc[os].z += dot(xv, gWeights[wStart + (ocBase + 2u) * 8u + isl]);
-                    acc[os].w += dot(xv, gWeights[wStart + (ocBase + 3u) * 8u + isl]);
+                    acc[os].x += (float)dot(xv, gWeights[wStart + (ocBase + 0u) * 8u + isl]);
+                    acc[os].y += (float)dot(xv, gWeights[wStart + (ocBase + 1u) * 8u + isl]);
+                    acc[os].z += (float)dot(xv, gWeights[wStart + (ocBase + 2u) * 8u + isl]);
+                    acc[os].w += (float)dot(xv, gWeights[wStart + (ocBase + 3u) * 8u + isl]);
                 }
             }
             [unroll]
             for (uint os = 0; os < 4; ++os) {
-                gsSynthH[ty][tx][os] = LeakyRelu01(acc[os]);
+                gsSynthH[ty][tx][os] = LeakyRelu01(float16_t4(acc[os]));
             }
         }
     }
@@ -135,12 +139,32 @@ void CS_PostWarpSynthLite(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_Group
         synOut[lane] += sum;
     }
 
-    // Step 4: Pack final [f01_4, f10_4], [mask_final, res_final], [guide_lr]
-    float16_t4 s0Center = gDec4Out.Load(int4(tid.xy, 0, 0));
+    // Step 4: Pack final [f01_4, f10_4], [mask_final, res_final], [guide_lr, flow_spread]
+    float16_t4 s0Center = gsFlow[gtid.y + 1u][gtid.x + 1u];
     float mskCenter = (float)gDec4Out.Load(int4(tid.xy, 1, 0)).x;
     float maskFinal = mskCenter + synOut.x;
     float3 resFinal = 0.25f * tanh(synOut.yzw);
 
+    // 3x3 local motion-boundary spread in 1/4-res flow pixels (SLM-only, zero extra DRAM reads)
+    float4 fc = float4(s0Center);
+    float flowSpread = 0.0f;
+    [unroll]
+    for (int ky = 0; ky < 3; ++ky) {
+        [unroll]
+        for (int kx = 0; kx < 3; ++kx) {
+            float4 fn = float4(gsFlow[gtid.y + (uint)ky][gtid.x + (uint)kx]);
+            float d01 = length(fn.xy - fc.xy);
+            float d10 = length(fn.zw - fc.zw);
+            flowSpread = max(flowSpread, max(d01, d10));
+        }
+    }
+
+    float2 uv0 = (float2(tid.xy) + 0.5f) * invSz4;
+    float3 p4 = gPrevRgb.SampleLevel(gLinearClamp, uv0, 0).rgb;
+    float3 c4 = gCurRgb.SampleLevel(gLinearClamp, uv0, 0).rgb;
+    float guideLr = 0.5f * (dot(p4, float3(0.299f, 0.587f, 0.114f)) + dot(c4, float3(0.299f, 0.587f, 0.114f)));
+
     gPacked4Out[uint3(tid.xy, 0)] = s0Center;
     gPacked4Out[uint3(tid.xy, 1)] = float16_t4((float16_t)maskFinal, (float16_t)resFinal.r, (float16_t)resFinal.g, (float16_t)resFinal.b);
+    gPacked4Out[uint3(tid.xy, 2)] = float16_t4((float16_t)guideLr, (float16_t)min(flowSpread, 64.0f), (float16_t)0.0h, (float16_t)0.0h);
 }

@@ -280,10 +280,11 @@ bool IfrNetD3D12::Init(ID3D11Device* d3d11Dev,
             Shutdown();
             return false;
         }
-        s.tsReadback = CreateGpuBuffer(d12Dev_.Get(), 6 * sizeof(uint64_t), D3D12_HEAP_TYPE_READBACK,
+        s.tsReadback = CreateGpuBuffer(d12Dev_.Get(), kTsPerSlot * sizeof(uint64_t), D3D12_HEAP_TYPE_READBACK,
                                        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
         s.fence = 0;
         s.tsKind = 0;
+        s.tsFlags = 0;
     }
     if (FAILED(d12Dev_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, ring_[0].alloc.Get(), nullptr, IID_PPV_ARGS(&cmd_)))) {
         Shutdown();
@@ -325,7 +326,7 @@ bool IfrNetD3D12::Init(ID3D11Device* d3d11Dev,
     queue_->GetTimestampFrequency(&tsFreq_);
     D3D12_QUERY_HEAP_DESC qhd{};
     qhd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
-    qhd.Count = kRingSize * 6;
+    qhd.Count = kRingSize * kTsPerSlot;
     d12Dev_->CreateQueryHeap(&qhd, IID_PPV_ARGS(&tsHeap_));
 
     // 7. Load FSNW v7/v8 weights, PSOs, and allocate textures
@@ -396,35 +397,62 @@ void IfrNetD3D12::PollTimestamps(FrameCtx& slot) {
     if (d12Fence_ && d12Fence_->GetCompletedValue() < slot.fence) return;
 
     void* ptr = nullptr;
-    D3D12_RANGE range{ 0, 6 * sizeof(uint64_t) };
+    D3D12_RANGE range{ 0, kTsPerSlot * sizeof(uint64_t) };
     if (FAILED(slot.tsReadback->Map(0, &range, &ptr)) || !ptr) {
         slot.tsKind = 0;
+        slot.tsFlags = 0;
         return;
     }
     const auto* ts = static_cast<const uint64_t*>(ptr);
     const double scale = 1000.0 / static_cast<double>(tsFreq_);
+    auto deltaMs = [&](uint32_t a, uint32_t b) -> float {
+        return static_cast<float>((ts[b] >= ts[a] ? ts[b] - ts[a] : 0) * scale);
+    };
     auto ema = [](float prev, float sample) -> float {
         if (!(sample >= 0.0f && sample < 500.0f)) return prev;
         return (prev <= 0.001f) ? sample : (prev * 0.85f + sample * 0.15f);
     };
 
     if (slot.tsKind == 1) {
-        const float encMs = static_cast<float>((ts[1] >= ts[0] ? ts[1] - ts[0] : 0) * scale);
-        timings_.encMs = ema(timings_.encMs, encMs);
+        timings_.encMs = ema(timings_.encMs, deltaMs(0, 1));
+        if (slot.tsFlags & 1u) {
+            timings_.encS4Ms  = ema(timings_.encS4Ms,  deltaMs(6, 7));
+            timings_.encS8Ms  = ema(timings_.encS8Ms,  deltaMs(8, 9));
+            timings_.encS16Ms = ema(timings_.encS16Ms, deltaMs(10, 11));
+        }
+        if (slot.tsFlags & 2u) {
+            timings_.encS32Ms = ema(timings_.encS32Ms, deltaMs(12, 13));
+        }
     } else if (slot.tsKind == 2) {
-        const float decMs  = static_cast<float>((ts[3] >= ts[2] ? ts[3] - ts[2] : 0) * scale);
-        const float warpMs = static_cast<float>((ts[5] >= ts[4] ? ts[5] - ts[4] : 0) * scale);
-        timings_.decMs  = ema(timings_.decMs, decMs);
-        timings_.warpMs = ema(timings_.warpMs, warpMs);
+        timings_.decMs  = ema(timings_.decMs,  deltaMs(2, 3));
+        timings_.warpMs = ema(timings_.warpMs, deltaMs(4, 5));
+        if (slot.tsFlags & 4u) {
+            timings_.dec32Ms = ema(timings_.dec32Ms, deltaMs(14, 15));
+        }
+        if (slot.tsFlags & 8u) {
+            timings_.dec16Ms = ema(timings_.dec16Ms, deltaMs(16, 17));
+            timings_.dec8Ms  = ema(timings_.dec8Ms,  deltaMs(18, 19));
+            timings_.dec4Ms  = ema(timings_.dec4Ms,  deltaMs(20, 21));
+            timings_.synthMs = ema(timings_.synthMs, deltaMs(22, 23));
+        }
     } else if (slot.tsKind == 3) {
-        const float warpMs = static_cast<float>((ts[5] >= ts[4] ? ts[5] - ts[4] : 0) * scale);
-        timings_.warpMs = ema(timings_.warpMs, warpMs);
+        timings_.warpMs = ema(timings_.warpMs, deltaMs(4, 5));
     }
     timings_.totalMs = timings_.encMs + timings_.decMs + timings_.warpMs;
+
+    const uint64_t nowTick = GetTickCount64();
+    if (timings_.totalMs > 0.01f && (lastProfileLogTick_ == 0 || nowTick - lastProfileLogTick_ >= 5000u)) {
+        lastProfileLogTick_ = nowTick;
+        LOGI("IfrNetD3D12 profile (ms): enc=%.2f[s4=%.2f s8=%.2f s16=%.2f s32=%.2f] dec=%.2f[d32=%.2f d16=%.2f d8=%.2f d4=%.2f syn=%.2f] warp=%.2f total=%.2f",
+             timings_.encMs, timings_.encS4Ms, timings_.encS8Ms, timings_.encS16Ms, timings_.encS32Ms,
+             timings_.decMs, timings_.dec32Ms, timings_.dec16Ms, timings_.dec8Ms, timings_.dec4Ms, timings_.synthMs,
+             timings_.warpMs, timings_.totalMs);
+    }
 
     D3D12_RANGE empty{ 0, 0 };
     slot.tsReadback->Unmap(0, &empty);
     slot.tsKind = 0;
+    slot.tsFlags = 0;
 }
 
 bool IfrNetD3D12::AcquireSlot(FrameCtx** outSlot) {
@@ -908,7 +936,7 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
         return false;
     }
     auto& slot = *slotPtr;
-    const uint32_t tsBase = static_cast<uint32_t>(&slot - ring_.data()) * 6u;
+    const uint32_t tsBase = static_cast<uint32_t>(&slot - ring_.data()) * kTsPerSlot;
 
     resStates_[d12SharedB_.Get()] = D3D12_RESOURCE_STATE_COMMON;
     // 2. Copy newly captured real frame into d11SharedB_ and signal D3D11 fence -> D3D12 queue
@@ -916,9 +944,21 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
     CPtr<ID3D11DeviceContext4> d11Ctx4;
     if (FAILED(d11Ctx_->QueryInterface(IID_PPV_ARGS(&d11Ctx4)))) return false;
     ++fenceVal_;
-    d11Ctx4->Signal(d11Fence_.Get(), fenceVal_);
+    HRESULT hrSync = d11Ctx4->Signal(d11Fence_.Get(), fenceVal_);
+    if (FAILED(hrSync)) {
+        LOGW("IfrNetD3D12: OnNewRealFrame d11 Signal failed (hr=0x%08X, removed=0x%08X)",
+             static_cast<unsigned>(hrSync), static_cast<unsigned>(d12Dev_->GetDeviceRemovedReason()));
+        ResetHistory();
+        return false;
+    }
     d11Ctx_->Flush(); // CRITICAL: submit D3D11 fence signal immediately so D3D12 never deadlocks in menus/pauses
-    queue_->Wait(d12Fence_.Get(), fenceVal_);
+    hrSync = queue_->Wait(d12Fence_.Get(), fenceVal_);
+    if (FAILED(hrSync)) {
+        LOGW("IfrNetD3D12: OnNewRealFrame queue->Wait failed (hr=0x%08X, removed=0x%08X)",
+             static_cast<unsigned>(hrSync), static_cast<unsigned>(d12Dev_->GetDeviceRemovedReason()));
+        ResetHistory();
+        return false;
+    }
 
     // 3. Record PyramidEncoder on frame B + FrameRouter + CondConv blend (if hasA_)
     if (FAILED(slot.alloc->Reset()) || FAILED(cmd_->Reset(slot.alloc.Get(), nullptr))) {
@@ -1005,9 +1045,10 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
     const uint32_t numOffsetElems = numLayers_ + 1u;
 
     if (archId_ == 9 || archId_ == 10 || archId_ == 11) {
-        // v9/v10 FastEncoder (3 dispatches for v9, 4 dispatches for v10):
+        // v9/v10/v11 FastEncoder (3 dispatches for v9, 4 dispatches for v10/v11):
         //   0: RGB -> lvls_[1].featB (1/4 res, 24ch, Conv4x4 s4)
         {
+            if (tsHeap_) cmd_->EndQuery(tsHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 6);
             EncCb cb{ { flowW_, flowH_ }, { lvls_[1].w, lvls_[1].h }, 1, 6, 24, 0, 0, 4, { 0, 0 } };
             const uint32_t sb = descCursor; descCursor += 8;
             const uint32_t ub = descCursor; descCursor += 2;
@@ -1021,9 +1062,11 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
             cmd_->Dispatch(DivCeil(lvls_[1].w, 8), DivCeil(lvls_[1].h, 8), 1);
             auto bar = UavBarrier(lvls_[1].featB.Get());
             cmd_->ResourceBarrier(1, &bar);
+            if (tsHeap_) cmd_->EndQuery(tsHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 7);
         }
         //   1: lvls_[1].featB (1/4, 24ch) -> lvls_[2].featB (1/8, 32ch, Conv3x3 s2)
         {
+            if (tsHeap_) cmd_->EndQuery(tsHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 8);
             EncCb cb{ { lvls_[1].w, lvls_[1].h }, { lvls_[2].w, lvls_[2].h }, 6, 8, 32, 1, 0, 2, { 0, 0 } };
             const uint32_t sb = descCursor; descCursor += 8;
             const uint32_t ub = descCursor; descCursor += 2;
@@ -1037,9 +1080,11 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
             cmd_->Dispatch(DivCeil(lvls_[2].w, 8), DivCeil(lvls_[2].h, 8), 1);
             auto bar = UavBarrier(lvls_[2].featB.Get());
             cmd_->ResourceBarrier(1, &bar);
+            if (tsHeap_) cmd_->EndQuery(tsHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 9);
         }
         //   2: lvls_[2].featB (1/8, 32ch) -> lvls_[3].featB (1/16, 40ch, Conv3x3 s2)
         {
+            if (tsHeap_) cmd_->EndQuery(tsHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 10);
             EncCb cb{ { lvls_[2].w, lvls_[2].h }, { lvls_[3].w, lvls_[3].h }, 8, 10, 40, 2, 0, 2, { 0, 0 } };
             const uint32_t sb = descCursor; descCursor += 8;
             const uint32_t ub = descCursor; descCursor += 2;
@@ -1053,9 +1098,11 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
             cmd_->Dispatch(DivCeil(lvls_[3].w, 8), DivCeil(lvls_[3].h, 8), 1);
             auto bar = UavBarrier(lvls_[3].featB.Get());
             cmd_->ResourceBarrier(1, &bar);
+            if (tsHeap_) cmd_->EndQuery(tsHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 11);
         }
-        //   3 (v10 only): lvls_[3].featB (1/16, 40ch) -> lvls_[4].featB (1/32, 40ch, Conv3x3 s2)
+        //   3 (v10/v11): lvls_[3].featB (1/16, 40ch) -> lvls_[4].featB (1/32, 40ch, Conv3x3 s2)
         if (archId_ == 10 || archId_ == 11) {
+            if (tsHeap_) cmd_->EndQuery(tsHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 12);
             EncCb cb{ { lvls_[3].w, lvls_[3].h }, { lvls_[4].w, lvls_[4].h }, 10, 10, 40, 3, 0, 2, { 0, 0 } };
             const uint32_t sb = descCursor; descCursor += 8;
             const uint32_t ub = descCursor; descCursor += 2;
@@ -1069,6 +1116,7 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
             cmd_->Dispatch(DivCeil(lvls_[4].w, 8), DivCeil(lvls_[4].h, 8), 1);
             auto bar = UavBarrier(lvls_[4].featB.Get());
             cmd_->ResourceBarrier(1, &bar);
+            if (tsHeap_) cmd_->EndQuery(tsHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 13);
         }
     } else {
     // s1.0: RGB -> encTmpS1_ (16ch at 1/2 res) — identical for both v7 and v8
@@ -1235,7 +1283,15 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
     if (tsHeap_ && slot.tsReadback) {
         cmd_->EndQuery(tsHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 1);
         cmd_->ResolveQueryData(tsHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase, 2, slot.tsReadback.Get(), 0);
+        uint32_t encFlags = 0;
+        if (IsFastNet()) {
+            const bool hasS32 = (archId_ == 10 || archId_ == 11);
+            cmd_->ResolveQueryData(tsHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 6, hasS32 ? 8u : 6u,
+                                   slot.tsReadback.Get(), 6u * sizeof(uint64_t));
+            encFlags = hasS32 ? 3u : 1u;
+        }
         slot.tsKind = 1;
+        slot.tsFlags = encFlags;
     }
     if (FAILED(cmd_->Close())) {
         LOGW("IfrNetD3D12: OnNewRealFrame cmd->Close failed");
@@ -1244,7 +1300,13 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
     ID3D12CommandList* lists[] = { cmd_.Get() };
     queue_->ExecuteCommandLists(1, lists);
     ++fenceVal_;
-    queue_->Signal(d12Fence_.Get(), fenceVal_);
+    const HRESULT hrSig = queue_->Signal(d12Fence_.Get(), fenceVal_);
+    if (FAILED(hrSig)) {
+        LOGW("IfrNetD3D12: OnNewRealFrame queue->Signal failed (hr=0x%08X, removed=0x%08X)",
+             static_cast<unsigned>(hrSig), static_cast<unsigned>(d12Dev_->GetDeviceRemovedReason()));
+        ResetHistory();
+        return false;
+    }
     slot.fence = fenceVal_;
     lastD12Fence_ = fenceVal_;
     hasB_ = true;
@@ -1272,7 +1334,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
         return false;
     }
     auto& slot = *slotPtr;
-    const uint32_t tsBase = static_cast<uint32_t>(&slot - ring_.data()) * 6u;
+    const uint32_t tsBase = static_cast<uint32_t>(&slot - ring_.data()) * kTsPerSlot;
     const bool runDecoder = !midFlowValid_;
     const uint32_t numOffsetElems = numLayers_ + 1u;
 
@@ -1390,6 +1452,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
             { 1,  70, 24, 21, 24, 16, 1, 1, 16, 0, 0u | 8u }, // d4  (2 dispatches)
         };
         for (uint32_t si = 0; si < 4u; ++si) {
+            if (tsHeap_) cmd_->EndQuery(tsHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 14u + si * 2u);
             const auto& sp = kSpecsV10[si];
             const auto& L = lvls_[sp.lvlIdx];
             const uint32_t effInCh = (isV11 && si == 0u) ? 122u : sp.inCh;
@@ -1533,10 +1596,12 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
                     cmd_->ResourceBarrier(1, &b);
                 }
             }
+            if (tsHeap_) cmd_->EndQuery(tsHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 15u + si * 2u);
         }
 
         // Fused PostWarpSynthHead at 1/4 res (layers 20, 21, 22) -> L4.decIn (3 slices)
         {
+            if (tsHeap_) cmd_->EndQuery(tsHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 22u);
             const auto& L4 = lvls_[1];
             SynthCb scb{ { L4.w, L4.h }, 20u, 0u };
             const uint32_t sb = descCursor; descCursor += 8;
@@ -1553,6 +1618,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
             cmd_->Dispatch(DivCeil(L4.w, 8), DivCeil(L4.h, 8), 1);
             auto b = UavBarrier(L4.decIn.Get());
             cmd_->ResourceBarrier(1, &b);
+            if (tsHeap_) cmd_->EndQuery(tsHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 23u);
         }
 
         if (tsHeap_) cmd_->EndQuery(tsHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 3);
@@ -1565,6 +1631,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
             { 1, 70, 24, 21, 24, 16, 1, 1, 11, 0, 0u | 8u }, // d4  (2 dispatches)
         };
         for (uint32_t si = 0; si < 3u; ++si) {
+            if (tsHeap_) cmd_->EndQuery(tsHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 16u + si * 2u);
             const auto& sp = kSpecsV9[si];
             const auto& L = lvls_[sp.lvlIdx];
             const uint32_t prevW = (sp.lvlIdx < 3) ? lvls_[sp.lvlIdx + 1].w : L.w;
@@ -1639,10 +1706,12 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
                 auto b = UavBarrier(L.decOut.Get());
                 cmd_->ResourceBarrier(1, &b);
             }
+            if (tsHeap_) cmd_->EndQuery(tsHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 17u + si * 2u);
         }
 
         // Pass 8: Fused PostWarpSynthHead at 1/4 res (layers 15, 16, 17) -> L4.decIn (3 slices)
         {
+            if (tsHeap_) cmd_->EndQuery(tsHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 22u);
             const auto& L4 = lvls_[1];
             SynthCb scb{ { L4.w, L4.h }, 15u, 0u };
             const uint32_t sb = descCursor; descCursor += 8;
@@ -1659,6 +1728,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
             cmd_->Dispatch(DivCeil(L4.w, 8), DivCeil(L4.h, 8), 1);
             auto b = UavBarrier(L4.decIn.Get());
             cmd_->ResourceBarrier(1, &b);
+            if (tsHeap_) cmd_->EndQuery(tsHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 23u);
         }
 
         if (tsHeap_) cmd_->EndQuery(tsHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 3);
@@ -1860,29 +1930,68 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
         const uint32_t countQ = runDecoder ? 4u : 2u;
         const uint64_t dstOff = runDecoder ? (2u * sizeof(uint64_t)) : (4u * sizeof(uint64_t));
         cmd_->ResolveQueryData(tsHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, startQ, countQ, slot.tsReadback.Get(), dstOff);
+        uint32_t decFlags = 0;
+        if (runDecoder && (isV10 || isV11)) {
+            cmd_->ResolveQueryData(tsHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 14u, 10u,
+                                   slot.tsReadback.Get(), 14u * sizeof(uint64_t));
+            decFlags = 12u; // bit2 (d32) | bit3 (d16..syn)
+        } else if (runDecoder && isV9) {
+            cmd_->ResolveQueryData(tsHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 16u, 8u,
+                                   slot.tsReadback.Get(), 16u * sizeof(uint64_t));
+            decFlags = 8u;  // bit3 (d16..syn)
+        }
         slot.tsKind = runDecoder ? 2u : 3u;
+        slot.tsFlags = decFlags;
     }
     if (FAILED(cmd_->Close())) {
         LOGW("IfrNetD3D12: Generate cmd->Close failed");
+        ResetHistory();
         return false;
     }
     if (d11OutDoneFence_ > 0) {
         // Wait for prior D3D11 CopyResource from d11SharedOut_ before D3D12 overwrites d12SharedOut_ (x3/x4 safe)
-        queue_->Wait(d12Fence_.Get(), d11OutDoneFence_);
+        const HRESULT hrWaitOut = queue_->Wait(d12Fence_.Get(), d11OutDoneFence_);
+        if (FAILED(hrWaitOut)) {
+            LOGW("IfrNetD3D12: Generate queue->Wait(outDone) failed (hr=0x%08X, removed=0x%08X)",
+                 static_cast<unsigned>(hrWaitOut), static_cast<unsigned>(d12Dev_->GetDeviceRemovedReason()));
+            ResetHistory();
+            return false;
+        }
     }
     ID3D12CommandList* lists[] = { cmd_.Get() };
     queue_->ExecuteCommandLists(1, lists);
 
     ++fenceVal_;
-    queue_->Signal(d12Fence_.Get(), fenceVal_);
+    const HRESULT hrSig12 = queue_->Signal(d12Fence_.Get(), fenceVal_);
+    if (FAILED(hrSig12)) {
+        LOGW("IfrNetD3D12: Generate queue->Signal failed (hr=0x%08X, removed=0x%08X)",
+             static_cast<unsigned>(hrSig12), static_cast<unsigned>(d12Dev_->GetDeviceRemovedReason()));
+        ResetHistory();
+        return false;
+    }
     slot.fence = fenceVal_;
     lastD12Fence_ = fenceVal_;
     CPtr<ID3D11DeviceContext4> d11Ctx4;
-    if (FAILED(d11Ctx_->QueryInterface(IID_PPV_ARGS(&d11Ctx4)))) return false;
-    d11Ctx4->Wait(d11Fence_.Get(), fenceVal_);
+    if (FAILED(d11Ctx_->QueryInterface(IID_PPV_ARGS(&d11Ctx4)))) {
+        ResetHistory();
+        return false;
+    }
+    const HRESULT hrWait11 = d11Ctx4->Wait(d11Fence_.Get(), fenceVal_);
+    if (FAILED(hrWait11)) {
+        LOGW("IfrNetD3D12: Generate d11->Wait failed (hr=0x%08X, removed=0x%08X)",
+             static_cast<unsigned>(hrWait11), static_cast<unsigned>(d12Dev_->GetDeviceRemovedReason()));
+        ResetHistory();
+        return false;
+    }
     d11Ctx_->CopyResource(dstD3D11Rgba, d11SharedOut_.Get());
     ++fenceVal_;
-    d11Ctx4->Signal(d11Fence_.Get(), fenceVal_);
+    const HRESULT hrSig11 = d11Ctx4->Signal(d11Fence_.Get(), fenceVal_);
+    if (FAILED(hrSig11)) {
+        LOGW("IfrNetD3D12: Generate d11->Signal failed (hr=0x%08X, removed=0x%08X)",
+             static_cast<unsigned>(hrSig11), static_cast<unsigned>(d12Dev_->GetDeviceRemovedReason()));
+        ResetHistory();
+        return false;
+    }
     d11Ctx_->Flush();
     d11OutDoneFence_ = fenceVal_;
     return true;

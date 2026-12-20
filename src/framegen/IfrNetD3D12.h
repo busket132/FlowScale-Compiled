@@ -29,10 +29,20 @@ struct ID3D12QueryHeap;
 namespace fs {
 
 struct IfrNetTimings {
-    float encMs   = 0.0f; // PyramidEncoder (+ Router/CondConv blend for v7/v8, runs 1x per real frame)
-    float decMs   = 0.0f; // Multi-scale IFR Decoder (+ PostWarpSynthLite for v8/v9, runs 1x per frame pair)
-    float warpMs  = 0.0f; // Fused Upsample + Soft-Occlusion Warp (runs per generated frame t)
-    float totalMs = 0.0f;
+    float encMs    = 0.0f; // PyramidEncoder (+ Router/CondConv blend for v7/v8, runs 1x per real frame)
+    float decMs    = 0.0f; // Multi-scale IFR Decoder (+ PostWarpSynthLite for v8/v9, runs 1x per frame pair)
+    float warpMs   = 0.0f; // Fused Upsample + Soft-Occlusion Warp (runs per generated frame t)
+    float totalMs  = 0.0f;
+    // Per-stage GPU EMA timings (ms) for FastNet v9/v10/v11
+    float encS4Ms  = 0.0f;
+    float encS8Ms  = 0.0f;
+    float encS16Ms = 0.0f;
+    float encS32Ms = 0.0f;
+    float dec32Ms  = 0.0f;
+    float dec16Ms  = 0.0f;
+    float dec8Ms   = 0.0f;
+    float dec4Ms   = 0.0f;
+    float synthMs  = 0.0f;
 };
 
 class IfrNetD3D12 {
@@ -86,6 +96,7 @@ private:
     static constexpr uint32_t kMoeVec4V8   = 929;
     static constexpr uint32_t kMaxExperts  = 8;
     static constexpr uint32_t kRingSize    = 3;
+    static constexpr uint32_t kTsPerSlot   = 24;
 
     enum PsoId : uint32_t {
         PSO_ENC_S1_CONV = 0,
@@ -137,7 +148,8 @@ private:
         uint8_t*                     cbMapped = nullptr;
         CPtr<ID3D12Resource>         tsReadback;
         uint64_t                     fence = 0;
-        uint32_t                     tsKind = 0; // 0=none, 1=enc, 2=dec+warp, 3=warp-only
+        uint32_t                     tsKind = 0;  // 0=none, 1=enc, 2=dec+warp, 3=warp-only
+        uint32_t                     tsFlags = 0; // bit0=enc.s4..s16, bit1=enc.s32, bit2=dec.d32, bit3=dec.d16..syn
     };
     void PollTimestamps(FrameCtx& slot);
     bool AcquireSlot(FrameCtx** outSlot);
@@ -184,13 +196,14 @@ private:
     CPtr<ID3D12Resource> encTmpS1_; // Intermediate at 1/2 res after s1.0 (v7/v8 only)
     std::array<CPtr<ID3D12Resource>, 4> encTmp_; // Intermediates for s2..s5 (v7) or s2..s4 (v8: [1..3])
 
-    // Timestamp query heap (optional non-blocking profiling)
+    // Timestamp query heap (optional non-blocking per-stage GPU profiling)
     CPtr<ID3D12QueryHeap> tsHeap_;
     uint64_t              tsFreq_ = 0;
+    uint64_t              lastProfileLogTick_ = 0;
 
     std::unordered_map<ID3D12Resource*, uint32_t> resStates_;
     uint32_t inFormat_ = 87;   // DXGI_FORMAT_B8G8R8A8_UNORM
-    uint32_t outFormat_ = 87;  // DXGI_FORMAT_B8G8R8A8_UNORM
+    uint32_t outFormat_ = 28;  // DXGI_FORMAT_R8G8B8A8_UNORM (matches FrameGen output)
     uint32_t outW_ = 0, outH_ = 0;
     uint32_t flowW_ = 0, flowH_ = 0;
     float    flowScale_ = 0.60f;
