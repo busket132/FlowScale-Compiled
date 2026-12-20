@@ -79,7 +79,7 @@ public:
     bool OnNewRealFrame(ID3D11Texture2D* realFrameRgba);
 
     // Generate interpolated frame at t in (0, 1) and copy result into caller's D3D11 output texture.
-    bool Generate(double t, ID3D11Texture2D* dstD3D11Rgba, bool allowDeferred = false, uint32_t guardView = 0);
+    bool Generate(double t, ID3D11Texture2D* dstD3D11Rgba, bool allowDeferred = false);
     bool CanSubmitPair(unsigned submissions) const;
     bool PollOutput();
     ID3D11Texture2D* PendingOutput() const { return pendingDst_.Get(); }
@@ -88,8 +88,6 @@ public:
     }
 
     IfrNetTimings Timings() const { return timings_; }
-    bool HasGuardViews() const;
-    uint32_t XeMask() const { return xeMask_; }
     uint32_t ArchId() const { return archId_; }
     uint32_t Experts() const { return experts_; }
     uint32_t FlowWidth() const { return flowW_; }
@@ -126,7 +124,6 @@ private:
         PSO_SYNTH_LITE,
         PSO_CONVEX_WARP,
         PSO_BILATERAL_WARP,
-        PSO_GUARD_TEST, PSO_GUARD_TEST_R16,
         PSO_XE_D4_IN, PSO_XE_D4_OUT,
         PSO_XE_D8_IN, PSO_XE_D8_OUT,
         PSO_XE_SYNTH, PSO_XE_WARP, PSO_XE_S8,

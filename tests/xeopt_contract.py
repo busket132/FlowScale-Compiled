@@ -9,9 +9,7 @@ header = read("src/framegen/IfrNetD3D12.h")
 enum = re.findall(r"PSO_\w+", header.split("enum PsoId")[1].split("PSO_COUNT")[0])
 names = re.findall(r'L"(CS_\w+)\.cso"', cpp)
 jobs = re.findall(r'File = "([^"]+)";\s+Entry = "(CS_\w+)"', read("scripts/compile_d3d12_shaders.ps1"))
-assert len(enum) == len(set(names)) == len(names) == 44
-assert names[enum.index("PSO_GUARD_TEST")] == "CS_GuardTest"
-assert names[enum.index("PSO_GUARD_TEST_R16")] == "CS_GuardTestR16"
+assert len(enum) == len(set(names)) == len(names) == 42
 assert set(names) == {e for f,e in jobs} and len(jobs) == len(names)
 for f,entry in jobs:
     assert (root / "src/framegen/shaders_d3d12" / f).is_file()
@@ -28,7 +26,7 @@ for dilation, stride, side in [(2,1,12),(1,1,10),(1,2,17)]:
         for kernel in range(3):
             idx = local*stride + kernel*dilation
             assert 0 <= idx < side and idx-dilation == local*stride+(kernel-1)*dilation
-print("OK: 44 shader registrations, 23 optional kernels, tile bounds")
+print("OK: 42 shader registrations, 23 optional kernels, tile bounds")
 
 # Universal v10 default: keep midpoint and specialized s8/s16/s32 opt-in.
 assert int(re.search(r"xeMask_ = (\d+)u; // d4", cpp).group(1)) == (1|2|4|64|128|1024)

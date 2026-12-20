@@ -39,8 +39,6 @@ $jobs = @(
     @{ File = "ifrnet_synth.hlsl";         Entry = "CS_PostWarpSynthLite" },
     @{ File = "ifrnet_upsample_warp.hlsl"; Entry = "CS_ConvexUpsampleAndWarp" },
     @{ File = "ifrnet_upsample_warp.hlsl"; Entry = "CS_BilateralUpsampleAndWarp" },
-    @{ File = "guard_test.hlsl"; Entry = "CS_GuardTest" },
-    @{ File = "guard_testr16.hlsl"; Entry = "CS_GuardTestR16" },
     @{ File = "xe_d4.hlsl"; Entry = "CS_XeD4In" },
     @{ File = "xe_d4.hlsl"; Entry = "CS_XeD4Out" },
     @{ File = "xe_d8.hlsl"; Entry = "CS_XeD8In" },

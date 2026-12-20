@@ -103,8 +103,7 @@ private:
     float Dpf(float v) const { return v * float(dpi_) / 96.f; }
 
     // ---- native controls ----
-    enum { IDC_GPU = 101, IDC_FGMODE, IDC_FPS_CAP, IDC_PRESENT_MODE, IDC_PACING, IDC_OVERLAY_MODE, IDC_PRESET_NAME, IDC_GUARD_VIEW };
-    int guardView_ = 0;
+    enum { IDC_GPU = 101, IDC_FGMODE, IDC_FPS_CAP, IDC_PRESENT_MODE, IDC_PACING, IDC_OVERLAY_MODE, IDC_PRESET_NAME };
     std::optional<TargetWindow> activeTarget_;
     std::vector<GpuAdapterInfo> gpuAdapters_;
     ProfileStore profiles_;

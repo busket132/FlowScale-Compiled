@@ -3,7 +3,7 @@
 Исходники для сборки в GitHub Actions (CI → FlowScale-win64) или локально через
 `powershell -ExecutionPolicy Bypass -File scripts\build.ps1` из корня проекта.
 Для локальной сборки нужны зависимости из BUILDING.md и dxc.exe из Windows SDK.
-Скрипт компилирует 44 CSO, включая 23 варианта XeOpt и 2 диагностических. При ручном запуске
+Скрипт компилирует 42 CSO, включая 23 дополнительных вариантов. При ручном запуске
 CMake выполните также `scripts\compile_d3d12_shaders.ps1 -OutDir build\Release\shaders\d3d12`.
 После обновления полностью закройте старый процесс, включая значок в трее.
 

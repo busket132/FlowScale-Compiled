@@ -246,20 +246,7 @@ void CS_BilateralUpsampleAndWarp(uint3 tid : SV_DispatchThreadID) {
     // Motion-Boundary Candidate Selection (fires only on ~15-20% pixels with strong flow discontinuity):
     // Prevents bilinear flow smearing across foreground/background silhouettes by testing the nearest
     // d4 corner vs. the most opposing d4 corner in the 2x2 quad, using occlusion-attenuated consistency.
-#ifdef FS_GUARD_TEST
-    // Diagnostic PSOs only. The last WarpCb float is unused by production.
-    const uint view = (uint)_pad;
-    uint choice = 0u;
-    if (view == 6u) {
-        // Raw displacement B-A in screen pixels, prior to corner selection.
-        const float2 motion = (acc0.zw - acc0.xy) * gFlowScale;
-        gOutRgba[tid.xy] = float4(saturate(0.5f + motion / 64.0f), saturate(length(motion)/32.0f), 1.0f);
-        return;
-    }
-    if (view != 2u && view != 3u && flowSpread >= 1.25f) {
-#else
     if (flowSpread >= 1.25f) {
-#endif
         const float2 pos4 = uv0 * float2(gHalfSize) - 0.5f;
         const int2   p0   = int2(floor(pos4));
         const float2 fr   = saturate(pos4 - float2(p0));
@@ -332,15 +319,9 @@ void CS_BilateralUpsampleAndWarp(uint3 tid : SV_DispatchThreadID) {
             if (costA < costB && costA + 0.010f < cost0) {
                 f01 = f01A; f10 = f10A; maskLogit = cmA.x; resFull = cmA.yzw;
                 wA = wAa; wB = wBa; err = errA;
-#ifdef FS_GUARD_TEST
-                choice = 1u;
-#endif
             } else if (costB + 0.010f < cost0) {
                 f01 = f01B; f10 = f10B; maskLogit = cmB.x; resFull = cmB.yzw;
                 wA = wAb; wB = wBb; err = errB;
-#ifdef FS_GUARD_TEST
-                choice = 2u;
-#endif
             }
         }
     }
@@ -384,20 +365,6 @@ void CS_BilateralUpsampleAndWarp(uint3 tid : SV_DispatchThreadID) {
     const float  hasFlow   = SmoothstepF(0.50f,  1.50f,  flowMag);
     const float  hudLock   = isStatic * isDragged * hasFlow;
 
-#ifdef FS_GUARD_TEST
-    if (view == 1u || view == 3u) {
-        gOutRgba[tid.xy] = float4(outWarp, 1.0f);
-        return;
-    }
-    if (view == 4u) {
-        gOutRgba[tid.xy] = float4(hudLock.xxx, 1.0f);
-        return;
-    }
-    if (view == 5u) {
-        gOutRgba[tid.xy] = float4(choice == 1u ? 1.0f : 0.0f, choice == 2u ? 1.0f : 0.0f, 0.0f, 1.0f);
-        return;
-    }
-#endif
     const float3 outRgb = lerp(outWarp, 0.5f * (rawA + rawB), hudLock);
     gOutRgba[tid.xy] = float4(outRgb, 1.0f);
 }
