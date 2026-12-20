@@ -118,6 +118,9 @@ private:
         PSO_SYNTH_LITE,
         PSO_CONVEX_WARP,
         PSO_BILATERAL_WARP,
+        PSO_XE_D4_IN, PSO_XE_D4_OUT,
+        PSO_XE_D8_IN, PSO_XE_D8_OUT,
+        PSO_XE_SYNTH, PSO_XE_WARP, PSO_XE_S8,
         PSO_COUNT
     };
 
@@ -169,6 +172,7 @@ private:
     CPtr<ID3D12GraphicsCommandList> cmd_;
     CPtr<ID3D12RootSignature>       rootSig_;
     std::array<CPtr<ID3D12PipelineState>, PSO_COUNT> psos_;
+    uint32_t xeMask_ = 0; // v10 only: d4=1, d8=2, synth=4, warp=8, experimental s8=16
     uint32_t                        descSize_ = 0;
 
     // Zero-copy D3D11 <-> D3D12 shared textures & fence

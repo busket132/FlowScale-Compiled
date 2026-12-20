@@ -22,6 +22,10 @@ Write-Host "== Configure ($preset)" -ForegroundColor Cyan
 cmake --preset $preset
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+Write-Host "== Compile D3D12 shaders (including XeOpt)" -ForegroundColor Cyan
+powershell -ExecutionPolicy Bypass -File "$PSScriptRoot\compile_d3d12_shaders.ps1" -OutDir "$buildDir\Release\shaders\d3d12"
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
 Write-Host "== Build" -ForegroundColor Cyan
 cmake --build --preset $preset --config Release
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

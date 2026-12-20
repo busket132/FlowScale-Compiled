@@ -38,7 +38,14 @@ $jobs = @(
     @{ File = "fastnet_v9.hlsl";           Entry = "CS_FastDec_DwPwOut" },
     @{ File = "ifrnet_synth.hlsl";         Entry = "CS_PostWarpSynthLite" },
     @{ File = "ifrnet_upsample_warp.hlsl"; Entry = "CS_ConvexUpsampleAndWarp" },
-    @{ File = "ifrnet_upsample_warp.hlsl"; Entry = "CS_BilateralUpsampleAndWarp" }
+    @{ File = "ifrnet_upsample_warp.hlsl"; Entry = "CS_BilateralUpsampleAndWarp" },
+    @{ File = "xe_d4.hlsl"; Entry = "CS_XeD4In" },
+    @{ File = "xe_d4.hlsl"; Entry = "CS_XeD4Out" },
+    @{ File = "xe_d8.hlsl"; Entry = "CS_XeD8In" },
+    @{ File = "xe_d8.hlsl"; Entry = "CS_XeD8Out" },
+    @{ File = "xe_synth.hlsl"; Entry = "CS_XeSynth" },
+    @{ File = "xe_warp.hlsl"; Entry = "CS_XeWarp" },
+    @{ File = "xe_s8.hlsl"; Entry = "CS_XeS8" }
 )
 
 foreach ($j in $jobs) {

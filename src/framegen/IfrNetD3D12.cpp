@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cwchar>
 #include <cstring>
 #include <fstream>
 
@@ -329,8 +330,28 @@ bool IfrNetD3D12::Init(ID3D11Device* d3d11Dev,
     qhd.Count = kRingSize * kTsPerSlot;
     d12Dev_->CreateQueryHeap(&qhd, IID_PPV_ARGS(&tsHeap_));
 
-    // 7. Load FSNW v7/v8 weights, PSOs, and allocate textures
-    if (!LoadFsnwWeights(weightsPath) || !CreateRootSigAndPsos(csoDir) || !Resize(outW, outH, flowScale)) {
+    // XeOpt: only select the specialized kernels for the exact FSNW v10 layout.
+    if (!LoadFsnwWeights(weightsPath)) {
+        Shutdown();
+        return false;
+    }
+    xeMask_ = 0;
+    if (archId_ == 10) {
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(adapter->GetDesc1(&desc)) && desc.VendorId == 0x8086u)
+            xeMask_ = 15u;
+        wchar_t value[32]{};
+        const DWORD size = GetEnvironmentVariableW(L"FLOWSCALE_XEOPT", value, 32);
+        if (size > 0 && size < 32) {
+            wchar_t* end = nullptr;
+            const auto mask = std::wcstoul(value, &end, 10);
+            if (end != value && *end == 0 && mask <= 31ul)
+                xeMask_ = static_cast<uint32_t>(mask);
+            else
+                LOGW("XeOpt: ignoring invalid FLOWSCALE_XEOPT (expected 0..31)");
+        }
+    }
+    if (!CreateRootSigAndPsos(csoDir) || !Resize(outW, outH, flowScale)) {
         Shutdown();
         return false;
     }
@@ -631,9 +652,13 @@ bool IfrNetD3D12::CreateRootSigAndPsos(const std::wstring& csoDir) {
         L"CS_PostWarpSynthLite.cso",
         L"CS_ConvexUpsampleAndWarp.cso",
         L"CS_BilateralUpsampleAndWarp.cso",
+        L"CS_XeD4In.cso", L"CS_XeD4Out.cso",
+        L"CS_XeD8In.cso", L"CS_XeD8Out.cso",
+        L"CS_XeSynth.cso", L"CS_XeWarp.cso", L"CS_XeS8.cso",
     };
 
     auto isRequired = [&](uint32_t id) -> bool {
+        if (id >= PSO_XE_D4_IN) return false;
         if (archId_ == 11) {
             return id == PSO_ENC_FAST_CONV4X4S4 || id == PSO_ENC_CONV3X3 ||
                    id == PSO_BUILD_D32_TEMP || id == PSO_BUILD_LVL ||
@@ -665,10 +690,20 @@ bool IfrNetD3D12::CreateRootSigAndPsos(const std::wstring& csoDir) {
                id != PSO_SYNTH_LITE && id != PSO_BILATERAL_WARP && id != PSO_BUILD_D32_TEMP;
     };
 
+    constexpr uint32_t xeBits[] = {1u,1u,2u,2u,4u,8u,16u};
+    static_assert(sizeof(xeBits)/sizeof(xeBits[0]) == PSO_COUNT - PSO_XE_D4_IN);
+    const uint32_t requested = xeMask_;
     for (uint32_t i = 0; i < PSO_COUNT; ++i) {
+        const uint32_t bit = i >= PSO_XE_D4_IN ? xeBits[i - PSO_XE_D4_IN] : 0u;
+        if (bit && !(xeMask_ & bit)) continue;
         std::vector<uint8_t> bytecode;
         const std::wstring full = csoDir + L"\\" + kCsoNames[i];
         if (!ReadWholeFile(full, bytecode)) {
+            if (bit) {
+                LOGW("XeOpt: unavailable %ls, using original v10 kernel for bit %u", kCsoNames[i], bit);
+                xeMask_ &= ~bit;
+                continue;
+            }
             if (isRequired(i)) {
                 LOGW("IfrNetD3D12: Missing precompiled cs_6_2 shader: %ls", full.c_str());
                 return false;
@@ -680,11 +715,19 @@ bool IfrNetD3D12::CreateRootSigAndPsos(const std::wstring& csoDir) {
         pd.CS.pShaderBytecode = bytecode.data();
         pd.CS.BytecodeLength = bytecode.size();
         if (FAILED(d12Dev_->CreateComputePipelineState(&pd, IID_PPV_ARGS(&psos_[i])))) {
+            if (bit) {
+                LOGW("XeOpt: unavailable %ls, using original v10 kernel for bit %u", kCsoNames[i], bit);
+                xeMask_ &= ~bit;
+                continue;
+            }
             if (isRequired(i)) {
                 LOGW("IfrNetD3D12: CreateComputePipelineState failed for %ls", kCsoNames[i]);
                 return false;
             }
         }
+    }
+    if (archId_ == 10) {
+        LOGI("XeOpt v10: requested=%u active=%u (d4=1 d8=2 synth=4 warp=8 s8=16)", requested, xeMask_);
     }
     return true;
 }
@@ -1074,7 +1117,7 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
             bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
             bindSrvArr(sb, 3, lvls_[1].featB.Get(), 6);
             bindUavArr(ub, 0, lvls_[2].featB.Get(), 8);
-            cmd_->SetPipelineState(psos_[PSO_ENC_CONV3X3].Get());
+            cmd_->SetPipelineState(psos_[(xeMask_ & 16u) ? PSO_XE_S8 : PSO_ENC_CONV3X3].Get());
             cmd_->SetComputeRootConstantBufferView(0, pushCb(&cb, sizeof(cb)));
             setTables(sb, ub);
             cmd_->Dispatch(DivCeil(lvls_[2].w, 8), DivCeil(lvls_[2].h, 8), 1);
@@ -1567,7 +1610,11 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
                     }
                 }
             } else {
-                // d8 / d4: Fused FastDecLvlIn -> Fused FastDwPwOut1x1
+                // Keep both passes of each level on the same variant.
+                const bool d4 = (sp.lvlIdx == 1);
+                const bool xe = (xeMask_ & (d4 ? 1u : 2u)) != 0;
+                const PsoId inputPso = xe ? (d4 ? PSO_XE_D4_IN : PSO_XE_D8_IN) : PSO_FAST_DECLVL_IN;
+                const PsoId outputPso = xe ? (d4 ? PSO_XE_D4_OUT : PSO_XE_D8_OUT) : PSO_FAST_DEC_DWPWOUT;
                 {
                     const uint32_t sb = descCursor; descCursor += 8;
                     const uint32_t ub = descCursor; descCursor += 2;
@@ -1578,7 +1625,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
                     bindSrvArr(sb, 5, lvls_[sp.lvlIdx + 1].decOut.Get(), 6u);
                     bindUavArr(ub, 0, L.decH.Get(), midSl);
                     bindUavArr(ub, 1, L.priorUp.Get(), 2u);
-                    cmd_->SetPipelineState(psos_[PSO_FAST_DECLVL_IN].Get());
+                    cmd_->SetPipelineState(psos_[inputPso].Get());
                     cmd_->SetComputeRootConstantBufferView(0, cbAddr);
                     setTables(sb, ub);
                     cmd_->Dispatch(gx, gy, 1);
@@ -1595,7 +1642,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
                     bindSrvArr(sb, 6, L.decH.Get(), midSl);
                     bindSrvArr(sb, 7, L.priorUp.Get(), 2u);
                     bindUavArr(ub, 0, L.decOut.Get(), 6u);
-                    cmd_->SetPipelineState(psos_[PSO_FAST_DEC_DWPWOUT].Get());
+                    cmd_->SetPipelineState(psos_[outputPso].Get());
                     cmd_->SetComputeRootConstantBufferView(0, cbAddr);
                     setTables(sb, ub);
                     cmd_->Dispatch(gx, gy, 1);
@@ -1619,7 +1666,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
             bindSrvTex2D(sb, 3, d12SharedB_.Get());
             bindSrvArr(sb, 4, L4.decOut.Get(), 6u);
             bindUavArr(ub, 0, L4.decIn.Get(), 3u);
-            cmd_->SetPipelineState(psos_[PSO_SYNTH_LITE].Get());
+            cmd_->SetPipelineState(psos_[(xeMask_ & 4u) ? PSO_XE_SYNTH : PSO_SYNTH_LITE].Get());
             cmd_->SetComputeRootConstantBufferView(0, pushCb(&scb, sizeof(scb)));
             setTables(sb, ub);
             cmd_->Dispatch(DivCeil(L4.w, 8), DivCeil(L4.h, 8), 1);
@@ -1904,7 +1951,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
         bindSrvTex2D(sb, 1, d12SharedB_.Get());
         bindSrvArr(sb, 2, L4.decIn.Get(), 3u); // packed_4 + guide_lr
         bindUavTex2D(ub, 0, d12SharedOut_.Get());
-        cmd_->SetPipelineState(psos_[PSO_BILATERAL_WARP].Get());
+        cmd_->SetPipelineState(psos_[(xeMask_ & 8u) ? PSO_XE_WARP : PSO_BILATERAL_WARP].Get());
         cmd_->SetComputeRootConstantBufferView(0, pushCb(&wcb, sizeof(wcb)));
         setTables(sb, ub);
         cmd_->Dispatch(DivCeil(outW_, 8), DivCeil(outH_, 8), 1);

@@ -24,6 +24,11 @@ foreach ($shader in $shaders) {
         throw "Missing or stale shader: $compiledPath. Rebuild before packaging."
     }
 }
+# Fail fast if a local incremental build omitted the optional XeOpt binaries.
+foreach ($kernel in 'D4In','D4Out','D8In','D8Out','Synth','Warp','S8') {
+    $file = Join-Path $BuildDir "shaders/d3d12/CS_Xe$kernel.cso"
+    if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing $file. Run scripts/compile_d3d12_shaders.ps1 first." }
+}
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $work = Join-Path $OutDir ([guid]::NewGuid().ToString("N"))
 $stage = Join-Path $work "app"
@@ -47,7 +52,7 @@ try {
         Copy-Item -LiteralPath (Join-Path $repo $file) -Destination $stage
     }
     $docs = New-Item -ItemType Directory -Path (Join-Path $stage "docs")
-    foreach ($file in "BUILDING.md", "FRAME_DIAGNOSTICS.md", "NEURAL_ENGINE.md") {
+    foreach ($file in "BUILDING.md", "FRAME_DIAGNOSTICS.md", "NEURAL_ENGINE.md", "XEOPT_RU.md") {
         Copy-Item -LiteralPath (Join-Path $repo "docs\$file") -Destination $docs.FullName
     }
     Compress-Archive -Path "$stage\*" -DestinationPath $archive

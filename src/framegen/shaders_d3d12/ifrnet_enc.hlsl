@@ -27,6 +27,9 @@ SamplerState                  gLinearClamp  : register(s0);
 // 18x18 covers 8x8 output with stride=2 + 1-pixel halo (2*8 + 2 = 18); 10x10 covers stride=1.
 // Size: 324 * 8 bytes = 2.59 KB SLM per workgroup.
 groupshared float16_t4 gsEncTile[18][18];
+#ifdef XE_S8
+groupshared float16_t4 xeEnc[3][17][17];
+#endif
 
 // Entry 1: s1.0 — Conv3x3 stride=2 from RGB -> 16ch (4 slices) + LeakyReLU(0.1)
 [numthreads(8, 8, 1)]
@@ -144,6 +147,12 @@ void CS_EncS1_DwPw(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadI
 [numthreads(8, 8, 1)]
 void CS_EncConv3x3(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     const uint base = gLayerOffsets[gLayerId];
+#ifdef XE_S8
+    const uint islices = 6u, oslices = 8u, stride = 2u, tileW = 17u;
+    const int2 srcSz = (int2)gSrcSize;
+    const uint totalTexels = tileW * tileW;
+    const int2 groupOrigin = int2(gid.xy) * 16 - int2(1,1);
+#else
     const uint islices = gInSlices;
     const uint oslices = gOutSlices; // max 12 (48ch)
     const int2 srcSz = (int2)gSrcSize;
@@ -151,6 +160,7 @@ void CS_EncConv3x3(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadI
     const uint tileW = (stride == 2u) ? 18u : 10u;
     const uint totalTexels = tileW * tileW;
     const int2 groupOrigin = int2(gid.xy) * (int)(8u * stride) - int2(1, 1);
+#endif
     const uint lid = gtid.y * 8u + gtid.x;
     const bool inBounds = (tid.x < gDstSize.x && tid.y < gDstSize.y);
 
@@ -165,6 +175,22 @@ void CS_EncConv3x3(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadI
     const uint tx0 = gtid.x * stride;
     const uint wStart = base + oslices;
 
+#ifdef XE_S8
+    // Max input coordinate is 7*2+2=16. Load three planes per batch.
+    for (uint first = 0; first < 6u; first += 3u) {
+        for (uint plane = 0; plane < 3u; ++plane) {
+            for (uint idx = lid; idx < totalTexels; idx += 64u) {
+                uint ty = idx / tileW;
+                uint tx = idx - ty * tileW;
+                xeEnc[plane][ty][tx] = LoadZeroPad(gFeatIn, groupOrigin + int2(tx,ty), first + plane, srcSz);
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        for (uint sub = 0; sub < 3u; ++sub) {
+            const uint isl = first + sub;
+#define ENC_PATCH xeEnc[sub]
+#else
+#define ENC_PATCH gsEncTile
     for (uint isl = 0; isl < islices; ++isl) {
         for (uint idx = lid; idx < totalTexels; idx += 64u) {
             uint ty = idx / tileW;
@@ -173,16 +199,17 @@ void CS_EncConv3x3(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadI
         }
         GroupMemoryBarrierWithGroupSync();
 
+#endif
         if (inBounds) {
-            float16_t4 p0 = gsEncTile[ty0 + 0u][tx0 + 0u];
-            float16_t4 p1 = gsEncTile[ty0 + 0u][tx0 + 1u];
-            float16_t4 p2 = gsEncTile[ty0 + 0u][tx0 + 2u];
-            float16_t4 p3 = gsEncTile[ty0 + 1u][tx0 + 0u];
-            float16_t4 p4 = gsEncTile[ty0 + 1u][tx0 + 1u];
-            float16_t4 p5 = gsEncTile[ty0 + 1u][tx0 + 2u];
-            float16_t4 p6 = gsEncTile[ty0 + 2u][tx0 + 0u];
-            float16_t4 p7 = gsEncTile[ty0 + 2u][tx0 + 1u];
-            float16_t4 p8 = gsEncTile[ty0 + 2u][tx0 + 2u];
+            float16_t4 p0 = ENC_PATCH[ty0 + 0u][tx0 + 0u];
+            float16_t4 p1 = ENC_PATCH[ty0 + 0u][tx0 + 1u];
+            float16_t4 p2 = ENC_PATCH[ty0 + 0u][tx0 + 2u];
+            float16_t4 p3 = ENC_PATCH[ty0 + 1u][tx0 + 0u];
+            float16_t4 p4 = ENC_PATCH[ty0 + 1u][tx0 + 1u];
+            float16_t4 p5 = ENC_PATCH[ty0 + 1u][tx0 + 2u];
+            float16_t4 p6 = ENC_PATCH[ty0 + 2u][tx0 + 0u];
+            float16_t4 p7 = ENC_PATCH[ty0 + 2u][tx0 + 1u];
+            float16_t4 p8 = ENC_PATCH[ty0 + 2u][tx0 + 2u];
 
             for (uint os = 0; os < oslices; ++os) {
                 uint ocBase = os * 4u;
@@ -202,6 +229,10 @@ void CS_EncConv3x3(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadI
                 }
             }
         }
+#undef ENC_PATCH
+#ifdef XE_S8
+        }
+#endif
         GroupMemoryBarrierWithGroupSync();
     }
 

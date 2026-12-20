@@ -36,7 +36,12 @@ RWTexture2DArray<float16_t4> gOut1         : register(u1); // Secondary output (
 SamplerState gLinearClamp : register(s0);
 
 // Shared tile for 3x3 depthwise convolution (10x10 for dil=1, 12x12 for dil=2)
+#ifdef XE_SLICES
+// One plane per FP16 vec4. All 64 lanes populate halo + center before one barrier.
+groupshared float16_t4 xeDw[XE_SLICES][10][10];
+#else
 groupshared float16_t4 gsFastDwTile[12][12];
+#endif
 
 // ---------------------------------------------------------------------------
 // Entry 1: CS_FastDec16_In
@@ -186,10 +191,17 @@ void CS_FastDecLvl_In(uint3 tid : SV_DispatchThreadID) {
     gOut1[uint3(tid.xy, 1)] = float16_t4((float16_t)msk, (float16_t)0.0h, (float16_t)0.0h, (float16_t)0.0h);
 
     const uint base = gLayerOffsets[gBaseLayer + 0u];
+#ifdef XE_SLICES
+    const uint islices = 2u * XE_SLICES + 6u;
+    const uint mslices = XE_SLICES;
+    const uint featSlices = XE_SLICES;
+    const uint ctxSlices = 4u;
+#else
     const uint islices = (gInCh + 3u) / 4u;  // 22 (d8) or 18 (d4)
     const uint mslices = gMidCh / 4u;        // 8 (d8) or 6 (d4)
     const uint featSlices = gFeatCh / 4u;    // 8 (d8) or 6 (d4)
     const uint ctxSlices = gCtxInCh / 4u;    // 4 (16ch)
+#endif
     const uint wStart = base + mslices;
 
     float16_t4 acc[8];
@@ -264,6 +276,38 @@ void CS_FastDecLvl_In(uint3 tid : SV_DispatchThreadID) {
 [numthreads(8, 8, 1)]
 void CS_FastDec_DwPwOut(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     const int2 sz = (int2)gSize;
+#ifdef XE_SLICES
+    const uint mslices = XE_SLICES;
+    const uint dwBase = gLayerOffsets[gBaseLayer + 1u];
+    const uint pwBase = gLayerOffsets[gBaseLayer + 2u];
+    const uint lid = gtid.y * 8u + gtid.x;
+    const bool inBounds = all(tid.xy < gSize);
+    const int2 origin = int2(gid.xy) * 8 - int2(1,1);
+    // Keep slice indices uniform across lanes for coalesced array texture reads.
+    for (uint s = 0; s < XE_SLICES; ++s) {
+        for (uint n = lid; n < 100u; n += 64u) {
+            uint y = n / 10u;
+            uint x = n - 10u * y;
+            xeDw[s][y][x] = LoadZeroPad(gAuxIn0, origin + int2(x,y), s, sz);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    float16_t4 dwOut[XE_SLICES];
+    if (inBounds) {
+        [unroll]
+        for (uint s = 0; s < XE_SLICES; ++s) {
+            float16_t4 acc = gWeights[dwBase + s];
+            uint wBase = dwBase + mslices + s * 9u;
+            [unroll]
+            for (uint ky = 0; ky < 3u; ++ky) {
+                [unroll]
+                for (uint kx = 0; kx < 3u; ++kx)
+                    acc += xeDw[s][gtid.y + ky][gtid.x + kx] * gWeights[wBase + ky * 3u + kx];
+            }
+            dwOut[s] = acc;
+        }
+    }
+#else
     const int dil = (int)gDwDilation;
     const uint dwBase = gLayerOffsets[gBaseLayer + 1u];
     const uint pwBase = gLayerOffsets[gBaseLayer + 2u];
@@ -310,6 +354,7 @@ void CS_FastDec_DwPwOut(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupTh
         GroupMemoryBarrierWithGroupSync();
     }
 
+#endif
     if (!inBounds) return;
 
     float16_t4 hr[8];
@@ -325,9 +370,18 @@ void CS_FastDec_DwPwOut(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupTh
             }
             acc[lane] += sum;
         }
+#ifdef XE_SLICES
+        hr[os] = LeakyRelu01(acc) + xeDw[os][gtid.y + 1u][gtid.x + 1u];
+#else
         hr[os] = LeakyRelu01(acc) + gAuxIn0.Load(int4(tid.xy, (int)os, 0));
+#endif
     }
 
+#ifdef XE_SLICES
+    // d4 and d8 always use the 21-channel 1x1 output with a prior.
+    const uint outChannels = 21u;
+#else
+    const uint outChannels = gOutCh;
     if (gOutKernel != 1u) {
         for (uint os2 = 0; os2 < mslices; ++os2) {
             gOut0[uint3(tid.xy, os2)] = hr[os2];
@@ -335,9 +389,10 @@ void CS_FastDec_DwPwOut(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupTh
         return;
     }
 
+#endif
     // Fused 1x1 out_conv (32/24 -> 21, 6 slices) + upsampled prior residual add
     const uint outBase = gLayerOffsets[gBaseLayer + 3u];
-    const uint oslices = (gOutCh + 3u) / 4u; // 6 for 21ch
+    const uint oslices = (outChannels + 3u) / 4u; // 6 for 21ch
     float4 prior0 = 0.0f;
     float  priorMask = 0.0f;
     if ((gLevelFlags & 1u) == 0u) {
@@ -350,7 +405,7 @@ void CS_FastDec_DwPwOut(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupTh
         [unroll]
         for (uint lane = 0; lane < 4u; ++lane) {
             uint oc = os3 * 4u + lane;
-            if (oc < gOutCh) {
+            if (oc < outChannels) {
                 uint wBase = outBase + oslices + oc * mslices;
                 float16_t sum = 0.0h;
                 for (uint isl = 0; isl < mslices; ++isl) {

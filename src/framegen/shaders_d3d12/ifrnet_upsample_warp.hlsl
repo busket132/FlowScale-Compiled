@@ -320,6 +320,14 @@ void CS_BilateralUpsampleAndWarp(uint3 tid : SV_DispatchThreadID) {
 
     const float3 outWarp = saturate(wA * blendA + wB * (1.0f - blendA) + resGated);
 
+    const float  flowMag = max(length(f01), length(f10));
+#ifdef XE_WARP
+    // Only after boundary candidates: their flow can differ from the interpolated flow.
+    [branch] if (flowMag <= 0.50f) {
+        gOutRgba[tid.xy] = float4(outWarp, 1.0f);
+        return;
+    }
+#endif
     // Static HUD Guard: protects thin static UI (minimap, quest text, icons,
     // crosshair, popups) from 1/4-res world-flow bleed without affecting moving
     // world pixels. Fires ONLY when prev(x,y) == cur(x,y) (static screen pixel)
@@ -332,7 +340,6 @@ void CS_BilateralUpsampleAndWarp(uint3 tid : SV_DispatchThreadID) {
     const float3 wdB = abs(wB - rawB);
     const float  warpDisagree = max(max(wdA.r, max(wdA.g, wdA.b)),
                                     max(wdB.r, max(wdB.g, wdB.b)));
-    const float  flowMag = max(length(f01), length(f10));
     const float  isStatic  = 1.0f - SmoothstepF(0.012f, 0.045f, staticErr);
     const float  isDragged = SmoothstepF(0.035f, 0.110f, warpDisagree);
     const float  hasFlow   = SmoothstepF(0.50f,  1.50f,  flowMag);

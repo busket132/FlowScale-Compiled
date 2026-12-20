@@ -153,17 +153,29 @@ void CS_PostWarpSynthLite(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_Group
         [unroll]
         for (int kx = 0; kx < 3; ++kx) {
             float4 fn = float4(gsFlow[gtid.y + (uint)ky][gtid.x + (uint)kx]);
+#ifdef XE_SYNTH
+            float2 da = fn.xy - fc.xy;
+            float2 db = fn.zw - fc.zw;
+            flowSpread = max(flowSpread, max(dot(da,da), dot(db,db)));
+#else
             float d01 = length(fn.xy - fc.xy);
             float d10 = length(fn.zw - fc.zw);
             flowSpread = max(flowSpread, max(d01, d10));
+#endif
         }
     }
 
+#ifdef XE_SYNTH
+    // sqrt is monotone. v10 warp consumes only slice 2.y, never the luma guide.
+    flowSpread = sqrt(flowSpread);
+    const float guideLr = 0.0f;
+#else
     float2 uv0 = (float2(tid.xy) + 0.5f) * invSz4;
     float3 p4 = gPrevRgb.SampleLevel(gLinearClamp, uv0, 0).rgb;
     float3 c4 = gCurRgb.SampleLevel(gLinearClamp, uv0, 0).rgb;
     float guideLr = 0.5f * (dot(p4, float3(0.299f, 0.587f, 0.114f)) + dot(c4, float3(0.299f, 0.587f, 0.114f)));
 
+#endif
     gPacked4Out[uint3(tid.xy, 0)] = s0Center;
     gPacked4Out[uint3(tid.xy, 1)] = float16_t4((float16_t)maskFinal, (float16_t)resFinal.r, (float16_t)resFinal.g, (float16_t)resFinal.b);
     gPacked4Out[uint3(tid.xy, 2)] = float16_t4((float16_t)guideLr, (float16_t)min(flowSpread, 64.0f), (float16_t)0.0h, (float16_t)0.0h);
