@@ -90,7 +90,7 @@ void CS_BuildInputD32Temp(uint3 tid : SV_DispatchThreadID) {
 
     tailBuf[36] = gTParam;
     if ((gLevelFlags & 16u) != 0u) {
-        float4 pf = float4(gPrevOut.Load(int4(p.x, p.y, 0, 0)));
+        float4 pf = clamp(float4(gPrevOut.Load(int4(p.x, p.y, 0, 0))), -8.0f, 8.0f);
         tailBuf[37] = pf.x;
         tailBuf[38] = pf.y;
         tailBuf[39] = pf.z;
