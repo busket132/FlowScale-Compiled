@@ -1496,8 +1496,13 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
                     cmd_->SetComputeRootConstantBufferView(0, cbAddr);
                     setTables(sb, ub);
                     cmd_->Dispatch(gx, gy, 1);
-                    auto b = UavBarrier();
-                    cmd_->ResourceBarrier(1, &b);
+                    if ((sp.flags & 1u) == 0u) {
+                        D3D12_RESOURCE_BARRIER bs[2] = { UavBarrier(L.decIn.Get()), UavBarrier(L.priorUp.Get()) };
+                        cmd_->ResourceBarrier(2, bs);
+                    } else {
+                        auto b = UavBarrier(L.decIn.Get());
+                        cmd_->ResourceBarrier(1, &b);
+                    }
                 }
                 {
                     const uint32_t sb = descCursor; descCursor += 8;
@@ -1577,8 +1582,10 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
                     cmd_->SetComputeRootConstantBufferView(0, cbAddr);
                     setTables(sb, ub);
                     cmd_->Dispatch(gx, gy, 1);
-                    auto b = UavBarrier();
-                    cmd_->ResourceBarrier(1, &b);
+                    {
+                        D3D12_RESOURCE_BARRIER bs[2] = { UavBarrier(L.decH.Get()), UavBarrier(L.priorUp.Get()) };
+                        cmd_->ResourceBarrier(2, bs);
+                    }
                 }
                 {
                     const uint32_t sb = descCursor; descCursor += 8;

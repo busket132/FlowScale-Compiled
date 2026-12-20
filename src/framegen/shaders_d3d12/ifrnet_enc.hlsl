@@ -184,21 +184,65 @@ void CS_EncConv3x3(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadI
             float16_t4 p7 = gsEncTile[ty0 + 2u][tx0 + 1u];
             float16_t4 p8 = gsEncTile[ty0 + 2u][tx0 + 2u];
 
-            for (uint os = 0; os < oslices; ++os) {
-                uint ocBase = os * 4u;
+            if (oslices == 8u) {
                 [unroll]
-                for (uint lane = 0; lane < 4u; ++lane) {
-                    uint wBase = wStart + ((ocBase + lane) * islices + isl) * 9u;
-                    float16_t sum = dot(p0, gWeights[wBase + 0u])
-                                  + dot(p1, gWeights[wBase + 1u])
-                                  + dot(p2, gWeights[wBase + 2u])
-                                  + dot(p3, gWeights[wBase + 3u])
-                                  + dot(p4, gWeights[wBase + 4u])
-                                  + dot(p5, gWeights[wBase + 5u])
-                                  + dot(p6, gWeights[wBase + 6u])
-                                  + dot(p7, gWeights[wBase + 7u])
-                                  + dot(p8, gWeights[wBase + 8u]);
-                    acc[os][lane] += sum;
+                for (uint os = 0; os < 8u; ++os) {
+                    uint ocBase = os * 4u;
+                    uint wb0 = wStart + ((ocBase + 0u) * islices + isl) * 9u;
+                    uint wb1 = wStart + ((ocBase + 1u) * islices + isl) * 9u;
+                    uint wb2 = wStart + ((ocBase + 2u) * islices + isl) * 9u;
+                    uint wb3 = wStart + ((ocBase + 3u) * islices + isl) * 9u;
+                    acc[os].x += dot(p0, gWeights[wb0 + 0u]) + dot(p1, gWeights[wb0 + 1u]) + dot(p2, gWeights[wb0 + 2u])
+                               + dot(p3, gWeights[wb0 + 3u]) + dot(p4, gWeights[wb0 + 4u]) + dot(p5, gWeights[wb0 + 5u])
+                               + dot(p6, gWeights[wb0 + 6u]) + dot(p7, gWeights[wb0 + 7u]) + dot(p8, gWeights[wb0 + 8u]);
+                    acc[os].y += dot(p0, gWeights[wb1 + 0u]) + dot(p1, gWeights[wb1 + 1u]) + dot(p2, gWeights[wb1 + 2u])
+                               + dot(p3, gWeights[wb1 + 3u]) + dot(p4, gWeights[wb1 + 4u]) + dot(p5, gWeights[wb1 + 5u])
+                               + dot(p6, gWeights[wb1 + 6u]) + dot(p7, gWeights[wb1 + 7u]) + dot(p8, gWeights[wb1 + 8u]);
+                    acc[os].z += dot(p0, gWeights[wb2 + 0u]) + dot(p1, gWeights[wb2 + 1u]) + dot(p2, gWeights[wb2 + 2u])
+                               + dot(p3, gWeights[wb2 + 3u]) + dot(p4, gWeights[wb2 + 4u]) + dot(p5, gWeights[wb2 + 5u])
+                               + dot(p6, gWeights[wb2 + 6u]) + dot(p7, gWeights[wb2 + 7u]) + dot(p8, gWeights[wb2 + 8u]);
+                    acc[os].w += dot(p0, gWeights[wb3 + 0u]) + dot(p1, gWeights[wb3 + 1u]) + dot(p2, gWeights[wb3 + 2u])
+                               + dot(p3, gWeights[wb3 + 3u]) + dot(p4, gWeights[wb3 + 4u]) + dot(p5, gWeights[wb3 + 5u])
+                               + dot(p6, gWeights[wb3 + 6u]) + dot(p7, gWeights[wb3 + 7u]) + dot(p8, gWeights[wb3 + 8u]);
+                }
+            } else if (oslices == 10u) {
+                [unroll]
+                for (uint os = 0; os < 10u; ++os) {
+                    uint ocBase = os * 4u;
+                    uint wb0 = wStart + ((ocBase + 0u) * islices + isl) * 9u;
+                    uint wb1 = wStart + ((ocBase + 1u) * islices + isl) * 9u;
+                    uint wb2 = wStart + ((ocBase + 2u) * islices + isl) * 9u;
+                    uint wb3 = wStart + ((ocBase + 3u) * islices + isl) * 9u;
+                    acc[os].x += dot(p0, gWeights[wb0 + 0u]) + dot(p1, gWeights[wb0 + 1u]) + dot(p2, gWeights[wb0 + 2u])
+                               + dot(p3, gWeights[wb0 + 3u]) + dot(p4, gWeights[wb0 + 4u]) + dot(p5, gWeights[wb0 + 5u])
+                               + dot(p6, gWeights[wb0 + 6u]) + dot(p7, gWeights[wb0 + 7u]) + dot(p8, gWeights[wb0 + 8u]);
+                    acc[os].y += dot(p0, gWeights[wb1 + 0u]) + dot(p1, gWeights[wb1 + 1u]) + dot(p2, gWeights[wb1 + 2u])
+                               + dot(p3, gWeights[wb1 + 3u]) + dot(p4, gWeights[wb1 + 4u]) + dot(p5, gWeights[wb1 + 5u])
+                               + dot(p6, gWeights[wb1 + 6u]) + dot(p7, gWeights[wb1 + 7u]) + dot(p8, gWeights[wb1 + 8u]);
+                    acc[os].z += dot(p0, gWeights[wb2 + 0u]) + dot(p1, gWeights[wb2 + 1u]) + dot(p2, gWeights[wb2 + 2u])
+                               + dot(p3, gWeights[wb2 + 3u]) + dot(p4, gWeights[wb2 + 4u]) + dot(p5, gWeights[wb2 + 5u])
+                               + dot(p6, gWeights[wb2 + 6u]) + dot(p7, gWeights[wb2 + 7u]) + dot(p8, gWeights[wb2 + 8u]);
+                    acc[os].w += dot(p0, gWeights[wb3 + 0u]) + dot(p1, gWeights[wb3 + 1u]) + dot(p2, gWeights[wb3 + 2u])
+                               + dot(p3, gWeights[wb3 + 3u]) + dot(p4, gWeights[wb3 + 4u]) + dot(p5, gWeights[wb3 + 5u])
+                               + dot(p6, gWeights[wb3 + 6u]) + dot(p7, gWeights[wb3 + 7u]) + dot(p8, gWeights[wb3 + 8u]);
+                }
+            } else {
+                for (uint os = 0; os < oslices; ++os) {
+                    uint ocBase = os * 4u;
+                    [unroll]
+                    for (uint lane = 0; lane < 4u; ++lane) {
+                        uint wBase = wStart + ((ocBase + lane) * islices + isl) * 9u;
+                        float16_t sum = dot(p0, gWeights[wBase + 0u])
+                                      + dot(p1, gWeights[wBase + 1u])
+                                      + dot(p2, gWeights[wBase + 2u])
+                                      + dot(p3, gWeights[wBase + 3u])
+                                      + dot(p4, gWeights[wBase + 4u])
+                                      + dot(p5, gWeights[wBase + 5u])
+                                      + dot(p6, gWeights[wBase + 6u])
+                                      + dot(p7, gWeights[wBase + 7u])
+                                      + dot(p8, gWeights[wBase + 8u]);
+                        acc[os][lane] += sum;
+                    }
                 }
             }
         }
@@ -220,7 +264,7 @@ void CS_FastEnc_Conv4x4S4(uint3 tid : SV_DispatchThreadID) {
 
     const uint base = gLayerOffsets[gLayerId];
     const uint wStart = base + 6u; // 6 bias vec4s for 24ch
-    const float2 invSrc = 1.0f / float2(gSrcSize);
+    const int2 maxSrc = int2(gSrcSize) - int2(1, 1);
     const int2 srcBase = int2(tid.xy) * 4;
 
     float16_t4 acc[6];
@@ -234,8 +278,8 @@ void CS_FastEnc_Conv4x4S4(uint3 tid : SV_DispatchThreadID) {
         [unroll]
         for (uint kx = 0; kx < 4u; ++kx) {
             uint k = ky * 4u + kx;
-            float2 uv = (float2(srcBase + int2((int)kx, (int)ky)) + 0.5f) * invSrc;
-            float3 c = gRgbIn.SampleLevel(gLinearClamp, uv, 0).rgb;
+            int2 sp = min(srcBase + int2((int)kx, (int)ky), maxSrc);
+            float3 c = gRgbIn.Load(int3(sp, 0)).rgb;
             float16_t4 xv = float16_t4((float16_t)c.r, (float16_t)c.g, (float16_t)c.b, (float16_t)0.0h);
 
             [unroll]
