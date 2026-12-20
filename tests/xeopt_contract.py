@@ -27,3 +27,9 @@ for dilation, stride, side in [(2,1,12),(1,1,10),(1,2,17)]:
             idx = local*stride + kernel*dilation
             assert 0 <= idx < side and idx-dilation == local*stride+(kernel-1)*dilation
 print("OK: 42 shader registrations, 23 optional kernels, tile bounds")
+
+# Universal v10 default: keep midpoint and specialized s8/s16/s32 opt-in.
+assert int(re.search(r"xeMask_ = (\d+)u; // d4", cpp).group(1)) == (1|2|4|64|128|1024)
+assert 'VendorId' not in cpp.split('xeMask_ = 0;')[1].split('if (xeMask_ & 1024u)')[0]
+assert 'd11Ctx4->Signal(d11Fence_' not in cpp and 'queue_->Signal(upload12_' not in cpp
+assert 'queue_->Wait(d12Fence_' not in cpp and 'd11Ctx4->Wait(upload11_' not in cpp

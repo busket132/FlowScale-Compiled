@@ -51,6 +51,7 @@ try {
     foreach ($file in "LICENSE", "THIRD_PARTY_NOTICES.md", "README.md") {
         Copy-Item -LiteralPath (Join-Path $repo $file) -Destination $stage
     }
+    Copy-Item -LiteralPath (Join-Path $repo "tools\GPU_Scheduling_AB.py") -Destination $stage
     $docs = New-Item -ItemType Directory -Path (Join-Path $stage "docs")
     foreach ($file in "BUILDING.md", "FRAME_DIAGNOSTICS.md", "NEURAL_ENGINE.md", "XEOPT_RU.md") {
         Copy-Item -LiteralPath (Join-Path $repo "docs\$file") -Destination $docs.FullName

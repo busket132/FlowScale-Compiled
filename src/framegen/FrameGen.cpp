@@ -2328,15 +2328,15 @@ bool FrameGen::GenerateInto(double t, ID3D11UnorderedAccessView* destinationUav,
 #if defined(FS_SURFACE_LIVE_AB)
                             , bool liveSurface
 #endif
-                            ) {
+                            , bool allowDeferred) {
     if (!Ready() || !destinationUav) return false;
     if (neuralHlslEnabled_) {
         if (ifrNet_.IsReady()) {
             CPtr<ID3D11Resource> dstRes;
-            destinationUav->GetResource(&dstRes);
+            destinationUav->GetResource(dstRes.GetAddressOf());
             CPtr<ID3D11Texture2D> dstTex;
-            if (dstRes && SUCCEEDED(dstRes->QueryInterface(IID_PPV_ARGS(&dstTex)))) {
-                const bool ok = ifrNet_.Generate(t, dstTex.Get());
+            if (dstRes && SUCCEEDED(dstRes->QueryInterface(IID_PPV_ARGS(dstTex.GetAddressOf())))) {
+                const bool ok = ifrNet_.Generate(t, dstTex.Get(), allowDeferred);
                 const auto tm = ifrNet_.Timings();
                 flowGpuMs_  = tm.encMs + tm.decMs;
                 blendGpuMs_ = tm.warpMs;

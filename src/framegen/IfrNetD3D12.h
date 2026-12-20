@@ -79,7 +79,13 @@ public:
     bool OnNewRealFrame(ID3D11Texture2D* realFrameRgba);
 
     // Generate interpolated frame at t in (0, 1) and copy result into caller's D3D11 output texture.
-    bool Generate(double t, ID3D11Texture2D* dstD3D11Rgba);
+    bool Generate(double t, ID3D11Texture2D* dstD3D11Rgba, bool allowDeferred = false);
+    bool CanSubmitPair(unsigned submissions) const;
+    bool PollOutput();
+    ID3D11Texture2D* PendingOutput() const { return pendingDst_.Get(); }
+    void DiscardOutput(ID3D11Texture2D* tex) {
+        if (pendingDst_.Get() == tex) pendingDst_.Reset();
+    }
 
     IfrNetTimings Timings() const { return timings_; }
     uint32_t ArchId() const { return archId_; }
@@ -95,7 +101,7 @@ private:
     static constexpr uint32_t kMoeVec4V7   = 1658;
     static constexpr uint32_t kMoeVec4V8   = 929;
     static constexpr uint32_t kMaxExperts  = 8;
-    static constexpr uint32_t kRingSize    = 3;
+    static constexpr uint32_t kRingSize    = 4;
     static constexpr uint32_t kTsPerSlot   = 24;
 
     enum PsoId : uint32_t {
@@ -157,7 +163,8 @@ private:
     bool CreateRootSigAndPsos(const std::wstring& csoDir);
     bool CreateSharedInterop(uint32_t outW, uint32_t outH);
     bool CreatePyramidResources(uint32_t flowW, uint32_t flowH);
-    void WaitD3D12Idle();
+    bool WaitD3D12Idle();
+    bool CopyOutput(ID3D11Texture2D* dstD3D11Rgba, uint64_t produced);
     bool WaitD3D12Fence(uint64_t target);
     void Transition(ID3D12Resource* res, uint32_t targetState);
     struct FrameCtx {
@@ -183,11 +190,16 @@ private:
     // D3D12 core
     CPtr<ID3D12Device>              d12Dev_;
     CPtr<ID3D12CommandQueue>        queue_;
-    std::array<FrameCtx, kRingSize> ring_{};
+    std::array<FrameCtx, kRingSize> ring_;
     uint32_t                        ringIdx_ = 0;
     CPtr<ID3D12GraphicsCommandList> cmd_;
     CPtr<ID3D12RootSignature>       rootSig_;
     std::array<CPtr<ID3D12PipelineState>, PSO_COUNT> psos_;
+    unsigned schedule_ = 0, ringSize_ = 3;
+    CPtr<ID3D11Texture2D> pendingDst_;
+    uint64_t pendingFence_ = 0;
+    uint64_t lastReadA_ = 0, lastReadB_ = 0;
+    uint64_t deferredCount_ = 0, resolvedCount_ = 0;
     uint32_t xeMask_ = 0; // v10 only; see docs/XEOPT_RU.md
     CPtr<ID3D12Resource> xeSpread_;
     double submitInMs_ = 0., submitOutMs_ = 0.;
@@ -203,6 +215,9 @@ private:
     CPtr<ID3D12Resource>  d12SharedA_;
     CPtr<ID3D12Resource>  d12SharedB_;
     CPtr<ID3D12Resource>  d12SharedOut_;
+    // D3D11 signals only the upload/release timeline; D3D12 signals only completion.
+    CPtr<ID3D11Fence>     upload11_;
+    CPtr<ID3D12Fence>     upload12_;
     CPtr<ID3D11Fence>     d11Fence_;
     CPtr<ID3D12Fence>     d12Fence_;
     uint64_t              fenceVal_ = 0;

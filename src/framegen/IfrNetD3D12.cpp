@@ -2,6 +2,7 @@
 // Supports FSNW v7 (FlowIFRNet, 43 layers), v8 (FlowIFRNetLite, 29 layers), v9 (FlowFastNet, 18 layers), and v10 (FlowFastNet v4.5, 23 layers).
 #include "framegen/IfrNetD3D12.h"
 #include "util/Log.h"
+#include "framegen/GpuScheduling.h"
 
 #include <d3d11_4.h>
 #include <d3d12.h>
@@ -86,7 +87,7 @@ uint32_t ComputeCrc32(const uint8_t* data, size_t len) {
 }
 
 bool ReadWholeFile(const std::wstring& path, std::vector<uint8_t>& out) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    std::ifstream f(path.c_str(), std::ios::binary | std::ios::ate);
     if (!f) return false;
     const auto sz = f.tellg();
     if (sz <= 0) return false;
@@ -254,16 +255,36 @@ bool IfrNetD3D12::Init(ID3D11Device* d3d11Dev,
         return false;
     }
 
+    DXGI_ADAPTER_DESC1 desc{};
+    schedule_ = SUCCEEDED(adapter->GetDesc1(&desc)) && desc.VendorId == 0x10deu ? 1u : 0u;
+    wchar_t mode[8]{};
+    const DWORD len = GetEnvironmentVariableW(L"FLOWSCALE_GPU_SCHED", mode, 8);
+    if (len == 1 && mode[0] >= L'0' && mode[0] <= L'4')
+        schedule_ = static_cast<unsigned>(mode[0] - L'0');
+    else if (len) LOGW("Ignoring invalid FLOWSCALE_GPU_SCHED (expected 0..4)");
+    const unsigned requestedSchedule = schedule_;
     // 2. Command queue, allocator, list
     D3D12_COMMAND_QUEUE_DESC qd{};
-    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    qd.Type = gpu::Compute(schedule_) ? D3D12_COMMAND_LIST_TYPE_COMPUTE : D3D12_COMMAND_LIST_TYPE_DIRECT;
     qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
-    if (FAILED(d12Dev_->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue_)))) {
-        Shutdown();
-        return false;
+    auto createQueue = [&]() {
+        queue_.Reset();
+        return SUCCEEDED(d12Dev_->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue_)));
+    };
+    if (!createQueue()) {
+        qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+        if (!createQueue()) {
+            schedule_ = gpu::DirectMode(schedule_);
+            qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            if (!createQueue()) { Shutdown(); return false; }
+        }
     }
+    ringSize_ = gpu::RingSize(schedule_);
+    LOGI("GPU Scheduling v1 requested=%u active=%u queue=%s priority=%d slots=%u deferredX2=%u",
+         requestedSchedule, schedule_, gpu::Compute(schedule_) ? "compute" : "direct",
+         static_cast<int>(qd.Priority), ringSize_, unsigned(gpu::Deferred(schedule_)));
 
-    // 3. Triple-buffered command allocators, descriptor heaps, CB rings & timestamp readbacks
+    // 3. Bounded command allocators, descriptor heaps, CB rings & timestamp readbacks
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
     hd.NumDescriptors = 1024;
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -272,7 +293,7 @@ bool IfrNetD3D12::Init(ID3D11Device* d3d11Dev,
 
     for (uint32_t i = 0; i < kRingSize; ++i) {
         auto& s = ring_[i];
-        if (FAILED(d12Dev_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&s.alloc))) ||
+        if (FAILED(d12Dev_->CreateCommandAllocator(qd.Type, IID_PPV_ARGS(&s.alloc))) ||
             FAILED(d12Dev_->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&s.srvUavHeap)))) {
             Shutdown();
             return false;
@@ -289,13 +310,13 @@ bool IfrNetD3D12::Init(ID3D11Device* d3d11Dev,
         s.tsKind = 0;
         s.tsFlags = 0;
     }
-    if (FAILED(d12Dev_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, ring_[0].alloc.Get(), nullptr, IID_PPV_ARGS(&cmd_)))) {
+    if (FAILED(d12Dev_->CreateCommandList(0, qd.Type, ring_[0].alloc.Get(), nullptr, IID_PPV_ARGS(&cmd_)))) {
         Shutdown();
         return false;
     }
     cmd_->Close();
 
-    // 4. Shared D3D11 <-> D3D12 fence for zero-CPU-stall GPU sync
+    // 4. Two single-producer timelines shared between D11 and D12
     CPtr<ID3D11Device5> d11Dev5;
     if (FAILED(d11Dev_->QueryInterface(IID_PPV_ARGS(&d11Dev5)))) {
         LOGW("IfrNetD3D12: ID3D11Device5 unavailable for shared fence");
@@ -317,7 +338,18 @@ bool IfrNetD3D12::Init(ID3D11Device* d3d11Dev,
         Shutdown();
         return false;
     }
+    if (FAILED(d11Dev5->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&upload11_)))) {
+        Shutdown(); return false;
+    }
+    HANDLE uploadHandle = nullptr;
+    if (FAILED(upload11_->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &uploadHandle))) {
+        Shutdown(); return false;
+    }
+    const HRESULT opened = d12Dev_->OpenSharedHandle(uploadHandle, IID_PPV_ARGS(&upload12_));
+    CloseHandle(uploadHandle);
+    if (FAILED(opened)) { Shutdown(); return false; }
     fenceEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!fenceEvent_) { Shutdown(); return false; }
 
     // 5. Runtime MoE buffers (sized for max of v7/v8 = 1658 float16_t4)
     alphaBuf_ = CreateGpuBuffer(d12Dev_.Get(), 8 * sizeof(float), D3D12_HEAP_TYPE_DEFAULT,
@@ -339,9 +371,7 @@ bool IfrNetD3D12::Init(ID3D11Device* d3d11Dev,
     }
     xeMask_ = 0;
     if (archId_ == 10) {
-        DXGI_ADAPTER_DESC1 desc{};
-        if (SUCCEEDED(adapter->GetDesc1(&desc)) && desc.VendorId == 0x8086u)
-            xeMask_ = 231u; // 7 + midpoint + d16 + d32
+        xeMask_ = 1223u; // d4 + d8 + synth + d16 + d32 + R16 spread
         wchar_t value[32]{};
         const DWORD size = GetEnvironmentVariableW(L"FLOWSCALE_XEOPT", value, 32);
         if (size > 0 && size < 32) {
@@ -384,6 +414,13 @@ void IfrNetD3D12::Shutdown() {
     if (d12Dev_ && queue_ && d12Fence_) {
         WaitD3D12Idle();
     }
+    if (ready_) LOGI("GPU Scheduling v1 deferred=%llu copied=%llu discarded=%llu",
+        deferredCount_, resolvedCount_, deferredCount_-resolvedCount_);
+    pendingDst_.Reset();
+    deferredCount_ = resolvedCount_ = pendingFence_ = 0;
+    lastReadA_ = lastReadB_ = d11OutDoneFence_ = fenceVal_ = 0;
+    upload11_.Reset();
+    upload12_.Reset();
     for (auto& s : ring_) {
         if (s.cbRingBuf && s.cbMapped) s.cbRingBuf->Unmap(0, nullptr);
         s = {};
@@ -509,13 +546,21 @@ void IfrNetD3D12::PollTimestamps(FrameCtx& slot) {
     slot.tsFlags = 0;
 }
 
+bool IfrNetD3D12::CanSubmitPair(unsigned submissions) const {
+    if (pendingDst_) return false;
+    if (!ready_ || !schedule_ || archId_ != 10 || submissions > ringSize_) return true;
+    const auto done = d12Fence_->GetCompletedValue();
+    if (done == UINT64_MAX) throw std::runtime_error("D3D12 device removed during admission");
+    return gpu::Available(ring_, ringSize_, ringIdx_, submissions, done);
+}
+
 bool IfrNetD3D12::AcquireSlot(FrameCtx** outSlot) {
     auto& slot = ring_[ringIdx_];
     const auto waitStart = std::chrono::steady_clock::now();
     if (!WaitD3D12Fence(slot.fence)) {
         return false;
     }
-    ringIdx_ = (ringIdx_ + 1u) % kRingSize;
+    ringIdx_ = (ringIdx_ + 1u) % ringSize_;
     const double waitMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-waitStart).count();
     slotSumMs_ += waitMs;
     slotMaxMs_ = std::max(slotMaxMs_, waitMs);
@@ -554,28 +599,27 @@ void IfrNetD3D12::ResetHistory() {
 }
 
 bool IfrNetD3D12::WaitD3D12Fence(uint64_t target) {
-    if (!d12Fence_ || !fenceEvent_ || target == 0) return true;
-    if (d12Fence_->GetCompletedValue() < target) {
-        d12Fence_->SetEventOnCompletion(target, fenceEvent_);
-        const DWORD wr = WaitForSingleObject(fenceEvent_, 5000);
-        if (wr != WAIT_OBJECT_0) {
-            LOGW("IfrNetD3D12: fence wait timed out (target=%llu completed=%llu)",
-                 static_cast<unsigned long long>(target),
-                 static_cast<unsigned long long>(d12Fence_->GetCompletedValue()));
+    if (!target) return true;
+    if (!d12Fence_ || !fenceEvent_) return false;
+    const uint64_t start = GetTickCount64();
+    for (;;) {
+        const auto done = d12Fence_->GetCompletedValue();
+        if (done == UINT64_MAX) return false;
+        if (done >= target) return true;
+        const auto elapsed = GetTickCount64()-start;
+        if (elapsed >= 5000 || FAILED(d12Fence_->SetEventOnCompletion(target, fenceEvent_)) ||
+            WaitForSingleObject(fenceEvent_, static_cast<DWORD>(5000-elapsed)) != WAIT_OBJECT_0) {
+            LOGW("GPU Scheduling fence timeout/error target=%llu completed=%llu", target, done);
             return false;
         }
     }
-    return true;
 }
 
-void IfrNetD3D12::WaitD3D12Idle() {
-    if (!queue_ || !d12Fence_ || !fenceEvent_) return;
+bool IfrNetD3D12::WaitD3D12Idle() {
+    if (!queue_ || !d12Fence_ || !fenceEvent_) return false;
+    if (d11OutDoneFence_ && FAILED(queue_->Wait(upload12_.Get(), d11OutDoneFence_))) return false;
     ++fenceVal_;
-    queue_->Signal(d12Fence_.Get(), fenceVal_);
-    if (d12Fence_->GetCompletedValue() < fenceVal_) {
-        d12Fence_->SetEventOnCompletion(fenceVal_, fenceEvent_);
-        WaitForSingleObject(fenceEvent_, 5000);
-    }
+    return SUCCEEDED(queue_->Signal(d12Fence_.Get(), fenceVal_)) && WaitD3D12Fence(fenceVal_);
 }
 
 bool IfrNetD3D12::LoadFsnwWeights(const std::wstring& path) {
@@ -663,8 +707,7 @@ bool IfrNetD3D12::LoadFsnwWeights(const std::wstring& path) {
     cmd_->Close();
     ID3D12CommandList* lists[] = { cmd_.Get() };
     queue_->ExecuteCommandLists(1, lists);
-    WaitD3D12Idle();
-    return true;
+    return WaitD3D12Idle();
 }
 
 bool IfrNetD3D12::CreateRootSigAndPsos(const std::wstring& csoDir) {
@@ -790,6 +833,7 @@ bool IfrNetD3D12::CreateRootSigAndPsos(const std::wstring& csoDir) {
 }
 
 bool IfrNetD3D12::CreateSharedInterop(uint32_t outW, uint32_t outH) {
+    lastReadA_ = lastReadB_ = d11OutDoneFence_ = 0;
     d12SharedA_.Reset(); d12SharedB_.Reset(); d12SharedOut_.Reset();
     d11SharedA_.Reset(); d11SharedB_.Reset(); d11SharedOut_.Reset();
 
@@ -996,7 +1040,7 @@ bool IfrNetD3D12::CreatePyramidResources(uint32_t flowW, uint32_t flowH) {
 }
 
 bool IfrNetD3D12::Resize(uint32_t outW, uint32_t outH, float flowScale) {
-    WaitD3D12Idle();
+    if (pendingDst_ || !WaitD3D12Idle()) return false;
     outW_ = outW;
     outH_ = outH;
     flowScale_ = std::clamp(flowScale, 0.25f, 1.0f);
@@ -1010,12 +1054,13 @@ bool IfrNetD3D12::Resize(uint32_t outW, uint32_t outH, float flowScale) {
 }
 
 bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
-    if (!ready_ || !realFrameRgba) return false;
+    if (!ready_ || !realFrameRgba || pendingDst_) return false;
 
     // 1. Rotate cached A <-> B feature pyramids & shared RGB textures
     if (hasB_) {
         std::swap(d11SharedA_, d11SharedB_);
         std::swap(d12SharedA_, d12SharedB_);
+        std::swap(lastReadA_, lastReadB_);
         const int startLvl = (archId_ == 8 || archId_ == 9 || archId_ == 10 || archId_ == 11) ? 1 : 0;
         const int endLvl   = (archId_ == 9) ? 4 : 5;
         for (int i = startLvl; i < endLvl; ++i) {
@@ -1028,7 +1073,7 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
     D3D11_TEXTURE2D_DESC srcDesc{};
     realFrameRgba->GetDesc(&srcDesc);
     if (static_cast<uint32_t>(srcDesc.Format) != inFormat_) {
-        WaitD3D12Idle();
+        if (!WaitD3D12Idle()) return false;
         inFormat_ = static_cast<uint32_t>(srcDesc.Format);
         resStates_.clear();
         d11OutDoneFence_ = 0;
@@ -1048,11 +1093,14 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
     resStates_[d12SharedB_.Get()] = D3D12_RESOURCE_STATE_COMMON;
     // 2. Copy newly captured real frame into d11SharedB_ and signal D3D11 fence -> D3D12 queue
     const auto inStart = std::chrono::steady_clock::now();
-    d11Ctx_->CopyResource(d11SharedB_.Get(), realFrameRgba);
     CPtr<ID3D11DeviceContext4> d11Ctx4;
     if (FAILED(d11Ctx_->QueryInterface(IID_PPV_ARGS(&d11Ctx4)))) return false;
+    // A skipped warp leaves no D11 output wait to protect input reuse.
+    if (lastReadB_ && d12Fence_->GetCompletedValue() < lastReadB_ &&
+        FAILED(d11Ctx4->Wait(d11Fence_.Get(), lastReadB_))) return false;
+    d11Ctx_->CopyResource(d11SharedB_.Get(), realFrameRgba);
     ++fenceVal_;
-    HRESULT hrSync = d11Ctx4->Signal(d11Fence_.Get(), fenceVal_);
+    HRESULT hrSync = d11Ctx4->Signal(upload11_.Get(), fenceVal_);
     if (FAILED(hrSync)) {
         LOGW("IfrNetD3D12: OnNewRealFrame d11 Signal failed (hr=0x%08X, removed=0x%08X)",
              static_cast<unsigned>(hrSync), static_cast<unsigned>(d12Dev_->GetDeviceRemovedReason()));
@@ -1060,7 +1108,7 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
         return false;
     }
     d11Ctx_->Flush(); // CRITICAL: submit D3D11 fence signal immediately so D3D12 never deadlocks in menus/pauses
-    hrSync = queue_->Wait(d12Fence_.Get(), fenceVal_);
+    hrSync = queue_->Wait(upload12_.Get(), fenceVal_);
     if (FAILED(hrSync)) {
         LOGW("IfrNetD3D12: OnNewRealFrame queue->Wait failed (hr=0x%08X, removed=0x%08X)",
              static_cast<unsigned>(hrSync), static_cast<unsigned>(d12Dev_->GetDeviceRemovedReason()));
@@ -1070,6 +1118,8 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
 
     submitInMs_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-inStart).count();
     ++submitInCount_;
+    // This later D11 signal also covers any previous output copy.
+    d11OutDoneFence_ = 0;
     // 3. Record PyramidEncoder on frame B + FrameRouter + CondConv blend (if hasA_)
     if (FAILED(slot.alloc->Reset()) || FAILED(cmd_->Reset(slot.alloc.Get(), nullptr))) {
         LOGW("IfrNetD3D12: OnNewRealFrame alloc/cmd Reset failed");
@@ -1403,6 +1453,7 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
         slot.tsKind = 1;
         slot.tsFlags = encFlags;
     }
+    Transition(d12SharedB_.Get(), D3D12_RESOURCE_STATE_COMMON);
     if (FAILED(cmd_->Close())) {
         LOGW("IfrNetD3D12: OnNewRealFrame cmd->Close failed");
         return false;
@@ -1419,17 +1470,19 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
     }
     slot.fence = fenceVal_;
     lastD12Fence_ = fenceVal_;
+    lastReadB_ = slot.fence;
     hasB_ = true;
     return true;
 }
 
-bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
+bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba, bool allowDeferred) {
+    if (pendingDst_) return false;
     if (!ready_ || !hasA_ || !hasB_ || !dstD3D11Rgba) return false;
 
     D3D11_TEXTURE2D_DESC dstDesc{};
     dstD3D11Rgba->GetDesc(&dstDesc);
     if (static_cast<uint32_t>(dstDesc.Format) != outFormat_) {
-        WaitD3D12Idle();
+        if (!WaitD3D12Idle()) return false;
         outFormat_ = static_cast<uint32_t>(dstDesc.Format);
         resStates_.clear();
         d11OutDoneFence_ = 0;
@@ -2077,6 +2130,8 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
         slot.tsKind = runDecoder ? 2u : 3u;
         slot.tsFlags = decFlags;
     }
+    Transition(d12SharedA_.Get(), D3D12_RESOURCE_STATE_COMMON);
+    Transition(d12SharedB_.Get(), D3D12_RESOURCE_STATE_COMMON);
     if (FAILED(cmd_->Close())) {
         LOGW("IfrNetD3D12: Generate cmd->Close failed");
         ResetHistory();
@@ -2084,7 +2139,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
     }
     if (d11OutDoneFence_ > 0) {
         // Wait for prior D3D11 CopyResource from d11SharedOut_ before D3D12 overwrites d12SharedOut_ (x3/x4 safe)
-        const HRESULT hrWaitOut = queue_->Wait(d12Fence_.Get(), d11OutDoneFence_);
+        const HRESULT hrWaitOut = queue_->Wait(upload12_.Get(), d11OutDoneFence_);
         if (FAILED(hrWaitOut)) {
             LOGW("IfrNetD3D12: Generate queue->Wait(outDone) failed (hr=0x%08X, removed=0x%08X)",
                  static_cast<unsigned>(hrWaitOut), static_cast<unsigned>(d12Dev_->GetDeviceRemovedReason()));
@@ -2105,13 +2160,37 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
     }
     slot.fence = fenceVal_;
     lastD12Fence_ = fenceVal_;
+    lastReadA_ = lastReadB_ = slot.fence;
+    if (allowDeferred && gpu::Deferred(schedule_) && archId_ == 10) {
+        pendingDst_ = dstD3D11Rgba;
+        pendingFence_ = slot.fence;
+        ++deferredCount_;
+        return true;
+    }
+    return CopyOutput(dstD3D11Rgba, slot.fence);
+}
+
+// Only the playout thread accesses the immediate context. One outstanding
+// deferred warp owns the shared output until copied or explicitly discarded.
+bool IfrNetD3D12::PollOutput() {
+    if (!pendingDst_) return true;
+    const auto done = d12Fence_->GetCompletedValue();
+    if (done == UINT64_MAX) return false;
+    if (done < pendingFence_) return true;
+    if (!CopyOutput(pendingDst_.Get(), pendingFence_)) return false;
+    ++resolvedCount_;
+    pendingDst_.Reset();
+    return true;
+}
+
+bool IfrNetD3D12::CopyOutput(ID3D11Texture2D* dstD3D11Rgba, uint64_t produced) {
     CPtr<ID3D11DeviceContext4> d11Ctx4;
     if (FAILED(d11Ctx_->QueryInterface(IID_PPV_ARGS(&d11Ctx4)))) {
         ResetHistory();
         return false;
     }
     const auto outStart = std::chrono::steady_clock::now();
-    const HRESULT hrWait11 = d11Ctx4->Wait(d11Fence_.Get(), fenceVal_);
+    const HRESULT hrWait11 = d11Ctx4->Wait(d11Fence_.Get(), produced);
     if (FAILED(hrWait11)) {
         LOGW("IfrNetD3D12: Generate d11->Wait failed (hr=0x%08X, removed=0x%08X)",
              static_cast<unsigned>(hrWait11), static_cast<unsigned>(d12Dev_->GetDeviceRemovedReason()));
@@ -2120,7 +2199,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
     }
     d11Ctx_->CopyResource(dstD3D11Rgba, d11SharedOut_.Get());
     ++fenceVal_;
-    const HRESULT hrSig11 = d11Ctx4->Signal(d11Fence_.Get(), fenceVal_);
+    const HRESULT hrSig11 = d11Ctx4->Signal(upload11_.Get(), fenceVal_);
     if (FAILED(hrSig11)) {
         LOGW("IfrNetD3D12: Generate d11->Signal failed (hr=0x%08X, removed=0x%08X)",
              static_cast<unsigned>(hrSig11), static_cast<unsigned>(d12Dev_->GetDeviceRemovedReason()));

@@ -344,6 +344,9 @@ void Engine::PresentLoop(std::stop_token st) {
     size_t outputQueueTarget = 2;
     size_t outputQueueLimit = 2;
     size_t peakDepth = 0;
+    uint64_t gpuDeferrals = 0, pendingPolls = 0, servicedPresents = 0;
+    double blockedAt = 0., blockedTotal = 0., blockedMax = 0.;
+    double pendingSince = 0.;
     uint64_t capacityDrops = 0, capacityIntermediate = 0;
     uint64_t lateDrops = 0, lateIntermediate = 0, recoveries = 0;
     struct PairTrace {
@@ -380,7 +383,10 @@ void Engine::PresentLoop(std::stop_token st) {
     };
 
     auto releaseOutput = [&](const QueuedOutput& item) {
-        if (item.slot < slots.size()) slots[item.slot].busy = false;
+        if (item.slot < slots.size()) {
+            frameGen_.DiscardOutput(slots[item.slot].texture.Get());
+            slots[item.slot].busy = false;
+        }
     };
 
     auto dropOldestOutput = [&](bool late = false, double at = 0.) {
@@ -512,7 +518,7 @@ void Engine::PresentLoop(std::stop_token st) {
         return enqueueSlot(slotIndex, pts, sourceTime, generated, false);
     };
 
-    auto queueGenerated = [&](double t, double pts, double sourceTime
+    auto queueGenerated = [&](double t, double pts, double sourceTime, bool allowDeferred
 #if defined(FS_SURFACE_LIVE_AB)
                               , bool surfaceLiveEligible
 #endif
@@ -535,9 +541,9 @@ void Engine::PresentLoop(std::stop_token st) {
         }
 #if defined(FS_SURFACE_LIVE_AB)
         const bool useLiveSurface = surfaceLiveEligible && frameGen_.CanRenderLiveSurface(t);
-        const bool generated = frameGen_.GenerateInto(t, slots[slotIndex].uav.Get(), false, useLiveSurface);
+        const bool generated = frameGen_.GenerateInto(t, slots[slotIndex].uav.Get(), false, useLiveSurface, allowDeferred);
 #else
-        const bool generated = frameGen_.GenerateInto(t, slots[slotIndex].uav.Get());
+        const bool generated = frameGen_.GenerateInto(t, slots[slotIndex].uav.Get(), false, allowDeferred);
 #endif
         if (!generated) {
             countOutputDrop(Outcome::Generation,sourceTime,pts,t < 1.);
@@ -650,6 +656,15 @@ void Engine::PresentLoop(std::stop_token st) {
                                       responsiveX2 && !effectiveVSync,hostStart);
             };
 
+            // Resolve before any consumer can take a DXGI slot. Never block D11
+            // on unfinished neural work in deferred mode.
+            if (!frameGen_.PollOutput()) throw std::runtime_error("Neural output handoff failed");
+            if (frameGen_.PendingOutput()) {
+                const double pollAt = Timer::Now();
+                if (pendingSince == 0.) pendingSince = pollAt;
+                if (pollAt - pendingSince > 5.) throw std::runtime_error("Neural output timeout");
+                ++pendingPolls;
+            } else pendingSince = 0.;
             bool didPresent = false;
             auto tryPresentDue = [&]() -> bool {
                 const double now = Timer::Now();
@@ -659,7 +674,11 @@ void Engine::PresentLoop(std::stop_token st) {
                     ++dueCount;
 
                 bool presented = false;
-                const bool eligible = dueCount > 0 && gate.Open(now);
+                // Only the newest due item could be presented. Older pending
+                // items can be discarded when a newer endpoint is due.
+                const bool waitingForPixels = dueCount > 0 &&
+                    frameGen_.PendingOutput() == slots[output[dueCount-1].slot].texture.Get();
+                const bool eligible = dueCount > 0 && !waitingForPixels && gate.Open(now);
                 const bool acquired = eligible && presenter_.TryAcquireFrameSlot();
                 if (diagnostics && dueCount)
                     diagnostics->Poll(now,gate.anchor,gate.interval,dueCount,eligible,acquired,
@@ -779,10 +798,27 @@ void Engine::PresentLoop(std::stop_token st) {
             // Drain capture before waiting for a DXGI presentation slot.
             double captureTime = 0.0;
             bool newReal = false;
-            if (auto* wgc = dynamic_cast<WGCCapture*>(capture_.get())) {
-                newReal = wgc->CopyPendingSurface(realTex_.Get(), &captureTime,
+            // Reserve encoder + warp slots before consuming WGC. No allocator
+            // is reset on a busy GPU. The ordinary playout loop still runs.
+            const bool fixedSchedule = s.fgMode != FgMode::Off && !adaptive &&
+                !s.predictive && !requestedGeneratedOnlyOutput;
+            const bool capturePending = !wgcStats || wgcStats->PendingCount() != 0;
+            const bool pressure = frameGen_.PendingOutput() ||
+                (fixedSchedule && capturePending &&
+                 !frameGen_.CanSubmitPair(static_cast<unsigned>(FrameFactor(s.fgMode))));
+            if (pressure) {
+                if (blockedAt == 0.) { blockedAt = Timer::Now(); ++gpuDeferrals; }
+                if (Timer::Now()-blockedAt > 5.) throw std::runtime_error("Neural admission timeout");
+            } else if (blockedAt > 0.) {
+                const double span = Timer::Now()-blockedAt;
+                blockedTotal += span;
+                blockedMax = std::max(blockedMax,span);
+                blockedAt = 0.;
+            }
+            if (!pressure && capturePending && wgcStats) {
+                newReal = wgcStats->CopyPendingSurface(realTex_.Get(), &captureTime,
                     s.pacingPreset == PacingPreset::Smooth);
-            } else if (capture_ && capture_->IsMonitor()) {
+            } else if (!pressure && capture_ && capture_->IsMonitor()) {
                 newReal = capture_->PollFrame(realTex_.Get(), &captureTime);
             }
 
@@ -1055,7 +1091,9 @@ void Engine::PresentLoop(std::stop_token st) {
                                                 schedule.frames[i+1].pts,dispatchAt);
                                 continue;
                             }
-                            const bool queued = queueGenerated(scheduled.t, scheduled.pts, captureTime
+                            const bool queued = queueGenerated(scheduled.t, scheduled.pts, captureTime,
+                                fixedSchedule && s.fgMode == FgMode::X2 && !activeCaptureDiagnostics &&
+                                intermediate && schedule.count == 2
 #if defined(FS_SURFACE_LIVE_AB)
                                                                , surfaceLiveEligible
 #endif
@@ -1100,6 +1138,7 @@ void Engine::PresentLoop(std::stop_token st) {
             }
 
             tryPresentDue();
+            if (pressure && didPresent) ++servicedPresents;
             const double statsNow = Timer::Now();
             if (statsNow - lastStatUpdate >= 1.0) {
                 const double elapsed = std::max(statsNow - lastStatUpdate, 1e-3);
@@ -1183,6 +1222,8 @@ void Engine::PresentLoop(std::stop_token st) {
         presenter_.Shutdown();
     }
     if (timerResolution == TIMERR_NOERROR) timeEndPeriod(1);
+    LOGI("GPU Scheduling v1 deferrals=%llu blockedMs=%.3f longestMs=%.3f pendingPolls=%llu presentedWhileBusy=%llu",
+         gpuDeferrals, blockedTotal*1000., blockedMax*1000., pendingPolls, servicedPresents);
     if (xeQueue.Count()) {
         LOGI("XeOpt playout generated ms: last=%zu queue50=%.3f queue95=%.3f slot95=%.3f present95=%.3f late95=%.3f sessionLateOver1ms=%llu/%llu lateDrops=%llu capacityDrops=%llu peakDepth=%zu",
              xeQueue.Count(), xeQueue.Percentile(.50)*1000., xeQueue.Percentile(.95)*1000.,

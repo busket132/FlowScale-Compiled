@@ -127,7 +127,7 @@ struct ID3D11Texture2D : ID3D11Resource {
 };
 struct ID3D11SamplerState : ID3D11DeviceChild {};
 struct ID3D11ShaderResourceView : ID3D11DeviceChild {};
-struct ID3D11UnorderedAccessView : ID3D11DeviceChild {};
+struct ID3D11UnorderedAccessView : ID3D11DeviceChild { void GetResource(ID3D11Resource**); };
 struct ID3D11RenderTargetView : ID3D11DeviceChild {};
 struct ID3D11ComputeShader : ID3D11DeviceChild {};
 struct ID3D11VertexShader : ID3D11DeviceChild {};

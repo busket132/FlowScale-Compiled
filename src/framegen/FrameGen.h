@@ -80,6 +80,10 @@ public:
 
     // True once two real frames are in history (generation becomes possible).
     bool Ready() const { return hasPrev_ && hasCur_; }
+    bool CanSubmitPair(unsigned n) const { return ifrNet_.CanSubmitPair(n); }
+    bool PollOutput() { return ifrNet_.PollOutput(); }
+    ID3D11Texture2D* PendingOutput() const { return ifrNet_.PendingOutput(); }
+    void DiscardOutput(ID3D11Texture2D* dst) { ifrNet_.DiscardOutput(dst); }
 
     // Generate the interpolated frame at sub-frame position t; the returned
     // texture stays valid until the next Generate()/OnNewRealFrame() call.
@@ -92,7 +96,7 @@ public:
 #if defined(FS_SURFACE_LIVE_AB)
                       , bool liveSurface = false
 #endif
-                      );
+                      , bool allowDeferred = false);
 #if defined(FS_SURFACE_LIVE_AB)
     bool CanRenderLiveSurface(double t) const {
         return Ready() && t == 0.5 && fast_ && useBidirectionalFlow_ &&
