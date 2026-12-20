@@ -1104,10 +1104,16 @@ void FrameGen::OnNewRealFrame(CPtr<ID3D11Texture2D>& rgba, CPtr<ID3D11ShaderReso
     neuralPyramidValid_ = false;
     if (neuralHlslEnabled_) {
         if (ifrNet_.IsReady()) {
-            ifrNet_.OnNewRealFrame(b_.rgba.Get());
-            const auto tm = ifrNet_.Timings();
-            flowGpuMs_  = tm.encMs + tm.decMs;
-            blendGpuMs_ = tm.warpMs;
+            if (!ifrNet_.OnNewRealFrame(b_.rgba.Get())) {
+                LOGW("FrameGen: IfrNetD3D12::OnNewRealFrame failed; resetting pair history");
+                hasPrev_ = false;
+                hasCur_ = false;
+                ifrNet_.ResetHistory();
+            } else {
+                const auto tm = ifrNet_.Timings();
+                flowGpuMs_  = tm.encMs + tm.decMs;
+                blendGpuMs_ = tm.warpMs;
+            }
         }
         EndGpuTimer(flowTimers_, timingSlot);
         return;
@@ -2462,7 +2468,12 @@ void FrameGen::SetNeuralConfig(float flowScale, bool performanceMode) {
     neuralFlowScale_ = clamped;
     neuralPerformance_ = performanceMode;
     if (scaleChanged && ifrNet_.IsReady() && dev_) {
-        ifrNet_.Resize(w_, h_, neuralFlowScale_);
+        if (!ifrNet_.Resize(w_, h_, neuralFlowScale_)) {
+            LOGW("FrameGen: IfrNetD3D12::Resize failed for flowScale=%.2f; resetting history", neuralFlowScale_);
+            hasPrev_ = false;
+            hasCur_ = false;
+            ifrNet_.ResetHistory();
+        }
     } else if (scaleChanged && neuralHlslReady_ && dev_) {
         RebuildNeuralGridTextures();
         neuralPyramidValid_ = false;

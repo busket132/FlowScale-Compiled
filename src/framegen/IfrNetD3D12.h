@@ -140,7 +140,10 @@ private:
         uint32_t                     tsKind = 0; // 0=none, 1=enc, 2=dec+warp, 3=warp-only
     };
     void PollTimestamps(FrameCtx& slot);
-    FrameCtx& AcquireSlot();
+    bool AcquireSlot(FrameCtx** outSlot);
+    bool UsesMoe() const { return archId_ == 7 || archId_ == 8; }
+    bool IsFastNet() const { return archId_ == 9 || archId_ == 10 || archId_ == 11; }
+    bool IsTemporal() const { return archId_ == 11; }
 
     // Host D3D11 pointers (non-owning)
     ID3D11Device*        d11Dev_ = nullptr;
@@ -167,6 +170,7 @@ private:
     CPtr<ID3D12Fence>     d12Fence_;
     uint64_t              fenceVal_ = 0;
     uint64_t              lastD12Fence_ = 0;
+    uint64_t              d11OutDoneFence_ = 0;
     void*                 fenceEvent_ = nullptr;
 
     // FSNW v7/v8/v9 GPU weight buffers
@@ -201,6 +205,8 @@ private:
     bool     midFlowValid_ = false;
     CPtr<ID3D12Resource> prevD32Flow_; // FSNW v11 temporal flow prior [f01.xy, f10.xy] at 1/32 (1 slice FP16)
     bool     hasPrevFlow_ = false;
+    uint64_t realPairSeq_ = 0;
+    uint64_t prevFlowPairSeq_ = 0;
     IfrNetTimings timings_{};
 };
 

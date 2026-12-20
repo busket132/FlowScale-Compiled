@@ -27,6 +27,7 @@ $jobs = @(
     @{ File = "ifrnet_router.hlsl";        Entry = "CS_FrameRouter" },
     @{ File = "ifrnet_router.hlsl";        Entry = "CS_BlendCondConvWeights" },
     @{ File = "ifrnet_dec.hlsl";           Entry = "CS_BuildInputD32" },
+    @{ File = "ifrnet_d32_temp.hlsl";      Entry = "CS_BuildInputD32Temp" },
     @{ File = "ifrnet_dec.hlsl";           Entry = "CS_BuildInputLevel" },
     @{ File = "ifrnet_dec.hlsl";           Entry = "CS_IFRDec_InProj" },
     @{ File = "ifrnet_dec.hlsl";           Entry = "CS_IFRDec_DwMoe" },

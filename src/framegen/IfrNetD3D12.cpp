@@ -427,12 +427,15 @@ void IfrNetD3D12::PollTimestamps(FrameCtx& slot) {
     slot.tsKind = 0;
 }
 
-IfrNetD3D12::FrameCtx& IfrNetD3D12::AcquireSlot() {
+bool IfrNetD3D12::AcquireSlot(FrameCtx** outSlot) {
     auto& slot = ring_[ringIdx_];
+    if (!WaitD3D12Fence(slot.fence)) {
+        return false;
+    }
     ringIdx_ = (ringIdx_ + 1u) % kRingSize;
-    WaitD3D12Fence(slot.fence);
     PollTimestamps(slot);
-    return slot;
+    *outSlot = &slot;
+    return true;
 }
 
 void IfrNetD3D12::Transition(ID3D12Resource* res, uint32_t targetState) {
@@ -459,6 +462,7 @@ void IfrNetD3D12::ResetHistory() {
     hasB_ = false;
     midFlowValid_ = false;
     hasPrevFlow_ = false;
+    prevFlowPairSeq_ = 0;
 }
 
 bool IfrNetD3D12::WaitD3D12Fence(uint64_t target) {
@@ -535,7 +539,7 @@ bool IfrNetD3D12::LoadFsnwWeights(const std::wstring& path) {
 
     archId_ = archId;
     numLayers_ = numLayers;
-    moeVec4s_ = (archId == 9 || archId == 10) ? 0u : ((archId == 8) ? kMoeVec4V8 : kMoeVec4V7);
+    moeVec4s_ = UsesMoe() ? ((archId == 8) ? kMoeVec4V8 : kMoeVec4V7) : 0u;
     experts_ = experts;
     totalVec4s_ = totalVec4s;
 
@@ -883,6 +887,7 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
             std::swap(lvls_[i].featA, lvls_[i].featB);
         }
         hasA_ = true;
+        ++realPairSeq_;
     }
 
     D3D11_TEXTURE2D_DESC srcDesc{};
@@ -891,14 +896,18 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
         WaitD3D12Idle();
         inFormat_ = static_cast<uint32_t>(srcDesc.Format);
         resStates_.clear();
-        hasA_ = false;
-        hasB_ = false;
-        midFlowValid_ = false;
+        d11OutDoneFence_ = 0;
+        ResetHistory();
         if (!CreateSharedInterop(outW_, outH_)) return false;
     }
 
     midFlowValid_ = false;
-    auto& slot = AcquireSlot();
+    FrameCtx* slotPtr = nullptr;
+    if (!AcquireSlot(&slotPtr)) {
+        ResetHistory();
+        return false;
+    }
+    auto& slot = *slotPtr;
     const uint32_t tsBase = static_cast<uint32_t>(&slot - ring_.data()) * 6u;
 
     resStates_[d12SharedB_.Get()] = D3D12_RESOURCE_STATE_COMMON;
@@ -1200,7 +1209,7 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
     }
 
     // 4. FrameRouter + CondConv MoE weight blend once both A and B are present (v7/v8 only)
-    if (hasA_ && archId_ != 9 && archId_ != 10) {
+    if (hasA_ && UsesMoe()) {
         const uint32_t slices32 = (archId_ == 8) ? 10u : 12u;
         RouterCb rcb{ { lvls_[4].w, lvls_[4].h }, experts_, archId_ };
         const uint32_t sb = descCursor; descCursor += 8;
@@ -1251,14 +1260,18 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
         WaitD3D12Idle();
         outFormat_ = static_cast<uint32_t>(dstDesc.Format);
         resStates_.clear();
-        hasA_ = false;
-        hasB_ = false;
-        midFlowValid_ = false;
+        d11OutDoneFence_ = 0;
+        ResetHistory();
         if (!CreateSharedInterop(outW_, outH_)) return false;
         return false;
     }
 
-    auto& slot = AcquireSlot();
+    FrameCtx* slotPtr = nullptr;
+    if (!AcquireSlot(&slotPtr)) {
+        ResetHistory();
+        return false;
+    }
+    auto& slot = *slotPtr;
     const uint32_t tsBase = static_cast<uint32_t>(&slot - ring_.data()) * 6u;
     const bool runDecoder = !midFlowValid_;
     const uint32_t numOffsetElems = numLayers_ + 1u;
@@ -1380,7 +1393,8 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
             const auto& sp = kSpecsV10[si];
             const auto& L = lvls_[sp.lvlIdx];
             const uint32_t effInCh = (isV11 && si == 0u) ? 122u : sp.inCh;
-            const uint32_t effFlags = (isV11 && si == 0u && hasPrevFlow_) ? (sp.flags | 16u) : sp.flags;
+            const bool prevFlowFresh = hasPrevFlow_ && (prevFlowPairSeq_ + 1u == realPairSeq_);
+            const uint32_t effFlags = (isV11 && si == 0u && prevFlowFresh) ? (sp.flags | 16u) : sp.flags;
             const uint32_t prevW = (sp.lvlIdx < 4) ? lvls_[sp.lvlIdx + 1].w : L.w;
             const uint32_t prevH = (sp.lvlIdx < 4) ? lvls_[sp.lvlIdx + 1].h : L.h;
             DecCb cb{
@@ -1481,6 +1495,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
                         Transition(L.decOut.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                         Transition(prevD32Flow_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                         hasPrevFlow_ = true;
+                        prevFlowPairSeq_ = realPairSeq_;
                     }
                 }
             } else {
@@ -1851,6 +1866,10 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
         LOGW("IfrNetD3D12: Generate cmd->Close failed");
         return false;
     }
+    if (d11OutDoneFence_ > 0) {
+        // Wait for prior D3D11 CopyResource from d11SharedOut_ before D3D12 overwrites d12SharedOut_ (x3/x4 safe)
+        queue_->Wait(d12Fence_.Get(), d11OutDoneFence_);
+    }
     ID3D12CommandList* lists[] = { cmd_.Get() };
     queue_->ExecuteCommandLists(1, lists);
 
@@ -1862,6 +1881,10 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
     if (FAILED(d11Ctx_->QueryInterface(IID_PPV_ARGS(&d11Ctx4)))) return false;
     d11Ctx4->Wait(d11Fence_.Get(), fenceVal_);
     d11Ctx_->CopyResource(dstD3D11Rgba, d11SharedOut_.Get());
+    ++fenceVal_;
+    d11Ctx4->Signal(d11Fence_.Get(), fenceVal_);
+    d11Ctx_->Flush();
+    d11OutDoneFence_ = fenceVal_;
     return true;
 }
 
