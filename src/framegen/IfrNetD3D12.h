@@ -78,9 +78,10 @@ public:
     uint32_t FlowHeight() const { return flowH_; }
 
 private:
-    static constexpr uint32_t kNumLayersV7 = 43;
-    static constexpr uint32_t kNumLayersV8 = 29;
-    static constexpr uint32_t kNumLayersV9 = 18;
+    static constexpr uint32_t kNumLayersV7  = 43;
+    static constexpr uint32_t kNumLayersV8  = 29;
+    static constexpr uint32_t kNumLayersV9  = 18;
+    static constexpr uint32_t kNumLayersV10 = 23;
     static constexpr uint32_t kMoeVec4V7   = 1658;
     static constexpr uint32_t kMoeVec4V8   = 929;
     static constexpr uint32_t kMaxExperts  = 8;
