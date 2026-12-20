@@ -38,7 +38,14 @@ SamplerState gLinearClamp : register(s0);
 // Shared tile for 3x3 depthwise convolution (10x10 for dil=1, 12x12 for dil=2)
 #ifdef XE_SLICES
 // One plane per FP16 vec4. All 64 lanes populate halo + center before one barrier.
-groupshared float16_t4 xeDw[XE_SLICES][10][10];
+#ifdef XE_COARSE_DW
+#define XE_DIL 2u
+#define XE_SIDE 12u
+#else
+#define XE_DIL 1u
+#define XE_SIDE 10u
+#endif
+groupshared float16_t4 xeDw[XE_SLICES][XE_SIDE][XE_SIDE];
 #else
 groupshared float16_t4 gsFastDwTile[12][12];
 #endif
@@ -282,12 +289,12 @@ void CS_FastDec_DwPwOut(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupTh
     const uint pwBase = gLayerOffsets[gBaseLayer + 2u];
     const uint lid = gtid.y * 8u + gtid.x;
     const bool inBounds = all(tid.xy < gSize);
-    const int2 origin = int2(gid.xy) * 8 - int2(1,1);
+    const int2 origin = int2(gid.xy) * 8 - int2(XE_DIL,XE_DIL);
     // Keep slice indices uniform across lanes for coalesced array texture reads.
     for (uint s = 0; s < XE_SLICES; ++s) {
-        for (uint n = lid; n < 100u; n += 64u) {
-            uint y = n / 10u;
-            uint x = n - 10u * y;
+        for (uint n = lid; n < XE_SIDE * XE_SIDE; n += 64u) {
+            uint y = n / XE_SIDE;
+            uint x = n - XE_SIDE * y;
             xeDw[s][y][x] = LoadZeroPad(gAuxIn0, origin + int2(x,y), s, sz);
         }
     }
@@ -302,7 +309,7 @@ void CS_FastDec_DwPwOut(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupTh
             for (uint ky = 0; ky < 3u; ++ky) {
                 [unroll]
                 for (uint kx = 0; kx < 3u; ++kx)
-                    acc += xeDw[s][gtid.y + ky][gtid.x + kx] * gWeights[wBase + ky * 3u + kx];
+                    acc += xeDw[s][gtid.y + ky * XE_DIL][gtid.x + kx * XE_DIL] * gWeights[wBase + ky * 3u + kx];
             }
             dwOut[s] = acc;
         }
@@ -371,12 +378,17 @@ void CS_FastDec_DwPwOut(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupTh
             acc[lane] += sum;
         }
 #ifdef XE_SLICES
-        hr[os] = LeakyRelu01(acc) + xeDw[os][gtid.y + 1u][gtid.x + 1u];
+        hr[os] = LeakyRelu01(acc) + xeDw[os][gtid.y + XE_DIL][gtid.x + XE_DIL];
 #else
         hr[os] = LeakyRelu01(acc) + gAuxIn0.Load(int4(tid.xy, (int)os, 0));
 #endif
     }
 
+#ifdef XE_COARSE_DW
+    // d16/d32 feed a separate 3x3 convolution. No prior is added here.
+    [unroll]
+    for (uint j = 0; j < XE_SLICES; ++j) gOut0[uint3(tid.xy, j)] = hr[j];
+#else
 #ifdef XE_SLICES
     // d4 and d8 always use the 21-channel 1x1 output with a prior.
     const uint outChannels = 21u;
@@ -420,4 +432,5 @@ void CS_FastDec_DwPwOut(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupTh
         }
         gOut0[uint3(tid.xy, os3)] = float16_t4(acc);
     }
+#endif // XE_COARSE_DW
 }

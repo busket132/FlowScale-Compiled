@@ -27,8 +27,8 @@ SamplerState                  gLinearClamp  : register(s0);
 // 18x18 covers 8x8 output with stride=2 + 1-pixel halo (2*8 + 2 = 18); 10x10 covers stride=1.
 // Size: 324 * 8 bytes = 2.59 KB SLM per workgroup.
 groupshared float16_t4 gsEncTile[18][18];
-#ifdef XE_S8
-groupshared float16_t4 xeEnc[3][17][17];
+#ifdef XE_PLANES
+groupshared float16_t4 xeEnc[XE_PLANES][17][17];
 #endif
 
 // Entry 1: s1.0 — Conv3x3 stride=2 from RGB -> 16ch (4 slices) + LeakyReLU(0.1)
@@ -147,8 +147,8 @@ void CS_EncS1_DwPw(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadI
 [numthreads(8, 8, 1)]
 void CS_EncConv3x3(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     const uint base = gLayerOffsets[gLayerId];
-#ifdef XE_S8
-    const uint islices = 6u, oslices = 8u, stride = 2u, tileW = 17u;
+#ifdef XE_PLANES
+    const uint islices = XE_INPUTS, oslices = XE_OUTPUTS, stride = 2u, tileW = 17u;
     const int2 srcSz = (int2)gSrcSize;
     const uint totalTexels = tileW * tileW;
     const int2 groupOrigin = int2(gid.xy) * 16 - int2(1,1);
@@ -175,10 +175,10 @@ void CS_EncConv3x3(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadI
     const uint tx0 = gtid.x * stride;
     const uint wStart = base + oslices;
 
-#ifdef XE_S8
-    // Max input coordinate is 7*2+2=16. Load three planes per batch.
-    for (uint first = 0; first < 6u; first += 3u) {
-        for (uint plane = 0; plane < 3u; ++plane) {
+#ifdef XE_PLANES
+    // Max input coordinate is 7*2+2=16. Load XE_PLANES planes per batch.
+    for (uint first = 0; first < XE_INPUTS; first += XE_PLANES) {
+        for (uint plane = 0; plane < XE_PLANES; ++plane) {
             for (uint idx = lid; idx < totalTexels; idx += 64u) {
                 uint ty = idx / tileW;
                 uint tx = idx - ty * tileW;
@@ -186,7 +186,7 @@ void CS_EncConv3x3(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadI
             }
         }
         GroupMemoryBarrierWithGroupSync();
-        for (uint sub = 0; sub < 3u; ++sub) {
+        for (uint sub = 0; sub < XE_PLANES; ++sub) {
             const uint isl = first + sub;
 #define ENC_PATCH xeEnc[sub]
 #else
@@ -230,7 +230,7 @@ void CS_EncConv3x3(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadI
             }
         }
 #undef ENC_PATCH
-#ifdef XE_S8
+#ifdef XE_PLANES
         }
 #endif
         GroupMemoryBarrierWithGroupSync();

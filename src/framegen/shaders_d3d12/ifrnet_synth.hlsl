@@ -22,6 +22,9 @@ Texture2D<float4>            gPrevRgb      : register(t2);
 Texture2D<float4>            gCurRgb       : register(t3);
 Texture2DArray<float16_t4>   gDec4Out      : register(t4); // 6 slices: [f01(2), f10(2), mask(1), z4(16)]
 
+#ifdef XE_R16
+RWTexture2D<float> gSpreadOut : register(u1);
+#endif
 RWTexture2DArray<float16_t4> gPacked4Out   : register(u0); // 3 slices output
 SamplerState                 gLinearClamp  : register(s0);
 
@@ -178,5 +181,9 @@ void CS_PostWarpSynthLite(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_Group
 #endif
     gPacked4Out[uint3(tid.xy, 0)] = s0Center;
     gPacked4Out[uint3(tid.xy, 1)] = float16_t4((float16_t)maskFinal, (float16_t)resFinal.r, (float16_t)resFinal.g, (float16_t)resFinal.b);
+#ifdef XE_R16
+    gSpreadOut[tid.xy] = (float)(float16_t)min(flowSpread, 64.0f);
+#else
     gPacked4Out[uint3(tid.xy, 2)] = float16_t4((float16_t)guideLr, (float16_t)min(flowSpread, 64.0f), (float16_t)0.0h, (float16_t)0.0h);
+#endif
 }

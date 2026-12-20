@@ -45,7 +45,23 @@ $jobs = @(
     @{ File = "xe_d8.hlsl"; Entry = "CS_XeD8Out" },
     @{ File = "xe_synth.hlsl"; Entry = "CS_XeSynth" },
     @{ File = "xe_warp.hlsl"; Entry = "CS_XeWarp" },
-    @{ File = "xe_s8.hlsl"; Entry = "CS_XeS8" }
+    @{ File = "xe_s8.hlsl"; Entry = "CS_XeS8" },
+    @{ File = "xe_coarse16.hlsl"; Entry = "CS_XeD16Build" },
+    @{ File = "xe_coarse16.hlsl"; Entry = "CS_XeD16Proj" },
+    @{ File = "xe_coarse16.hlsl"; Entry = "CS_XeD16Out" },
+    @{ File = "xe_coarse32.hlsl"; Entry = "CS_XeD32Build" },
+    @{ File = "xe_coarse32.hlsl"; Entry = "CS_XeD32Proj" },
+    @{ File = "xe_coarse32.hlsl"; Entry = "CS_XeD32Out" },
+    @{ File = "xe_coarse_dw.hlsl"; Entry = "CS_XeCoarseDW" },
+    @{ File = "xe_s16.hlsl"; Entry = "CS_XeS16" },
+    @{ File = "xe_s32.hlsl"; Entry = "CS_XeS32" },
+    @{ File = "xe_pack16.hlsl"; Entry = "CS_XePack16" },
+    @{ File = "xe_midwarp.hlsl"; Entry = "CS_XeMidWarp" },
+    @{ File = "xe_midearly.hlsl"; Entry = "CS_XeMidEarly" },
+    @{ File = "xe_r16fullwarp.hlsl"; Entry = "CS_XeR16FullWarp" },
+    @{ File = "xe_r16fullearly.hlsl"; Entry = "CS_XeR16FullEarly" },
+    @{ File = "xe_r16midwarp.hlsl"; Entry = "CS_XeR16MidWarp" },
+    @{ File = "xe_r16midearly.hlsl"; Entry = "CS_XeR16MidEarly" }
 )
 
 foreach ($j in $jobs) {

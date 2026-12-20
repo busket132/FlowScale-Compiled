@@ -249,7 +249,7 @@ void Engine::PresentLoop(std::stop_token st) {
         double sourceTime = 0.0;
         bool generated = false;
         bool renderedEndpoint = false;
-        double enqueuedAt = 0.0; // sampled only when timing diagnostics are on
+        double enqueuedAt = 0.0;
     };
 
     // Total memory bound, including temporary burst reserve.
@@ -263,6 +263,8 @@ void Engine::PresentLoop(std::stop_token st) {
     std::deque<double> sourceIntervalSamples;
     MetricRing sourceJitter{ 60 };
     MetricRing presentLateness{ 60 };
+    MetricRing xeQueue{4096}, xePresent{4096}, xeSlot{4096}, xeLate{4096};
+    uint64_t xeLateSubmit = 0;
     double lastSourceTime = 0.0;
     double sourceIntervalEma = 1.0 / 60.0;
     bool haveSourceIntervalEstimate = false;
@@ -482,7 +484,7 @@ void Engine::PresentLoop(std::stop_token st) {
             dropOldestOutput();
         slots[slotIndex].busy = true;
         QueuedOutput item{ slotIndex, pts, sourceTime, generated, renderedEndpoint,
-                           readyQueueTrace ? Timer::Now() : 0. };
+                           Timer::Now() };
         auto position = std::upper_bound(
             output.begin(), output.end(), pts,
             [](double value, const QueuedOutput& queued) { return value < queued.pts; });
@@ -730,6 +732,13 @@ void Engine::PresentLoop(std::stop_token st) {
                             ++totalGeneratedPresented;
                         }
                         const double presentedAt = Timer::Now();
+                        if (item.generated) {
+                            xeQueue.Push(submit - item.enqueuedAt);
+                            xePresent.Push(presentedAt - submit);
+                            xeSlot.Push(slotWait);
+                            xeLate.Push(std::max(0., submit - item.pts));
+                            if (submit - item.pts > .001) ++xeLateSubmit;
+                        }
                         presentTimes.push_back(presentedAt);
                         if (presentTimes.size() > kPresentTimeWindow) {
                             presentTimes.pop_front();
@@ -1174,6 +1183,12 @@ void Engine::PresentLoop(std::stop_token st) {
         presenter_.Shutdown();
     }
     if (timerResolution == TIMERR_NOERROR) timeEndPeriod(1);
+    if (xeQueue.Count()) {
+        LOGI("XeOpt playout generated ms: last=%zu queue50=%.3f queue95=%.3f slot95=%.3f present95=%.3f late95=%.3f sessionLateOver1ms=%llu/%llu lateDrops=%llu capacityDrops=%llu peakDepth=%zu",
+             xeQueue.Count(), xeQueue.Percentile(.50)*1000., xeQueue.Percentile(.95)*1000.,
+             xeSlot.Percentile(.95)*1000., xePresent.Percentile(.95)*1000., xeLate.Percentile(.95)*1000.,
+             xeLateSubmit, totalGeneratedPresented, lateIntermediate, capacityIntermediate, peakDepth);
+    }
     LOGI("Skipped before GPU submission=%llu", skippedBeforeDispatch);
     LOGI("Intermediate slots: planned=%llu queued=%llu PresentAccepted=%llu "
          "unsubmitted=%llu (includes flush/stop); rendered endpoints accepted=%llu",

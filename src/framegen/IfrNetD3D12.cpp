@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cwchar>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 
@@ -121,7 +122,8 @@ D3D12_RESOURCE_BARRIER UavBarrier(ID3D12Resource* res = nullptr) {
     return b;
 }
 
-CPtr<ID3D12Resource> CreateTex2DArrayFP16(ID3D12Device* dev, uint32_t w, uint32_t h, uint32_t slices) {
+CPtr<ID3D12Resource> CreateTex2DArrayFP16(ID3D12Device* dev, uint32_t w, uint32_t h, uint32_t slices,
+        DXGI_FORMAT fmt = DXGI_FORMAT_R16G16B16A16_FLOAT) {
     D3D12_HEAP_PROPERTIES hp{};
     hp.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_RESOURCE_DESC rd{};
@@ -130,7 +132,7 @@ CPtr<ID3D12Resource> CreateTex2DArrayFP16(ID3D12Device* dev, uint32_t w, uint32_
     rd.Height = h;
     rd.DepthOrArraySize = static_cast<UINT16>(slices);
     rd.MipLevels = 1;
-    rd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    rd.Format = fmt;
     rd.SampleDesc.Count = 1;
     rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -339,16 +341,26 @@ bool IfrNetD3D12::Init(ID3D11Device* d3d11Dev,
     if (archId_ == 10) {
         DXGI_ADAPTER_DESC1 desc{};
         if (SUCCEEDED(adapter->GetDesc1(&desc)) && desc.VendorId == 0x8086u)
-            xeMask_ = 15u;
+            xeMask_ = 231u; // 7 + midpoint + d16 + d32
         wchar_t value[32]{};
         const DWORD size = GetEnvironmentVariableW(L"FLOWSCALE_XEOPT", value, 32);
         if (size > 0 && size < 32) {
             wchar_t* end = nullptr;
             const auto mask = std::wcstoul(value, &end, 10);
-            if (end != value && *end == 0 && mask <= 31ul)
+            if (end != value && *end == 0 && mask <= 2047ul)
                 xeMask_ = static_cast<uint32_t>(mask);
             else
-                LOGW("XeOpt: ignoring invalid FLOWSCALE_XEOPT (expected 0..31)");
+                LOGW("XeOpt: ignoring invalid FLOWSCALE_XEOPT (expected 0..2047)");
+        }
+    }
+    if (xeMask_ & 1024u) {
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT support{};
+        support.Format = DXGI_FORMAT_R16_FLOAT;
+        if (!(xeMask_ & 4u) || FAILED(d12Dev_->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) ||
+            !(support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE) ||
+            !(support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE)) {
+            LOGW("XeOpt R16 disabled: requires synth bit 4 and R16_FLOAT sample/store");
+            xeMask_ &= ~1024u;
         }
     }
     if (!CreateRootSigAndPsos(csoDir) || !Resize(outW, outH, flowScale)) {
@@ -357,6 +369,7 @@ bool IfrNetD3D12::Init(ID3D11Device* d3d11Dev,
     }
 
     ready_ = true;
+    if (archId_ == 10) LOGI("XeOpt v2 final active=%u (32=mid 64=d16 128=d32 256=s16 512=s32 1024=R16)",xeMask_);
     const char* archName = (archId_ == 11) ? "FlowFastNet v4.6 Temporal"
                          : (archId_ == 10) ? "FlowFastNet v4.5"
                          : (archId_ == 9)  ? "FlowFastNet"
@@ -386,6 +399,13 @@ void IfrNetD3D12::Shutdown() {
     encTmpS1_.Reset();
     for (auto& t : encTmp_) t.Reset();
     for (auto& p : psos_) p.Reset();
+    xeSpread_.Reset();
+    submitInMs_ = submitOutMs_ = 0.;
+    submitInCount_ = submitOutCount_ = 0;
+    slotSumMs_ = slotMaxMs_ = 0.;
+    slotCalls_ = slotSlow_ = 0;
+    timings_ = {};
+    lastProfileLogTick_ = 0;
     tsHeap_.Reset();
     activeMoeBuf_.Reset();
     alphaBuf_.Reset();
@@ -464,6 +484,19 @@ void IfrNetD3D12::PollTimestamps(FrameCtx& slot) {
     const uint64_t nowTick = GetTickCount64();
     if (timings_.totalMs > 0.01f && (lastProfileLogTick_ == 0 || nowTick - lastProfileLogTick_ >= 5000u)) {
         lastProfileLogTick_ = nowTick;
+        if (submitInCount_ || submitOutCount_) {
+            LOGI("XeOpt interop CPU submit avg ms: in=%.3f n=%u out=%.3f n=%u",
+                 submitInCount_ ? submitInMs_/submitInCount_ : 0., submitInCount_,
+                 submitOutCount_ ? submitOutMs_/submitOutCount_ : 0., submitOutCount_);
+            submitInMs_ = submitOutMs_ = 0.;
+            submitInCount_ = submitOutCount_ = 0;
+        }
+        if (slotCalls_) {
+            LOGI("XeOpt CPU allocator fence: calls=%u over0.5ms=%u avg=%.3f max=%.3f ms",
+                 slotCalls_, slotSlow_, slotSumMs_/slotCalls_, slotMaxMs_);
+            slotSumMs_ = slotMaxMs_ = 0.;
+            slotCalls_ = slotSlow_ = 0;
+        }
         LOGI("IfrNetD3D12 profile (ms): enc=%.2f[s4=%.2f s8=%.2f s16=%.2f s32=%.2f] dec=%.2f[d32=%.2f d16=%.2f d8=%.2f d4=%.2f syn=%.2f] warp=%.2f total=%.2f",
              timings_.encMs, timings_.encS4Ms, timings_.encS8Ms, timings_.encS16Ms, timings_.encS32Ms,
              timings_.decMs, timings_.dec32Ms, timings_.dec16Ms, timings_.dec8Ms, timings_.dec4Ms, timings_.synthMs,
@@ -478,10 +511,16 @@ void IfrNetD3D12::PollTimestamps(FrameCtx& slot) {
 
 bool IfrNetD3D12::AcquireSlot(FrameCtx** outSlot) {
     auto& slot = ring_[ringIdx_];
+    const auto waitStart = std::chrono::steady_clock::now();
     if (!WaitD3D12Fence(slot.fence)) {
         return false;
     }
     ringIdx_ = (ringIdx_ + 1u) % kRingSize;
+    const double waitMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-waitStart).count();
+    slotSumMs_ += waitMs;
+    slotMaxMs_ = std::max(slotMaxMs_, waitMs);
+    ++slotCalls_;
+    if (waitMs > 0.5) ++slotSlow_;
     PollTimestamps(slot);
     *outSlot = &slot;
     return true;
@@ -655,6 +694,22 @@ bool IfrNetD3D12::CreateRootSigAndPsos(const std::wstring& csoDir) {
         L"CS_XeD4In.cso", L"CS_XeD4Out.cso",
         L"CS_XeD8In.cso", L"CS_XeD8Out.cso",
         L"CS_XeSynth.cso", L"CS_XeWarp.cso", L"CS_XeS8.cso",
+        L"CS_XeD16Build.cso",
+        L"CS_XeD16Proj.cso",
+        L"CS_XeD16Out.cso",
+        L"CS_XeD32Build.cso",
+        L"CS_XeD32Proj.cso",
+        L"CS_XeD32Out.cso",
+        L"CS_XeCoarseDW.cso",
+        L"CS_XeS16.cso",
+        L"CS_XeS32.cso",
+        L"CS_XePack16.cso",
+        L"CS_XeMidWarp.cso",
+        L"CS_XeMidEarly.cso",
+        L"CS_XeR16FullWarp.cso",
+        L"CS_XeR16FullEarly.cso",
+        L"CS_XeR16MidWarp.cso",
+        L"CS_XeR16MidEarly.cso",
     };
 
     auto isRequired = [&](uint32_t id) -> bool {
@@ -690,7 +745,8 @@ bool IfrNetD3D12::CreateRootSigAndPsos(const std::wstring& csoDir) {
                id != PSO_SYNTH_LITE && id != PSO_BILATERAL_WARP && id != PSO_BUILD_D32_TEMP;
     };
 
-    constexpr uint32_t xeBits[] = {1u,1u,2u,2u,4u,8u,16u};
+    constexpr uint32_t xeBits[] = {1u,1u,2u,2u,4u,8u,16u,
+        64u,64u,64u,128u,128u,128u,192u,256u,512u,1024u,32u,32u,1024u,1024u,1024u,1024u};
     static_assert(sizeof(xeBits)/sizeof(xeBits[0]) == PSO_COUNT - PSO_XE_D4_IN);
     const uint32_t requested = xeMask_;
     for (uint32_t i = 0; i < PSO_COUNT; ++i) {
@@ -726,8 +782,9 @@ bool IfrNetD3D12::CreateRootSigAndPsos(const std::wstring& csoDir) {
             }
         }
     }
+    if (!(xeMask_ & 4u)) xeMask_ &= ~1024u;
     if (archId_ == 10) {
-        LOGI("XeOpt v10: requested=%u active=%u (d4=1 d8=2 synth=4 warp=8 s8=16)", requested, xeMask_);
+        LOGI("XeOpt v10: requested=%u active=%u (d4=1 d8=2 synth=4 warp=8 s8=16 mid=32 d16=64 d32=128 s16=256 s32=512 r16=1024)", requested, xeMask_);
     }
     return true;
 }
@@ -769,6 +826,7 @@ bool IfrNetD3D12::CreateSharedInterop(uint32_t outW, uint32_t outH) {
 }
 
 bool IfrNetD3D12::CreatePyramidResources(uint32_t flowW, uint32_t flowH) {
+    xeSpread_.Reset();
     encTmpS1_.Reset();
     for (auto& t : encTmp_) t.Reset();
 
@@ -813,8 +871,14 @@ bool IfrNetD3D12::CreatePyramidResources(uint32_t flowW, uint32_t flowH) {
                 if (!L.priorUp) return false;
             }
             if (i == 1) {
-                // Reused for 3-slice packed_4 output of CS_PostWarpSynthLite
-                L.decIn = CreateTex2DArrayFP16(d12Dev_.Get(), w, h, 3u);
+                if (xeMask_ & 1024u) {
+                    xeSpread_ = CreateTex2DArrayFP16(d12Dev_.Get(), w, h, 1u, DXGI_FORMAT_R16_FLOAT);
+                    if (!xeSpread_) {
+                        xeMask_ &= ~1024u;
+                        LOGW("XeOpt R16 allocation failed; restoring packed layout, active=%u",xeMask_);
+                    }
+                }
+                L.decIn = CreateTex2DArrayFP16(d12Dev_.Get(), w, h, xeSpread_ ? 2u : 3u);
                 if (!L.decIn) return false;
             }
         }
@@ -983,6 +1047,7 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
 
     resStates_[d12SharedB_.Get()] = D3D12_RESOURCE_STATE_COMMON;
     // 2. Copy newly captured real frame into d11SharedB_ and signal D3D11 fence -> D3D12 queue
+    const auto inStart = std::chrono::steady_clock::now();
     d11Ctx_->CopyResource(d11SharedB_.Get(), realFrameRgba);
     CPtr<ID3D11DeviceContext4> d11Ctx4;
     if (FAILED(d11Ctx_->QueryInterface(IID_PPV_ARGS(&d11Ctx4)))) return false;
@@ -1003,6 +1068,8 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
         return false;
     }
 
+    submitInMs_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-inStart).count();
+    ++submitInCount_;
     // 3. Record PyramidEncoder on frame B + FrameRouter + CondConv blend (if hasA_)
     if (FAILED(slot.alloc->Reset()) || FAILED(cmd_->Reset(slot.alloc.Get(), nullptr))) {
         LOGW("IfrNetD3D12: OnNewRealFrame alloc/cmd Reset failed");
@@ -1135,7 +1202,7 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
             bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
             bindSrvArr(sb, 3, lvls_[2].featB.Get(), 8);
             bindUavArr(ub, 0, lvls_[3].featB.Get(), 10);
-            cmd_->SetPipelineState(psos_[PSO_ENC_CONV3X3].Get());
+            cmd_->SetPipelineState(psos_[(xeMask_ & 256u) ? PSO_XE_S16 : PSO_ENC_CONV3X3].Get());
             cmd_->SetComputeRootConstantBufferView(0, pushCb(&cb, sizeof(cb)));
             setTables(sb, ub);
             cmd_->Dispatch(DivCeil(lvls_[3].w, 8), DivCeil(lvls_[3].h, 8), 1);
@@ -1153,7 +1220,7 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
             bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
             bindSrvArr(sb, 3, lvls_[3].featB.Get(), 10);
             bindUavArr(ub, 0, lvls_[4].featB.Get(), 10);
-            cmd_->SetPipelineState(psos_[PSO_ENC_CONV3X3].Get());
+            cmd_->SetPipelineState(psos_[(xeMask_ & 512u) ? PSO_XE_S32 : PSO_ENC_CONV3X3].Get());
             cmd_->SetComputeRootConstantBufferView(0, pushCb(&cb, sizeof(cb)));
             setTables(sb, ub);
             cmd_->Dispatch(DivCeil(lvls_[4].w, 8), DivCeil(lvls_[4].h, 8), 1);
@@ -1411,12 +1478,12 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
         d.Buffer.StructureByteStride = stride;
         d12Dev_->CreateShaderResourceView(buf, &d, h);
     };
-    auto bindSrvTex2D = [&](uint32_t baseSlot, uint32_t idx, ID3D12Resource* tex) {
+    auto bindSrvTex2D = [&](uint32_t baseSlot, uint32_t idx, ID3D12Resource* tex, bool spread = false) {
         Transition(tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         D3D12_CPU_DESCRIPTOR_HANDLE h = slot.srvUavHeap->GetCPUDescriptorHandleForHeapStart();
         h.ptr += static_cast<SIZE_T>(baseSlot + idx) * descSize_;
         D3D12_SHADER_RESOURCE_VIEW_DESC d{};
-        d.Format = static_cast<DXGI_FORMAT>(inFormat_);
+        d.Format = spread ? DXGI_FORMAT_R16_FLOAT : static_cast<DXGI_FORMAT>(inFormat_);
         d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         d.Texture2D.MipLevels = 1;
@@ -1444,12 +1511,12 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
         d.Texture2DArray.ArraySize = slices;
         d12Dev_->CreateUnorderedAccessView(tex, nullptr, &d, h);
     };
-    auto bindUavTex2D = [&](uint32_t baseSlot, uint32_t idx, ID3D12Resource* tex) {
+    auto bindUavTex2D = [&](uint32_t baseSlot, uint32_t idx, ID3D12Resource* tex, bool spread = false) {
         Transition(tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         D3D12_CPU_DESCRIPTOR_HANDLE h = slot.srvUavHeap->GetCPUDescriptorHandleForHeapStart();
         h.ptr += static_cast<SIZE_T>(baseSlot + idx) * descSize_;
         D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
-        d.Format = static_cast<DXGI_FORMAT>(outFormat_);
+        d.Format = spread ? DXGI_FORMAT_R16_FLOAT : static_cast<DXGI_FORMAT>(outFormat_);
         d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
         d12Dev_->CreateUnorderedAccessView(tex, nullptr, &d, h);
     };
@@ -1516,6 +1583,8 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
             const uint32_t featSl = sp.featCh / 4u;
 
             if (sp.outK != 1u) {
+                const bool top = (si == 0u);
+                const bool coarse = (xeMask_ & (top ? 128u : 64u)) != 0;
                 // d32 / d16: BuildInput -> InProj -> FastDwPwRes -> OutConv3x3
                 {
                     const uint32_t sb = descCursor; descCursor += 8;
@@ -1535,7 +1604,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
                         bindUavArr(ub, 1, L.priorUp.Get(), 2u);
                     }
                     const PsoId buildPso = (sp.flags & 1u) ? (isV11 ? PSO_BUILD_D32_TEMP : PSO_BUILD_D32) : PSO_BUILD_LVL;
-                    cmd_->SetPipelineState(psos_[buildPso].Get());
+                    cmd_->SetPipelineState(psos_[coarse ? (top ? PSO_XE_D32BUILD : PSO_XE_D16BUILD) : buildPso].Get());
                     cmd_->SetComputeRootConstantBufferView(0, cbAddr);
                     setTables(sb, ub);
                     cmd_->Dispatch(gx, gy, 1);
@@ -1554,7 +1623,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
                     bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
                     bindSrvArr(sb, 6, L.decIn.Get(), inSl);
                     bindUavArr(ub, 0, L.decH.Get(), midSl);
-                    cmd_->SetPipelineState(psos_[PSO_DEC_INPROJ].Get());
+                    cmd_->SetPipelineState(psos_[coarse ? (top ? PSO_XE_D32PROJ : PSO_XE_D16PROJ) : PSO_DEC_INPROJ].Get());
                     cmd_->SetComputeRootConstantBufferView(0, cbAddr);
                     setTables(sb, ub);
                     cmd_->Dispatch(gx, gy, 1);
@@ -1568,7 +1637,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
                     bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
                     bindSrvArr(sb, 6, L.decH.Get(), midSl);
                     bindUavArr(ub, 0, L.decHR.Get(), midSl);
-                    cmd_->SetPipelineState(psos_[PSO_FAST_DEC_DWPWOUT].Get());
+                    cmd_->SetPipelineState(psos_[coarse ? PSO_XE_COARSEDW : PSO_FAST_DEC_DWPWOUT].Get());
                     cmd_->SetComputeRootConstantBufferView(0, cbAddr);
                     setTables(sb, ub);
                     cmd_->Dispatch(gx, gy, 1);
@@ -1585,7 +1654,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
                         bindSrvArr(sb, 7, L.priorUp.Get(), 2u);
                     }
                     bindUavArr(ub, 0, L.decOut.Get(), 6u);
-                    cmd_->SetPipelineState(psos_[PSO_DEC_OUT].Get());
+                    cmd_->SetPipelineState(psos_[coarse ? (top ? PSO_XE_D32OUT : PSO_XE_D16OUT) : PSO_DEC_OUT].Get());
                     cmd_->SetComputeRootConstantBufferView(0, cbAddr);
                     setTables(sb, ub);
                     cmd_->Dispatch(gx, gy, 1);
@@ -1665,8 +1734,9 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
             bindSrvTex2D(sb, 2, d12SharedA_.Get());
             bindSrvTex2D(sb, 3, d12SharedB_.Get());
             bindSrvArr(sb, 4, L4.decOut.Get(), 6u);
-            bindUavArr(ub, 0, L4.decIn.Get(), 3u);
-            cmd_->SetPipelineState(psos_[(xeMask_ & 4u) ? PSO_XE_SYNTH : PSO_SYNTH_LITE].Get());
+            bindUavArr(ub, 0, L4.decIn.Get(), xeSpread_ ? 2u : 3u);
+            if (xeSpread_) bindUavTex2D(ub, 1, xeSpread_.Get(), true);
+            cmd_->SetPipelineState(psos_[xeSpread_ ? PSO_XE_PACK16 : ((xeMask_ & 4u) ? PSO_XE_SYNTH : PSO_SYNTH_LITE)].Get());
             cmd_->SetComputeRootConstantBufferView(0, pushCb(&scb, sizeof(scb)));
             setTables(sb, ub);
             cmd_->Dispatch(DivCeil(L4.w, 8), DivCeil(L4.h, 8), 1);
@@ -1949,9 +2019,19 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
         const uint32_t ub = descCursor; descCursor += 2;
         bindSrvTex2D(sb, 0, d12SharedA_.Get());
         bindSrvTex2D(sb, 1, d12SharedB_.Get());
-        bindSrvArr(sb, 2, L4.decIn.Get(), 3u); // packed_4 + guide_lr
+        bindSrvArr(sb, 2, L4.decIn.Get(), xeSpread_ ? 2u : 3u);
+        if (xeSpread_) bindSrvTex2D(sb, 4, xeSpread_.Get(), true);
         bindUavTex2D(ub, 0, d12SharedOut_.Get());
-        cmd_->SetPipelineState(psos_[(xeMask_ & 8u) ? PSO_XE_WARP : PSO_BILATERAL_WARP].Get());
+        const bool early = (xeMask_ & 8u) != 0;
+        const bool mid = (xeMask_ & 32u) && wcb.tParam == 0.5f;
+        PsoId warpPso = early ? PSO_XE_WARP : PSO_BILATERAL_WARP;
+        if (xeSpread_) {
+            warpPso = mid ? (early ? PSO_XE_R16MIDEARLY : PSO_XE_R16MIDWARP)
+                          : (early ? PSO_XE_R16FULLEARLY : PSO_XE_R16FULLWARP);
+        } else if (mid) {
+            warpPso = early ? PSO_XE_MIDEARLY : PSO_XE_MIDWARP;
+        }
+        cmd_->SetPipelineState(psos_[warpPso].Get());
         cmd_->SetComputeRootConstantBufferView(0, pushCb(&wcb, sizeof(wcb)));
         setTables(sb, ub);
         cmd_->Dispatch(DivCeil(outW_, 8), DivCeil(outH_, 8), 1);
@@ -2030,6 +2110,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
         ResetHistory();
         return false;
     }
+    const auto outStart = std::chrono::steady_clock::now();
     const HRESULT hrWait11 = d11Ctx4->Wait(d11Fence_.Get(), fenceVal_);
     if (FAILED(hrWait11)) {
         LOGW("IfrNetD3D12: Generate d11->Wait failed (hr=0x%08X, removed=0x%08X)",
@@ -2048,6 +2129,8 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba) {
     }
     d11Ctx_->Flush();
     d11OutDoneFence_ = fenceVal_;
+    submitOutMs_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-outStart).count();
+    ++submitOutCount_;
     return true;
 }
 

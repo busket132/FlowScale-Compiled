@@ -121,6 +121,22 @@ private:
         PSO_XE_D4_IN, PSO_XE_D4_OUT,
         PSO_XE_D8_IN, PSO_XE_D8_OUT,
         PSO_XE_SYNTH, PSO_XE_WARP, PSO_XE_S8,
+        PSO_XE_D16BUILD,
+        PSO_XE_D16PROJ,
+        PSO_XE_D16OUT,
+        PSO_XE_D32BUILD,
+        PSO_XE_D32PROJ,
+        PSO_XE_D32OUT,
+        PSO_XE_COARSEDW,
+        PSO_XE_S16,
+        PSO_XE_S32,
+        PSO_XE_PACK16,
+        PSO_XE_MIDWARP,
+        PSO_XE_MIDEARLY,
+        PSO_XE_R16FULLWARP,
+        PSO_XE_R16FULLEARLY,
+        PSO_XE_R16MIDWARP,
+        PSO_XE_R16MIDEARLY,
         PSO_COUNT
     };
 
@@ -172,7 +188,12 @@ private:
     CPtr<ID3D12GraphicsCommandList> cmd_;
     CPtr<ID3D12RootSignature>       rootSig_;
     std::array<CPtr<ID3D12PipelineState>, PSO_COUNT> psos_;
-    uint32_t xeMask_ = 0; // v10 only: d4=1, d8=2, synth=4, warp=8, experimental s8=16
+    uint32_t xeMask_ = 0; // v10 only; see docs/XEOPT_RU.md
+    CPtr<ID3D12Resource> xeSpread_;
+    double submitInMs_ = 0., submitOutMs_ = 0.;
+    uint32_t submitInCount_ = 0, submitOutCount_ = 0;
+    double slotSumMs_ = 0., slotMaxMs_ = 0.;
+    uint32_t slotCalls_ = 0, slotSlow_ = 0;
     uint32_t                        descSize_ = 0;
 
     // Zero-copy D3D11 <-> D3D12 shared textures & fence

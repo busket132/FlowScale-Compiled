@@ -39,6 +39,22 @@ RWTexture2DArray<float16_t4> gOut1         : register(u1); // Optional secondary
 
 SamplerState gLinearClamp : register(s0);
 
+// Compile-time constants apply AFTER cbuffer declarations (unchanged register ABI).
+#ifdef XE_COARSE_LEVEL
+#define gFeatCh 40u
+#define gMidCh 32u
+#define gOutCh 21u
+#define gOutKernel 3u
+#define gCtxInCh 16u
+#if XE_COARSE_LEVEL == 32
+#define gInCh 117u
+#define gLevelFlags 9u
+#else
+#define gInCh 111u
+#define gLevelFlags 10u
+#endif
+#endif
+
 // Shared tile for 3x3 depthwise convolution (8x8 + 2*dil halo: 10x10 for dil=1, 12x12 for dil=2)
 groupshared float16_t4 gsDwTile[12][12];
 

@@ -11,6 +11,9 @@ cbuffer WarpCb : register(b0) {
     float  _pad;
 };
 
+#ifdef XE_R16
+Texture2D<float> gSpreadIn : register(t4);
+#endif
 Texture2D<float4>           gPrevRgb     : register(t0);
 Texture2D<float4>           gCurRgb      : register(t1);
 Texture2DArray<float16_t4>  gPacked2     : register(t2); // v7: 2 slices packed_2; v8: 3 slices packed_4 (+ guide_lr)
@@ -211,12 +214,19 @@ void CS_BilateralUpsampleAndWarp(uint3 tid : SV_DispatchThreadID) {
     // Fast hardware-bilinear upsample of packed_4 + motion-boundary spread marker (slice 2.y)
     float4 acc0 = float4(gPacked2.SampleLevel(gLinearClamp, float3(uv0, 0.0f), 0));
     float4 acc1 = float4(gPacked2.SampleLevel(gLinearClamp, float3(uv0, 1.0f), 0));
+#ifdef XE_R16
+    const float flowSpread = (float)(float16_t)gSpreadIn.SampleLevel(gLinearClamp, uv0, 0);
+#else
     const float flowSpread = (float)gPacked2.SampleLevel(gLinearClamp, float3(uv0, 2.0f), 0).y;
+#endif
 
-    // Scale cached midpoint flow (t=0.5) to requested time t
+#ifdef XE_MID
+    const float tClamped = 0.5f, sA = 1.0f, sB = 1.0f;
+#else
     const float tClamped = saturate(gTParam);
     const float sA = 2.0f * tClamped;
     const float sB = 2.0f * (1.0f - tClamped);
+#endif
 
     float2 f01 = acc0.xy * gFlowScale * sA;
     float2 f10 = acc0.zw * gFlowScale * sB;
@@ -266,7 +276,13 @@ void CS_BilateralUpsampleAndWarp(uint3 tid : SV_DispatchThreadID) {
         float maxDiff = 0.0f;
         [unroll]
         for (uint k = 0; k < 4u; ++k) {
+#ifdef XE_MID
+            // One root per candidate keeps the original rounded-distance tie break.
+            float4 delta = cf[k] - cf[idxA];
+            float d = sqrt(max(dot(delta.xy,delta.xy),dot(delta.zw,delta.zw)));
+#else
             float d = max(length(cf[k].xy - cf[idxA].xy), length(cf[k].zw - cf[idxA].zw));
+#endif
             if (d > maxDiff) {
                 maxDiff = d;
                 idxB = k;
@@ -314,10 +330,14 @@ void CS_BilateralUpsampleAndWarp(uint3 tid : SV_DispatchThreadID) {
     const float3 resGated = resFull * (occ * failFade * midWeight);
 
     const float maskSig = SigmoidF(maskLogit);
+#ifdef XE_MID
+    const float blendA = maskSig;
+#else
     const float wa = maskSig * (1.0f - tClamped);
     const float wb = (1.0f - maskSig) * tClamped;
     const float blendA = wa / max(wa + wb, 1e-5f);
 
+#endif
     const float3 outWarp = saturate(wA * blendA + wB * (1.0f - blendA) + resGated);
 
     const float  flowMag = max(length(f01), length(f10));
