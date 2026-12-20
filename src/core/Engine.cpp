@@ -224,6 +224,7 @@ bool Engine::EnsureFrameGen(const Settings& s) {
         frameGen_.ApplySettings(s.fgQuality, s.artifactSuppression, s.gridDensity);
         frameGen_.SetNeuralConfig(s.flowScale, s.neuralPerformance);
         frameGen_.SetNeuralHlsl(s.neuralHlsl);
+        frameGen_.SetGuardView(s.guardView);
         return true;
     } catch (const std::exception& e) {
         LOGE("FrameGen initialization exception: %s", e.what());

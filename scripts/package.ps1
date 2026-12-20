@@ -24,6 +24,10 @@ foreach ($shader in $shaders) {
         throw "Missing or stale shader: $compiledPath. Rebuild before packaging."
     }
 }
+foreach ($entry in 'CS_GuardTest','CS_GuardTestR16') {
+    $file = Join-Path $BuildDir "shaders/d3d12/$entry.cso"
+    if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing $file" }
+}
 # Fail fast if a local incremental build omitted the optional XeOpt binaries.
 foreach ($kernel in 'D4In','D4Out','D8In','D8Out','Synth','Warp','S8','D16Build','D16Proj','D16Out','D32Build','D32Proj','D32Out','CoarseDW','S16','S32','Pack16','MidWarp','MidEarly','R16FullWarp','R16FullEarly','R16MidWarp','R16MidEarly') {
     $file = Join-Path $BuildDir "shaders/d3d12/CS_Xe$kernel.cso"

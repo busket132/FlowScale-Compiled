@@ -242,7 +242,7 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
         // Existing native controls keep the old HFONT until explicitly updated.
         const int controlIds[] = { IDC_GPU, IDC_FGMODE, IDC_FPS_CAP, IDC_PRESENT_MODE,
-                                   IDC_PACING, IDC_OVERLAY_MODE, IDC_PRESET_NAME };
+                                   IDC_PACING, IDC_OVERLAY_MODE, IDC_PRESET_NAME, IDC_GUARD_VIEW };
         for (int id : controlIds) {
             if (HWND control = GetDlgItem(h, id))
                 SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(gfont_), TRUE);
@@ -333,6 +333,18 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_COMMAND: {
         const int id = LOWORD(wp), code = HIWORD(wp);
+        if (code == CBN_SELCHANGE && id == IDC_GUARD_VIEW) {
+            const int view = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_GUARD_VIEW));
+            if (!building_ && view >= 0 && view <= 3) {
+                guardView_ = view;
+                if (Engine::I().Running()) {
+                    Settings current;
+                    CollectSettings(current);
+                    Engine::I().ApplySettings(current);
+                }
+            }
+            return 0;
+        }
         if (code == CBN_SELCHANGE && id == IDC_GPU) {
             // Device changes require a full D3D/WGC/Presenter rebuild; the GPU
             // selector is disabled while running and takes effect on next start.
@@ -653,6 +665,7 @@ void MainWindow::Layout() {
         MoveChild(IDC_PACING, mx + Dp(lay::PanelPad) + half + halfGap, p + Dp(48), half, Dp(26));
         geo_.slFlowScale = { mx + Dp(lay::PanelPad), p + Dp(106),
                              mx + mw - Dp(lay::PanelPad), p + Dp(126) };
+        MoveChild(IDC_GUARD_VIEW, mx + Dp(126), p + Dp(137), mw - Dp(199), Dp(150));
         geo_.swNeuralHlsl = { mx + mw - Dp(lay::PanelPad) - sw, p + Dp(142),
                               mx + mw - Dp(lay::PanelPad),      p + Dp(142) + Dp(20) };
         geo_.swNeuralPerf = { mx + mw - Dp(lay::PanelPad) - sw, p + Dp(176),
@@ -718,6 +731,10 @@ void MainWindow::BuildChildren() {
     mk(L"COMBOBOX", combo, IDC_PRESENT_MODE);
     mk(L"COMBOBOX", combo, IDC_FGMODE);
     mk(L"COMBOBOX", combo, IDC_PACING);
+    mk(L"COMBOBOX", combo, IDC_GUARD_VIEW);
+    for (auto label : {L"Guards: Original", L"Guards: No HUD Guard",
+                       L"Guards: No Boundary", L"Guards: Both off"})
+        ComboBox_AddString(GetDlgItem(hwnd_, IDC_GUARD_VIEW), label);
     mk(L"COMBOBOX", combo, IDC_OVERLAY_MODE);
     mk(L"EDIT", DWORD(WS_BORDER) | DWORD(ES_CENTER) | DWORD(ES_NUMBER), IDC_FPS_CAP);
     SetDlgItemTextW(hwnd_, IDC_FPS_CAP, L"0");
@@ -865,8 +882,8 @@ void MainWindow::PaintMain() {
         const float sliderNorm = std::clamp((ui_.flowScale - 0.25f) / 0.75f, 0.0f, 1.0f);
         DrawSlider(geo_.slFlowScale, sliderNorm, hover_ == HIT_SL_FLOW_SCALE || drag_ == HIT_SL_FLOW_SCALE);
 
-        Txt({ mx + Dp(lay::PanelPad), p + Dp(138), geo_.swNeuralHlsl.left - Dp(8), p + Dp(160) },
-            L"Neural HLSL (FlowMaskLite)", fLabel_,
+        Txt({ mx + Dp(lay::PanelPad), p + Dp(138), mx + Dp(119), p + Dp(160) },
+            L"Neural HLSL", fLabel_,
             ui_.neuralHlsl ? pal::Text : pal::Text2);
         DrawSwitch(geo_.swNeuralHlsl, ui_.neuralHlsl, hover_ == HIT_SW_NEURAL_HLSL);
 
@@ -957,6 +974,7 @@ void MainWindow::SyncComboSelections() {
     ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_GPU), gpuSelection);
     ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_PRESENT_MODE), int(ui_.presentMode));
     ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_FGMODE), int(ui_.fgMode));
+    ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_GUARD_VIEW), guardView_);
     ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_PACING), int(ui_.pacingPreset));
     ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_OVERLAY_MODE), int(ui_.overlayMode));
     SetDlgItemInt(hwnd_, IDC_FPS_CAP, UINT(std::max(0, ui_.fpsCap)), FALSE);
@@ -964,6 +982,7 @@ void MainWindow::SyncComboSelections() {
 
 void MainWindow::CollectSettings(Settings& s) const {
     s = ui_;
+    s.guardView = static_cast<uint32_t>(guardView_);
 #if defined(FS_SURFACE_LIVE_AB)
     s.surfaceLiveAb = surfaceLiveAb_;
 #endif

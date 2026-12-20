@@ -21,6 +21,7 @@ struct Settings {
     OverlayMode overlayMode = OverlayMode::Basic;
     bool       predictive = false;        // adds one evenly spaced generated frame per source interval
     bool       generatedOnlyOutput = false; // diagnostic: submit only FrameGen-rendered textures
+    uint32_t   guardView = 0; // v10 diagnostic only, never serialized
     bool       captureDiagnostics = false;  // dump one source pair, generated samples and flow maps
     bool       neuralHlsl = true;           // use native HLSL neural interpolation (FlowMaskLite)
     float      flowScale = 0.75f;           // 0.25..1.00: neural flow grid scale (like lsfg-vk)

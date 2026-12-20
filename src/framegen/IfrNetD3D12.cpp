@@ -735,6 +735,7 @@ bool IfrNetD3D12::CreateRootSigAndPsos(const std::wstring& csoDir) {
         L"CS_PostWarpSynthLite.cso",
         L"CS_ConvexUpsampleAndWarp.cso",
         L"CS_BilateralUpsampleAndWarp.cso",
+        L"CS_GuardTest.cso", L"CS_GuardTestR16.cso",
         L"CS_XeD4In.cso", L"CS_XeD4Out.cso",
         L"CS_XeD8In.cso", L"CS_XeD8Out.cso",
         L"CS_XeSynth.cso", L"CS_XeWarp.cso", L"CS_XeS8.cso",
@@ -757,6 +758,7 @@ bool IfrNetD3D12::CreateRootSigAndPsos(const std::wstring& csoDir) {
     };
 
     auto isRequired = [&](uint32_t id) -> bool {
+        if (id == PSO_GUARD_TEST || id == PSO_GUARD_TEST_R16) return false;
         if (id >= PSO_XE_D4_IN) return false;
         if (archId_ == 11) {
             return id == PSO_ENC_FAST_CONV4X4S4 || id == PSO_ENC_CONV3X3 ||
@@ -794,6 +796,7 @@ bool IfrNetD3D12::CreateRootSigAndPsos(const std::wstring& csoDir) {
     static_assert(sizeof(xeBits)/sizeof(xeBits[0]) == PSO_COUNT - PSO_XE_D4_IN);
     const uint32_t requested = xeMask_;
     for (uint32_t i = 0; i < PSO_COUNT; ++i) {
+        if (archId_ != 10 && (i == PSO_GUARD_TEST || i == PSO_GUARD_TEST_R16)) continue;
         const uint32_t bit = i >= PSO_XE_D4_IN ? xeBits[i - PSO_XE_D4_IN] : 0u;
         if (bit && !(xeMask_ & bit)) continue;
         std::vector<uint8_t> bytecode;
@@ -1476,10 +1479,18 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
     return true;
 }
 
-bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba, bool allowDeferred) {
+bool IfrNetD3D12::HasGuardViews() const {
+    return ready_ && archId_ == 10 && psos_[xeSpread_ ? PSO_GUARD_TEST_R16 : PSO_GUARD_TEST].Get();
+}
+
+bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba, bool allowDeferred, uint32_t guardView) {
     if (pendingDst_) return false;
     if (!ready_ || !hasA_ || !hasB_ || !dstD3D11Rgba) return false;
 
+    if (guardView && !HasGuardViews()) {
+        LOGW("Guard test PSO unavailable, rebuild shaders/d3d12");
+        return false;
+    }
     D3D11_TEXTURE2D_DESC dstDesc{};
     dstD3D11Rgba->GetDesc(&dstDesc);
     if (static_cast<uint32_t>(dstDesc.Format) != outFormat_) {
@@ -2084,6 +2095,10 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba, bool allowDe
                           : (early ? PSO_XE_R16FULLEARLY : PSO_XE_R16FULLWARP);
         } else if (mid) {
             warpPso = early ? PSO_XE_MIDEARLY : PSO_XE_MIDWARP;
+        }
+        if (isV10 && guardView > 0 && guardView <= 6) {
+            wcb.pad = static_cast<float>(guardView);
+            warpPso = xeSpread_ ? PSO_GUARD_TEST_R16 : PSO_GUARD_TEST;
         }
         cmd_->SetPipelineState(psos_[warpPso].Get());
         cmd_->SetComputeRootConstantBufferView(0, pushCb(&wcb, sizeof(wcb)));

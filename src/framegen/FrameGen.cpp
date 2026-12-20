@@ -1986,6 +1986,51 @@ bool FrameGen::DumpDiagnosticSegment(const std::wstring& directory,
         bool saved = save(a_.rgba.Get(), L"source_A.bmp");
         saved = save(b_.rgba.Get(), L"source_B.bmp") && saved;
         std::ofstream meta(outputDirectory / "neural_pair.txt");
+        if (ifrNet_.IsReady() && ifrNet_.ArchId() == 10) {
+            // Reuse the same D3D12 pair and midpoint flow for all comparisons.
+            const wchar_t* files[] = {L"generated_01_t_0.500.bmp", L"no_hud.bmp",
+                L"no_boundary.bmp", L"both_off.bmp", L"hud_lock.bmp",
+                L"boundary_choice.bmp", L"motion_raw.bmp"};
+            meta << "FSNW=10 D3D12 midpoint=0.5 flow=" << ifrNet_.FlowWidth() << "x"
+                 << ifrNet_.FlowHeight() << " xe=" << ifrNet_.XeMask()
+                 << " live_view=" << guardView_ << " interval_ms="
+                 << (sourceCaptureB-sourceCaptureA)*1000.0 << "\n"
+                 << "0 original, 1 no HUD, 2 no boundary, 3 both off\n"
+                 << "4 HUD weight; 5 red/green = candidate A/B, black = unchanged\n"
+                 << "6 pre-selection B-A displacement: RG=0.5+xy/64, B=length/32 (clipped)\n";
+            for (uint32_t view = 0; view < 7; ++view) {
+                if (!ifrNet_.Generate(0.5, out_.Get(), false, view)) {
+                    LOGW("Guard replay failed at view %u", view);
+                    return false;
+                }
+                saved = save(out_.Get(), files[view]) && saved;
+            }
+            meta.flush();
+            if (!saved || !meta.good()) return false;
+            std::ofstream page(outputDirectory / "compare.html");
+            page << R"HTML(<!doctype html><meta charset="utf-8"><title>FlowScale | t=0.5</title>
+<style>body{margin:0;background:#14181e;color:white;font:14px system-ui}
+nav{position:fixed;inset:0 0 auto;padding:10px;background:#202733}
+button{color:white;background:#37455a;border:0;border-radius:4px;padding:7px;margin:2px;cursor:pointer}
+.active{background:#086a69}img{display:block;image-rendering:pixelated}</style>
+<nav></nav><main></main><script>
+const bar=document.querySelector('nav'), box=document.querySelector('main');
+const labels=['Original','No HUD','No boundary','Both off','HUD lock','Boundary','Motion','Source A','Source B'];
+const names=['generated_01_t_0.500','no_hud','no_boundary','both_off','hud_lock','boundary_choice','motion_raw','source_A','source_B'];
+let zoom=1,selected=0;
+function button(label,fn){const b=document.createElement('button');b.textContent=label;b.onclick=fn;bar.append(b);return b}
+function show(i){selected=i;buttons.forEach((b,j)=>b.classList.toggle('active',i===j));
+images.forEach((im,j)=>im.style.display=i===j?'block':'none')}
+const images=names.map(n=>{const im=new Image();im.src=n+'.bmp';box.append(im);return im});
+const buttons=labels.map((n,i)=>button((i+1)+' '+n,()=>show(i)));
+for(const z of [1,2,4])button(z+'x',()=>{const x=scrollX+innerWidth/2,y=scrollY+innerHeight/2-bar.offsetHeight;
+images.forEach(im=>im.width=images[0].naturalWidth*z);
+scrollTo(x*z/zoom-innerWidth/2,y*z/zoom-innerHeight/2+bar.offsetHeight);zoom=z});
+onkeydown=e=>{if(/^[1-9]$/.test(e.key))show(+e.key-1)};
+onresize=()=>box.style.paddingTop=bar.offsetHeight+'px';onresize();show(0);
+</script>)HTML";
+            return page.flush().good();
+        }
         meta << "FSNW=" << neuralHlslVersion_ << " grid=" << neuralArrW_ << "x" << neuralArrH_
              << " performance=" << neuralPerformance_ << " midpoint=0.5 interval_ms="
              << (sourceCaptureB-sourceCaptureA)*1000.0 << "\n";
@@ -2336,7 +2381,7 @@ bool FrameGen::GenerateInto(double t, ID3D11UnorderedAccessView* destinationUav,
             destinationUav->GetResource(dstRes.GetAddressOf());
             CPtr<ID3D11Texture2D> dstTex;
             if (dstRes && SUCCEEDED(dstRes->QueryInterface(IID_PPV_ARGS(dstTex.GetAddressOf())))) {
-                const bool ok = ifrNet_.Generate(t, dstTex.Get(), allowDeferred);
+                const bool ok = ifrNet_.Generate(t, dstTex.Get(), allowDeferred, guardView_);
                 const auto tm = ifrNet_.Timings();
                 flowGpuMs_  = tm.encMs + tm.decMs;
                 blendGpuMs_ = tm.warpMs;
@@ -2452,6 +2497,13 @@ bool FrameGen::GenerateOptical(double t, ID3D11UnorderedAccessView* destinationU
     return true;
 }
 
+
+void FrameGen::SetGuardView(uint32_t view) {
+    if (!neuralHlslEnabled_ || !ifrNet_.HasGuardViews() || view > 3)
+        view = 0;
+    if (guardView_ != view) LOGI("FlowFastNet v10 guard view=%u", view);
+    guardView_ = view;
+}
 
 void FrameGen::SetNeuralHlsl(bool enable) {
     neuralHlslEnabled_ = enable;
@@ -3483,6 +3535,7 @@ void FrameGen::Shutdown() {
     diagnosticMask_.Reset(); diagnosticMetrics_.Reset();
     diagnosticMaskUav_.Reset(); diagnosticMetricsUav_.Reset();
     cb_.Reset(); globalMotionCb_.Reset(); flowPropagateCb_.Reset();
+    guardView_ = 0;
     neuralHlslEnabled_ = false;
     neuralHlslReady_ = false;
     neuralHlslInitAttempted_ = false;

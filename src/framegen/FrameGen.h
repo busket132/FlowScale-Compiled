@@ -127,6 +127,7 @@ public:
     enum class Mode { Flow, Neural };
     void SetMode(Mode mode) { mode_ = mode; }
     void SetNeuralHlsl(bool enable);
+    void SetGuardView(uint32_t view);
     void SetNeuralConfig(float flowScale, bool performanceMode);
     Mode GetMode() const { return mode_; }
 
@@ -276,6 +277,7 @@ private:
     bool InitNeuralHlsl();
     void RebuildNeuralGridTextures();
     bool DispatchNeuralHlsl(double t, ID3D11UnorderedAccessView* destinationUav, uint32_t debugView = 0);
+    uint32_t guardView_ = 0;
     bool neuralHlslEnabled_ = false;
     float neuralFlowScale_ = 0.75f;
     bool neuralPerformance_ = false;
