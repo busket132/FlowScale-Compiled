@@ -13,7 +13,7 @@ static const wchar_t* kOverlayNames[] = { L"Basic", L"Extended" };
 
 std::string Settings::ToJson() const {
     json j;
-    j["settingsVersion"] = 15;
+    j["settingsVersion"] = 14;
     j["fgMode"]       = static_cast<int>(fgMode);
     j["fgQuality"]    = static_cast<int>(fgQuality);
     j["presentMode"]  = static_cast<int>(presentMode);
@@ -25,7 +25,6 @@ std::string Settings::ToJson() const {
     j["neuralHlsl"] = neuralHlsl;
     j["flowScale"] = flowScale;
     j["neuralPerformance"] = neuralPerformance;
-    j["motionVerify"] = motionVerify;
     j["gridDensity"] = gridDensity;
     j["artifactSup"]  = artifactSuppression;
     j["hud"]          = showHud;
@@ -75,8 +74,6 @@ void Settings::FromJson(const std::string& text) {
         flowScale = std::clamp(v.get<float>(), 0.25f, 1.0f);
     if (auto v = get("neuralPerformance"); v.is_boolean())
         neuralPerformance = v.get<bool>();
-    if (auto v = get("motionVerify"); v.is_boolean())
-        motionVerify = v.get<bool>();
     if (auto v = get("gridDensity"); v.is_number_integer()) gridDensity = std::clamp(v.get<int>(),0,3);
     if (auto v = get("artifactSup"); v.is_number())     artifactSuppression = std::clamp(v.get<float>(), 0.0f, 1.0f);
     if (auto v = get("hud");     v.is_boolean())        showHud    = v.get<bool>();
