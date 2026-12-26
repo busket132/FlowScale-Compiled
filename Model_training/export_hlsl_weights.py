@@ -744,117 +744,29 @@ def export_fastnet_v12(ckpt: dict, out: Path, fp16: bool = True):
     return dict(version=12,experts=k,offsets=offsets,crc32=crc)
 
 
-
-MOTION_INSPECTOR_LAYERS: list[tuple[str, str, int, int]] = [
-    ("inspector.enc.0",  "pw1x1", 24, 16),  # Layer 23
-    ("inspector.enc.2",  "dw3x3", 16, 16),  # Layer 24 (pad=1, dil=1, linear)
-    ("inspector.enc.3",  "dw3x3", 16, 16),  # Layer 25 (pad=2, dil=2, linear)
-    ("inspector.enc.4",  "pw1x1", 16, 16),  # Layer 26 (LeakyReLU 0.1)
-    ("inspector.head.0", "pw1x1", 32, 16),  # Layer 27 (LeakyReLU 0.1)
-    ("inspector.head.2", "pw1x1", 16,  1),  # Layer 28 (raw logit)
-]
-assert len(MOTION_INSPECTOR_LAYERS) == 6
-
-
-def export_motion_verify_v13(
-    ckpt: dict,
-    out: Path,
-    fp16: bool = True,
-    backbone_only: bool = False,
-) -> dict[str, Any]:
-    """Export MotionVerify V1.3 / V1.3.2 (MotionNet: FlowFastNetV5 K=1 + MotionInspector).
-
-    When backbone_only=False (default):
-      Writes FSNW v13 (29 layers = 23 backbone layers with 6x6 stem + 6 MotionInspector layers).
-    When backbone_only=True:
-      Writes FSNW v12 (23 backbone layers with 6x6 stem, K=1).
-    """
-    import tempfile
-
+def export_motion_verify_as_v12(ckpt: dict, out: Path, fp16: bool = True) -> dict[str, Any]:
+    """Extract the 23-layer FlowFastNetV5 K=1 backbone from a motion_verify_v13 checkpoint
+    and export it as single-pass FSNW v12 (full XeOpt + BilateralWarp + Static HUD Guard)."""
     sd = ckpt["state"]
-    stem = int(ckpt.get("stem_kernel", sd["backbone.enc.s4.weight"].shape[-1]))
-    if stem not in (4, 6):
-        raise ValueError(f"Unsupported motion_verify stem_kernel={stem}; expected 4 or 6")
-
-    bb_layers = [("backbone." + name, kind, cin, cout) for (name, kind, cin, cout) in FASTNET_V10_LAYERS]
-    layers = bb_layers if backbone_only else (bb_layers + MOTION_INSPECTOR_LAYERS)
-    version = 12 if backbone_only else 13
-    dtype = np.float16 if fp16 else np.float32
-
-    chunks: list[np.ndarray] = []
-    offsets: list[int] = [0]
-    for index, (name, kind, cin, cout) in enumerate(layers):
-        if name + ".weight" not in sd or name + ".bias" not in sd:
-            raise KeyError(f"Missing expected MotionVerify tensor: {name}.weight / .bias")
-        w = _to_np(sd[name + ".weight"]).astype(np.float32)
-        b = _to_np(sd[name + ".bias"]).astype(np.float32)
-
-        def check(wshape, bshape=(cout,)):
-            if w.shape != wshape or b.shape != bshape:
-                raise ValueError(f"{name}: got {w.shape}, {b.shape}; expected {wshape}, {bshape}")
-
-        if index == 0:
-            check((24, 3, stem, stem))
-            if stem == 4:
-                w = np.pad(w, ((0, 0), (0, 0), (1, 1), (1, 1)))
-            v = np.pad(w.transpose(0, 2, 3, 1), ((0, 0), (0, 0), (0, 0), (0, 1)))
-            chunk = np.concatenate([b.reshape(-1, 4), v.reshape(-1, 4)]).astype(dtype)
-        elif kind == "pw1x1":
-            check((cout, cin, 1, 1))
-            chunk = pack_pw1x1(w, b, dtype=dtype)
-        elif kind == "dw3x3":
-            check((cout, 1, 3, 3))
-            chunk = pack_dw3x3(w, b, dtype=dtype)
-        elif kind == "conv3x3":
-            check((cout, cin, 3, 3))
-            chunk = pack_conv3x3(w, b, dtype=dtype)
-        else:
-            raise ValueError(f"Unknown layer kind: {kind}")
-
-        if not np.isfinite(chunk).all():
-            raise ValueError(f"Non-finite packed value at {name}")
-        chunks.append(chunk)
-        offsets.append(offsets[-1] + len(chunk))
-
-    data = np.concatenate(chunks).astype("<f2" if fp16 else "<f4", copy=False).tobytes()
-    crc = zlib.crc32(data) & 0xFFFFFFFF
-    header = struct.pack("<4s7I", b"FSNW", version, version, 1, int(fp16), offsets[-1], crc, len(layers))
-    out.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=out.parent, delete=False) as tmp:
-        tmp.write(header + struct.pack(f"<{len(offsets)}I", *offsets) + data)
-    temp = Path(tmp.name)
-    try:
-        temp.replace(out)
-    finally:
-        temp.unlink(missing_ok=True)
-
-    kb = out.stat().st_size / 1024.0
-    label = "FlowFastNet v5 (backbone-only)" if backbone_only else "MotionVerify V1.3.2"
-    print(
-        f"Exported {out} (FSNW v{version} | {label} | {'FP16' if fp16 else 'FP32'} | "
-        f"layers={len(layers)} | {offsets[-1]} vec4s | {kb:.1f} KB | crc32=0x{crc:08X})"
-    )
-    return {
-        "version": version,
+    bb_sd = {k[len("backbone."):]: v for k, v in sd.items() if k.startswith("backbone.")}
+    if "enc.s4.weight" not in bb_sd:
+        raise KeyError("Missing backbone.enc.s4.weight in motion_verify_v13 checkpoint")
+    stem = int(ckpt.get("stem_kernel", bb_sd["enc.s4.weight"].shape[-1]))
+    v5_ckpt = {
+        "arch": "fastnet_v5",
+        "v5_revision": 1,
         "experts": 1,
-        "fp16": fp16,
-        "total_vec4s": offsets[-1],
-        "crc32": crc,
-        "offsets": offsets,
-        "file_bytes": out.stat().st_size,
+        "stem_kernel": stem,
+        "state": bb_sd,
     }
+    return export_fastnet_v12(v5_ckpt, out, fp16=fp16)
 
 
-def export_checkpoint(ckpt: dict, out: Path, fp16: bool = True, backbone_only: bool = False) -> None:
+def export_checkpoint(ckpt: dict, out: Path, fp16: bool = True) -> None:
     sd = ckpt["state"]
-    is_motion_verify = (
-        ckpt.get("arch") == "motion_verify_v13"
-        or ("backbone.enc.s4.weight" in sd and "inspector.enc.0.weight" in sd)
-    )
-    if is_motion_verify:
-        export_motion_verify_v13(ckpt, out, fp16=fp16, backbone_only=backbone_only)
+    if ckpt.get("arch") == "motion_verify_v13" or ("backbone.enc.s4.weight" in sd and "inspector.enc.0.weight" in sd):
+        export_motion_verify_as_v12(ckpt, out, fp16=fp16)
         return
-
     if ckpt.get("arch") == "fastnet_v5":
         export_fastnet_v12(ckpt,out,fp16)
         return
@@ -898,13 +810,13 @@ def main() -> None:
     ap.add_argument("--ckpt", type=Path, default=Path("runs/ifrnet_v1/best.pt"))
     ap.add_argument("--out", type=Path, default=Path("neural_hlsl_weights.bin"))
     ap.add_argument("--fp32", action="store_true", help="Export in FP32 instead of FP16 (debug only).")
-    ap.add_argument("--backbone-only", action="store_true", help="For motion_verify_v13 checkpoints, export only the 23-layer backbone as FSNW v12.")
     args = ap.parse_args()
 
     if args.ckpt.resolve() == args.out.resolve() or args.out.suffix.lower() in (".pt",".pth"):
         ap.error("Choose a separate .bin file as output")
     ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=True)
-    export_checkpoint(ckpt, args.out, fp16=(not args.fp32), backbone_only=args.backbone_only)
+    # FSNW v12 is natively supported by the patched FlowScale D3D12 runtime with full XeOpt.
+    export_checkpoint(ckpt, args.out, fp16=(not args.fp32))
 
 
 if __name__ == "__main__":
