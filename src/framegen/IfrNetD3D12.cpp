@@ -1055,7 +1055,8 @@ bool IfrNetD3D12::CreatePyramidResources(uint32_t flowW, uint32_t flowH) {
 }
 
 bool IfrNetD3D12::Resize(uint32_t outW, uint32_t outH, float flowScale) {
-    if (pendingDst_ || !WaitD3D12Idle()) return false;
+    pendingDst_.Reset();
+    if (!WaitD3D12Idle()) return false;
     outW_ = outW;
     outH_ = outH;
     flowScale_ = std::clamp(flowScale, 0.25f, 1.0f);
@@ -2206,12 +2207,14 @@ bool IfrNetD3D12::CopyOutput(ID3D11Texture2D* dstD3D11Rgba, uint64_t produced) {
         return false;
     }
     const auto outStart = std::chrono::steady_clock::now();
-    const HRESULT hrWait11 = d11Ctx4->Wait(d11Fence_.Get(), produced);
-    if (FAILED(hrWait11)) {
-        LOGW("IfrNetD3D12: Generate d11->Wait failed (hr=0x%08X, removed=0x%08X)",
-             static_cast<unsigned>(hrWait11), static_cast<unsigned>(d12Dev_->GetDeviceRemovedReason()));
-        ResetHistory();
-        return false;
+    if (d12Fence_->GetCompletedValue() < produced) {
+        const HRESULT hrWait11 = d11Ctx4->Wait(d11Fence_.Get(), produced);
+        if (FAILED(hrWait11)) {
+            LOGW("IfrNetD3D12: Generate d11->Wait failed (hr=0x%08X, removed=0x%08X)",
+                 static_cast<unsigned>(hrWait11), static_cast<unsigned>(d12Dev_->GetDeviceRemovedReason()));
+            ResetHistory();
+            return false;
+        }
     }
     d11Ctx_->CopyResource(dstD3D11Rgba, d11SharedOut_.Get());
     ++fenceVal_;

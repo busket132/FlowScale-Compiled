@@ -2,7 +2,7 @@
 #include <cstdint>
 
 namespace fs::gpu {
-inline constexpr unsigned DefaultMode = 2u;
+inline constexpr unsigned DefaultMode = 4u;
 // 0 legacy admission, 1/2 bounded, 3/4 bounded with deferred x2 copy.
 // Even nonzero modes use the compute queue if the driver supports it.
 constexpr bool Compute(unsigned mode) { return mode == 2 || mode == 4; }

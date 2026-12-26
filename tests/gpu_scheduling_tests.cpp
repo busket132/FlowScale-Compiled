@@ -5,7 +5,7 @@
 
 int main() {
     using namespace fs::gpu;
-    static_assert(DefaultMode == 2 && Compute(DefaultMode) && !Deferred(DefaultMode));
+    static_assert(DefaultMode == 4 && Compute(DefaultMode) && Deferred(DefaultMode));
     // Exercise every possible first successful attempt and full failure.
     for (unsigned initial=0; initial<=4; ++initial) {
         const unsigned limit = (initial==2 || initial==4) ? 4u : 2u;

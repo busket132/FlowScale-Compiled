@@ -803,9 +803,9 @@ void Engine::PresentLoop(std::stop_token st) {
             const bool fixedSchedule = s.fgMode != FgMode::Off && !adaptive &&
                 !s.predictive && !requestedGeneratedOnlyOutput;
             const bool capturePending = !wgcStats || wgcStats->PendingCount() != 0;
-            const bool pressure = frameGen_.PendingOutput() ||
-                (fixedSchedule && capturePending &&
-                 !frameGen_.CanSubmitPair(static_cast<unsigned>(FrameFactor(s.fgMode))));
+            const bool pressure = capturePending && (frameGen_.PendingOutput() ||
+                (fixedSchedule &&
+                 !frameGen_.CanSubmitPair(static_cast<unsigned>(FrameFactor(s.fgMode)))));
             if (pressure) {
                 if (blockedAt == 0.) { blockedAt = Timer::Now(); ++gpuDeferrals; }
                 if (Timer::Now()-blockedAt > 5.) throw std::runtime_error("Neural admission timeout");
@@ -1092,7 +1092,7 @@ void Engine::PresentLoop(std::stop_token st) {
                                 continue;
                             }
                             const bool queued = queueGenerated(scheduled.t, scheduled.pts, captureTime,
-                                fixedSchedule && s.fgMode == FgMode::X2 && !activeCaptureDiagnostics &&
+                                fixedSchedule && s.fgMode == FgMode::X2 &&
                                 intermediate && schedule.count == 2
 #if defined(FS_SURFACE_LIVE_AB)
                                                                , surfaceLiveEligible
