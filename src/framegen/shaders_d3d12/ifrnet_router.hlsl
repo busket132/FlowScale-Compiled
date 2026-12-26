@@ -83,7 +83,7 @@ void CS_FrameRouter(uint gtid : SV_GroupIndex) {
     }
 
     // Layer 1: Linear(144->32 for v7, 120->32 for v8) + LeakyReLU(0.1)
-    const uint base0 = gLayerOffsets[isV8 ? L8_ROUTER_0 : L_ROUTER_0];
+    const uint base0 = gLayerOffsets[isV12 ? L12_ROUTER_0 : (isV8 ? L8_ROUTER_0 : L_ROUTER_0)];
     float4 hid[8]; // 32ch = 8 vec4s
     [unroll]
     for (uint os = 0; os < 8; ++os) {
@@ -101,7 +101,7 @@ void CS_FrameRouter(uint gtid : SV_GroupIndex) {
     }
 
     // Layer 2: Linear(32 -> K) + Softmax
-    const uint base2 = gLayerOffsets[isV8 ? L8_ROUTER_2 : L_ROUTER_2];
+    const uint base2 = gLayerOffsets[isV12 ? L12_ROUTER_2 : (isV8 ? L8_ROUTER_2 : L_ROUTER_2)];
     const uint os2 = (gExperts + 3u) / 4u;
     float logits[8];
     float maxL = -1e30f;
@@ -139,7 +139,17 @@ void CS_BlendCondConvWeights(uint3 tid : SV_DispatchThreadID) {
     uint layerId;
     uint localIdx;
     uint slabSize;
-    if (isV8) {
+    if (isV12) {
+        if (idx < MOE12_OFF_D16) {
+            layerId = L12_MOE_SRC_D32; localIdx = idx - MOE12_OFF_D32; slabSize = 264;
+        } else if (idx < MOE12_OFF_D8) {
+            layerId = L12_MOE_SRC_D16; localIdx = idx - MOE12_OFF_D16; slabSize = 264;
+        } else if (idx < MOE12_OFF_D4) {
+            layerId = L12_MOE_SRC_D8;  localIdx = idx - MOE12_OFF_D8;  slabSize = 264;
+        } else {
+            layerId = L12_MOE_SRC_D4;  localIdx = idx - MOE12_OFF_D4;  slabSize = 150;
+        }
+    } else if (isV8) {
         if (idx < MOE8_OFF_D16) {
             layerId = L8_D32_MOE; localIdx = idx - MOE8_OFF_D32; slabSize = 410;
         } else if (idx < MOE8_OFF_D8) {

@@ -99,10 +99,12 @@ private:
     static constexpr uint32_t kNumLayersV8  = 29;
     static constexpr uint32_t kNumLayersV9  = 18;
     static constexpr uint32_t kNumLayersV10 = 23;
-    static constexpr uint32_t kNumLayersV12 = 23;
+    static constexpr uint32_t kNumLayersV12   = 23;
+    static constexpr uint32_t kNumLayersV12K4 = 25;
     static constexpr uint32_t kNumLayersV13 = 29;
     static constexpr uint32_t kMoeVec4V7   = 1658;
     static constexpr uint32_t kMoeVec4V8   = 929;
+    static constexpr uint32_t kMoeVec4V12  = 942;
     static constexpr uint32_t kMaxExperts  = 8;
     static constexpr uint32_t kRingSize    = 4;
     static constexpr uint32_t kTsPerSlot   = 24;
@@ -183,7 +185,8 @@ private:
     };
     void PollTimestamps(FrameCtx& slot);
     bool AcquireSlot(FrameCtx** outSlot);
-    bool UsesMoe() const { return archId_ == 7 || archId_ == 8; }
+    bool IsV12Moe() const { return archId_ == 12 && experts_ > 1; }
+    bool UsesMoe() const { return archId_ == 7 || archId_ == 8 || IsV12Moe(); }
     bool IsFastNet() const { return archId_ == 9 || archId_ == 10 || archId_ == 11 || archId_ == 12 || archId_ == 13; }
     bool IsXeOptCompatible() const { return archId_ == 10 || archId_ == 12 || archId_ == 13; }
     bool IsTemporal() const { return archId_ == 11; }
@@ -257,6 +260,8 @@ private:
     uint32_t moeVec4s_ = kMoeVec4V7;
     uint32_t experts_ = 4;
     uint32_t totalVec4s_ = 0;
+    uint32_t weightsBufElems_ = 0;
+    uint32_t layerOffsetElems_ = 0;
     bool     ready_ = false;
     bool     hasA_ = false;
     bool     hasB_ = false;

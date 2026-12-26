@@ -647,7 +647,7 @@ bool IfrNetD3D12::LoadFsnwWeights(const std::wstring& path) {
     const bool validV9  = (version == 9  && archId == 9  && numLayers == kNumLayersV9);
     const bool validV10 = (version == 10 && archId == 10 && numLayers == kNumLayersV10);
     const bool validV11 = (version == 11 && archId == 11 && numLayers == kNumLayersV10);
-    const bool validV12 = (version == 12 && archId == 12 && numLayers == kNumLayersV12 && experts == 1u);
+    const bool validV12 = (version == 12 && archId == 12 && ((experts == 1u && numLayers == kNumLayersV12) || (experts > 1u && numLayers == kNumLayersV12K4)));
     const bool validV13 = (version == 13 && archId == 13 && numLayers == kNumLayersV13 && experts == 1u);
     if ((!validV7 && !validV8 && !validV9 && !validV10 && !validV11 && !validV12 && !validV13) || experts < 1 || experts > kMaxExperts) {
         LOGW("IfrNetD3D12: Not a valid FSNW v7..v13 file (v=%u arch=%u layers=%u experts=%u)",
@@ -674,35 +674,61 @@ bool IfrNetD3D12::LoadFsnwWeights(const std::wstring& path) {
     }
 
     archId_ = archId;
-    numLayers_ = numLayers;
-    moeVec4s_ = UsesMoe() ? ((archId == 8) ? kMoeVec4V8 : kMoeVec4V7) : 0u;
     experts_ = experts;
+    numLayers_ = numLayers;
+    moeVec4s_ = UsesMoe() ? (IsV12Moe() ? kMoeVec4V12 : ((archId == 8) ? kMoeVec4V8 : kMoeVec4V7)) : 0u;
     totalVec4s_ = totalVec4s;
+    weightsBufElems_ = totalVec4s_ + (IsV12Moe() ? kMoeVec4V12 : 0u);
+    layerOffsetElems_ = numLayers_ + 1u + (IsV12Moe() ? 4u : 0u);
+    const size_t weightsBufBytes = static_cast<size_t>(weightsBufElems_) * 8u;
+    const size_t offsetBufBytes  = static_cast<size_t>(layerOffsetElems_) * sizeof(uint32_t);
 
-    weightsBuf_ = CreateGpuBuffer(d12Dev_.Get(), payloadBytes, D3D12_HEAP_TYPE_DEFAULT,
+    weightsBuf_ = CreateGpuBuffer(d12Dev_.Get(), weightsBufBytes, D3D12_HEAP_TYPE_DEFAULT,
                                   D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
-    layerOffsetsBuf_ = CreateGpuBuffer(d12Dev_.Get(), tableBytes, D3D12_HEAP_TYPE_DEFAULT,
+    layerOffsetsBuf_ = CreateGpuBuffer(d12Dev_.Get(), offsetBufBytes, D3D12_HEAP_TYPE_DEFAULT,
                                        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
-    auto upW = CreateGpuBuffer(d12Dev_.Get(), payloadBytes, D3D12_HEAP_TYPE_UPLOAD,
+    auto upW = CreateGpuBuffer(d12Dev_.Get(), weightsBufBytes, D3D12_HEAP_TYPE_UPLOAD,
                                D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
-    auto upO = CreateGpuBuffer(d12Dev_.Get(), tableBytes, D3D12_HEAP_TYPE_UPLOAD,
+    auto upO = CreateGpuBuffer(d12Dev_.Get(), offsetBufBytes, D3D12_HEAP_TYPE_UPLOAD,
                                D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
     if (!weightsBuf_ || !layerOffsetsBuf_ || !upW || !upO) return false;
 
+    std::vector<uint32_t> offs(layerOffsetElems_, 0u);
+    std::memcpy(offs.data(), raw.data() + tableOffset, tableBytes);
+
     void* p = nullptr;
     upW->Map(0, nullptr, &p);
-    std::memcpy(p, raw.data() + payloadOff, payloadBytes);
+    auto* dstW = static_cast<uint8_t*>(p);
+    std::memcpy(dstW, raw.data() + payloadOff, payloadBytes);
+    if (IsV12Moe()) {
+        // Append active blended PW slots (942 vec4s) after totalVec4s_, initialized from Expert 0,
+        // and store original expert-slab offsets at indices 26..29 for CS_BlendCondConvWeights.
+        static constexpr uint32_t kPwLayers[4] = { 6u, 10u, 14u, 18u };
+        static constexpr uint32_t kPwSlabs[4]  = { 264u, 264u, 264u, 150u };
+        uint32_t activeOff = totalVec4s_;
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t srcBase = offs[kPwLayers[i]];
+            offs[26u + static_cast<uint32_t>(i)] = srcBase;
+            offs[kPwLayers[i]] = activeOff;
+            if (static_cast<size_t>(srcBase + kPwSlabs[i]) <= static_cast<size_t>(totalVec4s_)) {
+                std::memcpy(dstW + static_cast<size_t>(activeOff) * 8u,
+                            raw.data() + payloadOff + static_cast<size_t>(srcBase) * 8u,
+                            static_cast<size_t>(kPwSlabs[i]) * 8u);
+            }
+            activeOff += kPwSlabs[i];
+        }
+    }
     upW->Unmap(0, nullptr);
 
     upO->Map(0, nullptr, &p);
-    std::memcpy(p, raw.data() + tableOffset, tableBytes);
+    std::memcpy(p, offs.data(), offsetBufBytes);
     upO->Unmap(0, nullptr);
 
     auto& initSlot = ring_[0];
     initSlot.alloc->Reset();
     cmd_->Reset(initSlot.alloc.Get(), nullptr);
-    cmd_->CopyBufferRegion(weightsBuf_.Get(), 0, upW.Get(), 0, payloadBytes);
-    cmd_->CopyBufferRegion(layerOffsetsBuf_.Get(), 0, upO.Get(), 0, tableBytes);
+    cmd_->CopyBufferRegion(weightsBuf_.Get(), 0, upW.Get(), 0, weightsBufBytes);
+    cmd_->CopyBufferRegion(layerOffsetsBuf_.Get(), 0, upO.Get(), 0, offsetBufBytes);
     D3D12_RESOURCE_BARRIER bars[2] = {
         TransitionBarrier(weightsBuf_.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
         TransitionBarrier(layerOffsetsBuf_.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
@@ -767,7 +793,8 @@ bool IfrNetD3D12::CreateRootSigAndPsos(const std::wstring& csoDir) {
                    id == PSO_BUILD_D32 || id == PSO_BUILD_LVL ||
                    id == PSO_DEC_INPROJ || id == PSO_FAST_DECLVL_IN ||
                    id == PSO_FAST_DEC_DWPWOUT || id == PSO_DEC_OUT ||
-                   id == PSO_SYNTH_LITE || id == PSO_BILATERAL_WARP;
+                   id == PSO_SYNTH_LITE || id == PSO_BILATERAL_WARP ||
+                   (IsV12Moe() && (id == PSO_ROUTER || id == PSO_BLEND_MOE));
         }
         if (archId_ == 11) {
             return id == PSO_ENC_FAST_CONV4X4S4 || id == PSO_ENC_CONV3X3 ||
@@ -1217,7 +1244,7 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
         cmd_->SetComputeRootDescriptorTable(2, gu);
     };
 
-    const uint32_t numOffsetElems = numLayers_ + 1u;
+    const uint32_t numOffsetElems = layerOffsetElems_;
 
     if (IsFastNet()) {
         // v9/v10/v11/v12/v13 FastEncoder (3 dispatches for v9, 4 dispatches for v10..v13):
@@ -1227,7 +1254,7 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
             EncCb cb{ { flowW_, flowH_ }, { lvls_[1].w, lvls_[1].h }, 1, 6, 24, 0, 0, 4, { 0, 0 } };
             const uint32_t sb = descCursor; descCursor += 8;
             const uint32_t ub = descCursor; descCursor += 2;
-            bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+            bindSrvBuf(sb, 0, weightsBuf_.Get(), weightsBufElems_, 8);
             bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
             bindSrvTex2D(sb, 2, d12SharedB_.Get());
             bindUavArr(ub, 0, lvls_[1].featB.Get(), 6);
@@ -1246,7 +1273,7 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
             EncCb cb{ { lvls_[1].w, lvls_[1].h }, { lvls_[2].w, lvls_[2].h }, 6, 8, 32, 1, 0, 2, { 0, 0 } };
             const uint32_t sb = descCursor; descCursor += 8;
             const uint32_t ub = descCursor; descCursor += 2;
-            bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+            bindSrvBuf(sb, 0, weightsBuf_.Get(), weightsBufElems_, 8);
             bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
             bindSrvArr(sb, 3, lvls_[1].featB.Get(), 6);
             bindUavArr(ub, 0, lvls_[2].featB.Get(), 8);
@@ -1264,7 +1291,7 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
             EncCb cb{ { lvls_[2].w, lvls_[2].h }, { lvls_[3].w, lvls_[3].h }, 8, 10, 40, 2, 0, 2, { 0, 0 } };
             const uint32_t sb = descCursor; descCursor += 8;
             const uint32_t ub = descCursor; descCursor += 2;
-            bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+            bindSrvBuf(sb, 0, weightsBuf_.Get(), weightsBufElems_, 8);
             bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
             bindSrvArr(sb, 3, lvls_[2].featB.Get(), 8);
             bindUavArr(ub, 0, lvls_[3].featB.Get(), 10);
@@ -1282,7 +1309,7 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
             EncCb cb{ { lvls_[3].w, lvls_[3].h }, { lvls_[4].w, lvls_[4].h }, 10, 10, 40, 3, 0, 2, { 0, 0 } };
             const uint32_t sb = descCursor; descCursor += 8;
             const uint32_t ub = descCursor; descCursor += 2;
-            bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+            bindSrvBuf(sb, 0, weightsBuf_.Get(), weightsBufElems_, 8);
             bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
             bindSrvArr(sb, 3, lvls_[3].featB.Get(), 10);
             bindUavArr(ub, 0, lvls_[4].featB.Get(), 10);
@@ -1300,7 +1327,7 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
         EncCb cb{ { flowW_, flowH_ }, { lvls_[0].w, lvls_[0].h }, 1, 4, 16, 0, 0, 2, { 0, 0 } };
         const uint32_t sb = descCursor; descCursor += 8;
         const uint32_t ub = descCursor; descCursor += 2;
-        bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+        bindSrvBuf(sb, 0, weightsBuf_.Get(), weightsBufElems_, 8);
         bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
         bindSrvTex2D(sb, 2, d12SharedB_.Get());
         bindUavArr(ub, 0, encTmpS1_.Get(), 4);
@@ -1318,7 +1345,7 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
             EncCb cb{ { lvls_[0].w, lvls_[0].h }, { lvls_[1].w, lvls_[1].h }, 4, 6, 24, 1, 0, 2, { 0, 0 } };
             const uint32_t sb = descCursor; descCursor += 8;
             const uint32_t ub = descCursor; descCursor += 2;
-            bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+            bindSrvBuf(sb, 0, weightsBuf_.Get(), weightsBufElems_, 8);
             bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
             bindSrvArr(sb, 3, encTmpS1_.Get(), 4);
             bindUavArr(ub, 0, lvls_[1].featB.Get(), 6);
@@ -1342,7 +1369,7 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
                           inSl, outSl, kEncChV8[i], kEncLayerV8[i - 2][0], 0, 2, { 0, 0 } };
                 const uint32_t sb = descCursor; descCursor += 8;
                 const uint32_t ub = descCursor; descCursor += 2;
-                bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+                bindSrvBuf(sb, 0, weightsBuf_.Get(), weightsBufElems_, 8);
                 bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
                 bindSrvArr(sb, 3, lvls_[i - 1].featB.Get(), inSl);
                 bindUavArr(ub, 0, encTmp_[i - 1].Get(), outSl);
@@ -1359,7 +1386,7 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
                           outSl, outSl, kEncChV8[i], kEncLayerV8[i - 2][1], 0, 1, { 0, 0 } };
                 const uint32_t sb = descCursor; descCursor += 8;
                 const uint32_t ub = descCursor; descCursor += 2;
-                bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+                bindSrvBuf(sb, 0, weightsBuf_.Get(), weightsBufElems_, 8);
                 bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
                 bindSrvArr(sb, 3, encTmp_[i - 1].Get(), outSl);
                 bindUavArr(ub, 0, lvls_[i].featB.Get(), outSl);
@@ -1377,7 +1404,7 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
             EncCb cb{ { lvls_[0].w, lvls_[0].h }, { lvls_[0].w, lvls_[0].h }, 4, 4, 16, 1, 2, 1, { 0, 0 } };
             const uint32_t sb = descCursor; descCursor += 8;
             const uint32_t ub = descCursor; descCursor += 2;
-            bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+            bindSrvBuf(sb, 0, weightsBuf_.Get(), weightsBufElems_, 8);
             bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
             bindSrvArr(sb, 3, encTmpS1_.Get(), 4);
             bindUavArr(ub, 0, lvls_[0].featB.Get(), 4);
@@ -1400,7 +1427,7 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
                           inSl, outSl, kEncCh[i], kEncLayer[i - 1][0], 0, 2, { 0, 0 } };
                 const uint32_t sb = descCursor; descCursor += 8;
                 const uint32_t ub = descCursor; descCursor += 2;
-                bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+                bindSrvBuf(sb, 0, weightsBuf_.Get(), weightsBufElems_, 8);
                 bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
                 bindSrvArr(sb, 3, lvls_[i - 1].featB.Get(), inSl);
                 bindUavArr(ub, 0, encTmp_[i - 1].Get(), outSl);
@@ -1416,7 +1443,7 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
                           outSl, outSl, kEncCh[i], kEncLayer[i - 1][1], 0, 1, { 0, 0 } };
                 const uint32_t sb = descCursor; descCursor += 8;
                 const uint32_t ub = descCursor; descCursor += 2;
-                bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+                bindSrvBuf(sb, 0, weightsBuf_.Get(), weightsBufElems_, 8);
                 bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
                 bindSrvArr(sb, 3, encTmp_[i - 1].Get(), outSl);
                 bindUavArr(ub, 0, lvls_[i].featB.Get(), outSl);
@@ -1432,13 +1459,13 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
 
     }
 
-    // 4. FrameRouter + CondConv MoE weight blend once both A and B are present (v7/v8 only)
+    // 4. FrameRouter + CondConv MoE weight blend once both A and B are present (v7/v8/v12 K>1)
     if (hasA_ && UsesMoe()) {
-        const uint32_t slices32 = (archId_ == 8) ? 10u : 12u;
+        const uint32_t slices32 = (archId_ == 8 || archId_ == 12) ? 10u : 12u;
         RouterCb rcb{ { lvls_[4].w, lvls_[4].h }, experts_, archId_ };
         const uint32_t sb = descCursor; descCursor += 8;
         const uint32_t ub = descCursor; descCursor += 2;
-        bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+        bindSrvBuf(sb, 0, weightsBuf_.Get(), weightsBufElems_, 8);
         bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
         bindSrvArr(sb, 2, lvls_[4].featA.Get(), slices32);
         bindSrvArr(sb, 3, lvls_[4].featB.Get(), slices32);
@@ -1454,6 +1481,22 @@ bool IfrNetD3D12::OnNewRealFrame(ID3D11Texture2D* realFrameRgba) {
         cmd_->Dispatch(DivCeil(moeVec4s_, 64), 1, 1);
         auto b2 = UavBarrier(activeMoeBuf_.Get());
         cmd_->ResourceBarrier(1, &b2);
+        if (IsV12Moe()) {
+            // Copy blended PW weights (942 vec4s = 7.5 KB) into weightsBuf_ tail so all XeOpt shaders
+            // read them transparently through gLayerOffsets[6,10,14,18] with zero extra per-pixel FLOPs.
+            D3D12_RESOURCE_BARRIER preCopy[2] = {
+                TransitionBarrier(activeMoeBuf_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                TransitionBarrier(weightsBuf_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+            };
+            cmd_->ResourceBarrier(2, preCopy);
+            cmd_->CopyBufferRegion(weightsBuf_.Get(), static_cast<UINT64>(totalVec4s_) * 8u,
+                                   activeMoeBuf_.Get(), 0, static_cast<UINT64>(kMoeVec4V12) * 8u);
+            D3D12_RESOURCE_BARRIER postCopy[2] = {
+                TransitionBarrier(weightsBuf_.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                TransitionBarrier(activeMoeBuf_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            };
+            cmd_->ResourceBarrier(2, postCopy);
+        }
     }
 
     if (tsHeap_ && slot.tsReadback) {
@@ -1515,7 +1558,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba, bool allowDe
     auto& slot = *slotPtr;
     const uint32_t tsBase = static_cast<uint32_t>(&slot - ring_.data()) * kTsPerSlot;
     const bool runDecoder = !midFlowValid_;
-    const uint32_t numOffsetElems = numLayers_ + 1u;
+    const uint32_t numOffsetElems = layerOffsetElems_;
 
     if (FAILED(slot.alloc->Reset()) || FAILED(cmd_->Reset(slot.alloc.Get(), nullptr))) {
         LOGW("IfrNetD3D12: Generate alloc/cmd Reset failed");
@@ -1658,7 +1701,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba, bool allowDe
                 {
                     const uint32_t sb = descCursor; descCursor += 8;
                     const uint32_t ub = descCursor; descCursor += 2;
-                    bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+                    bindSrvBuf(sb, 0, weightsBuf_.Get(), weightsBufElems_, 8);
                     bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
                     bindSrvArr(sb, 3, L.featA.Get(), featSl);
                     bindSrvArr(sb, 4, L.featB.Get(), featSl);
@@ -1688,7 +1731,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba, bool allowDe
                 {
                     const uint32_t sb = descCursor; descCursor += 8;
                     const uint32_t ub = descCursor; descCursor += 2;
-                    bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+                    bindSrvBuf(sb, 0, weightsBuf_.Get(), weightsBufElems_, 8);
                     bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
                     bindSrvArr(sb, 6, L.decIn.Get(), inSl);
                     bindUavArr(ub, 0, L.decH.Get(), midSl);
@@ -1702,7 +1745,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba, bool allowDe
                 {
                     const uint32_t sb = descCursor; descCursor += 8;
                     const uint32_t ub = descCursor; descCursor += 2;
-                    bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+                    bindSrvBuf(sb, 0, weightsBuf_.Get(), weightsBufElems_, 8);
                     bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
                     bindSrvArr(sb, 6, L.decH.Get(), midSl);
                     bindUavArr(ub, 0, L.decHR.Get(), midSl);
@@ -1716,7 +1759,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba, bool allowDe
                 {
                     const uint32_t sb = descCursor; descCursor += 8;
                     const uint32_t ub = descCursor; descCursor += 2;
-                    bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+                    bindSrvBuf(sb, 0, weightsBuf_.Get(), weightsBufElems_, 8);
                     bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
                     bindSrvArr(sb, 6, L.decHR.Get(), midSl);
                     if ((sp.flags & 1u) == 0u) {
@@ -1756,7 +1799,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba, bool allowDe
                 {
                     const uint32_t sb = descCursor; descCursor += 8;
                     const uint32_t ub = descCursor; descCursor += 2;
-                    bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+                    bindSrvBuf(sb, 0, weightsBuf_.Get(), weightsBufElems_, 8);
                     bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
                     bindSrvArr(sb, 3, L.featA.Get(), featSl);
                     bindSrvArr(sb, 4, L.featB.Get(), featSl);
@@ -1775,7 +1818,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba, bool allowDe
                 {
                     const uint32_t sb = descCursor; descCursor += 8;
                     const uint32_t ub = descCursor; descCursor += 2;
-                    bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+                    bindSrvBuf(sb, 0, weightsBuf_.Get(), weightsBufElems_, 8);
                     bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
                     bindSrvArr(sb, 6, L.decH.Get(), midSl);
                     bindSrvArr(sb, 7, L.priorUp.Get(), 2u);
@@ -1798,7 +1841,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba, bool allowDe
             SynthCb scb{ { L4.w, L4.h }, 20u, 0u };
             const uint32_t sb = descCursor; descCursor += 8;
             const uint32_t ub = descCursor; descCursor += 2;
-            bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+            bindSrvBuf(sb, 0, weightsBuf_.Get(), weightsBufElems_, 8);
             bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
             bindSrvTex2D(sb, 2, d12SharedA_.Get());
             bindSrvTex2D(sb, 3, d12SharedB_.Get());
@@ -1844,7 +1887,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba, bool allowDe
             {
                 const uint32_t sb = descCursor; descCursor += 8;
                 const uint32_t ub = descCursor; descCursor += 2;
-                bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+                bindSrvBuf(sb, 0, weightsBuf_.Get(), weightsBufElems_, 8);
                 bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
                 bindSrvArr(sb, 3, L.featA.Get(), featSl);
                 bindSrvArr(sb, 4, L.featB.Get(), featSl);
@@ -1869,7 +1912,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba, bool allowDe
                 const uint32_t dstSl = (sp.outK == 1u) ? 6u : midSl;
                 const uint32_t sb = descCursor; descCursor += 8;
                 const uint32_t ub = descCursor; descCursor += 2;
-                bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+                bindSrvBuf(sb, 0, weightsBuf_.Get(), weightsBufElems_, 8);
                 bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
                 bindSrvArr(sb, 6, L.decH.Get(), midSl);
                 if (sp.outK == 1u) {
@@ -1888,7 +1931,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba, bool allowDe
             if (sp.outK != 1u) {
                 const uint32_t sb = descCursor; descCursor += 8;
                 const uint32_t ub = descCursor; descCursor += 2;
-                bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+                bindSrvBuf(sb, 0, weightsBuf_.Get(), weightsBufElems_, 8);
                 bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
                 bindSrvArr(sb, 6, L.decHR.Get(), midSl);
                 bindUavArr(ub, 0, L.decOut.Get(), 6u);
@@ -1909,7 +1952,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba, bool allowDe
             SynthCb scb{ { L4.w, L4.h }, 15u, 0u };
             const uint32_t sb = descCursor; descCursor += 8;
             const uint32_t ub = descCursor; descCursor += 2;
-            bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+            bindSrvBuf(sb, 0, weightsBuf_.Get(), weightsBufElems_, 8);
             bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
             bindSrvTex2D(sb, 2, d12SharedA_.Get());
             bindSrvTex2D(sb, 3, d12SharedB_.Get());
@@ -1948,7 +1991,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba, bool allowDe
             {
                 const uint32_t sb = descCursor; descCursor += 8;
                 const uint32_t ub = descCursor; descCursor += 2;
-                bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+                bindSrvBuf(sb, 0, weightsBuf_.Get(), weightsBufElems_, 8);
                 bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
                 bindSrvBuf(sb, 2, activeMoeBuf_.Get(), moeVec4s_, 8);
                 bindSrvArr(sb, 3, L.featA.Get(), featSl);
@@ -1978,7 +2021,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba, bool allowDe
             {
                 const uint32_t sb = descCursor; descCursor += 8;
                 const uint32_t ub = descCursor; descCursor += 2;
-                bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+                bindSrvBuf(sb, 0, weightsBuf_.Get(), weightsBufElems_, 8);
                 bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
                 bindSrvArr(sb, 6, L.decIn.Get(), inSl);
                 bindUavArr(ub, 0, L.decH.Get(), midSl);
@@ -1995,7 +2038,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba, bool allowDe
                 ID3D12Resource* dstRes = isV8 ? L.decHR.Get() : L.decR1.Get();
                 const uint32_t sb = descCursor; descCursor += 8;
                 const uint32_t ub = descCursor; descCursor += 2;
-                bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+                bindSrvBuf(sb, 0, weightsBuf_.Get(), weightsBufElems_, 8);
                 bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
                 bindSrvBuf(sb, 2, activeMoeBuf_.Get(), moeVec4s_, 8);
                 bindSrvArr(sb, 6, L.decH.Get(), midSl);
@@ -2012,7 +2055,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba, bool allowDe
             if (!isV8) {
                 const uint32_t sb = descCursor; descCursor += 8;
                 const uint32_t ub = descCursor; descCursor += 2;
-                bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+                bindSrvBuf(sb, 0, weightsBuf_.Get(), weightsBufElems_, 8);
                 bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
                 bindSrvArr(sb, 6, L.decH.Get(), midSl);
                 bindSrvArr(sb, 7, L.decR1.Get(), midSl);
@@ -2029,7 +2072,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba, bool allowDe
             {
                 const uint32_t sb = descCursor; descCursor += 8;
                 const uint32_t ub = descCursor; descCursor += 2;
-                bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+                bindSrvBuf(sb, 0, weightsBuf_.Get(), weightsBufElems_, 8);
                 bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
                 bindSrvArr(sb, 6, L.decHR.Get(), midSl);
                 if ((sp.flags & 1u) == 0u) {
@@ -2054,7 +2097,7 @@ bool IfrNetD3D12::Generate(double t, ID3D11Texture2D* dstD3D11Rgba, bool allowDe
             SynthCb scb{ { L4.w, L4.h }, 26u, 0u };
             const uint32_t sb = descCursor; descCursor += 8;
             const uint32_t ub = descCursor; descCursor += 2;
-            bindSrvBuf(sb, 0, weightsBuf_.Get(), totalVec4s_, 8);
+            bindSrvBuf(sb, 0, weightsBuf_.Get(), weightsBufElems_, 8);
             bindSrvBuf(sb, 1, layerOffsetsBuf_.Get(), numOffsetElems, 4);
             bindSrvTex2D(sb, 2, d12SharedA_.Get());
             bindSrvTex2D(sb, 3, d12SharedB_.Get());

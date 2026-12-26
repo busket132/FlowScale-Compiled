@@ -81,6 +81,19 @@ static const uint MOE8_OFF_D8     = 674;
 static const uint MOE8_OFF_D4     = 824;
 static const uint MOE8_TOTAL_VEC4 = 929;
 
+// FSNW v12 (FlowFastNetV5 K=4) Router & MoE layout (25 layers + 4 appended src-offset slots at 26..29)
+static const uint L12_ROUTER_0      = 23;  // Linear (120 -> 32)
+static const uint L12_ROUTER_2      = 24;  // Linear (32 -> K)
+static const uint L12_MOE_SRC_D32   = 26;  // Expert slabs for layer 6  (d32.pw: 32->32, 264 vec4/expert)
+static const uint L12_MOE_SRC_D16   = 27;  // Expert slabs for layer 10 (d16.pw: 32->32, 264 vec4/expert)
+static const uint L12_MOE_SRC_D8    = 28;  // Expert slabs for layer 14 (d8.pw:  32->32, 264 vec4/expert)
+static const uint L12_MOE_SRC_D4    = 29;  // Expert slabs for layer 18 (d4.pw:  24->24, 150 vec4/expert)
+static const uint MOE12_OFF_D32     = 0;
+static const uint MOE12_OFF_D16     = 264;
+static const uint MOE12_OFF_D8      = 528;
+static const uint MOE12_OFF_D4      = 792;
+static const uint MOE12_TOTAL_VEC4  = 942;
+
 // ===========================================================================
 // FSNW v9 (FlowFastNet, arch_id = 9, 18 layers, zero-MoE)
 // ===========================================================================
