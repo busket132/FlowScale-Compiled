@@ -92,12 +92,17 @@ public:
     uint32_t Experts() const { return experts_; }
     uint32_t FlowWidth() const { return flowW_; }
     uint32_t FlowHeight() const { return flowH_; }
+    void     SetMotionVerify(bool enabled);
+    bool     IsMotionVerifyEnabled() const { return motionVerifyEnabled_; }
+    bool     HasMotionVerify() const { return archId_ == 13; }
 
 private:
     static constexpr uint32_t kNumLayersV7  = 43;
     static constexpr uint32_t kNumLayersV8  = 29;
     static constexpr uint32_t kNumLayersV9  = 18;
     static constexpr uint32_t kNumLayersV10 = 23;
+    static constexpr uint32_t kNumLayersV12 = 23;
+    static constexpr uint32_t kNumLayersV13 = 29;
     static constexpr uint32_t kMoeVec4V7   = 1658;
     static constexpr uint32_t kMoeVec4V8   = 929;
     static constexpr uint32_t kMaxExperts  = 8;
@@ -109,6 +114,12 @@ private:
         PSO_ENC_S1_DWPW,
         PSO_ENC_CONV3X3,
         PSO_ENC_FAST_CONV4X4S4,
+        PSO_ENC_FAST_CONV6X6S4,
+        PSO_MV_ENC,
+        PSO_MV_DW1,
+        PSO_MV_DW2PW,
+        PSO_MV_SELECT,
+        PSO_MV_WARP,
         PSO_ROUTER,
         PSO_BLEND_MOE,
         PSO_BUILD_D32,
@@ -180,7 +191,7 @@ private:
     void PollTimestamps(FrameCtx& slot);
     bool AcquireSlot(FrameCtx** outSlot);
     bool UsesMoe() const { return archId_ == 7 || archId_ == 8; }
-    bool IsFastNet() const { return archId_ == 9 || archId_ == 10 || archId_ == 11; }
+    bool IsFastNet() const { return archId_ == 9 || archId_ == 10 || archId_ == 11 || archId_ == 12 || archId_ == 13; }
     bool IsTemporal() const { return archId_ == 11; }
 
     // Host D3D11 pointers (non-owning)
@@ -233,6 +244,12 @@ private:
 
     // Pyramid levels: [0]=1/2 (v7 only), [1]=1/4, [2]=1/8, [3]=1/16, [4]=1/32 (v7/v8 only)
     std::array<LevelRes, 5> lvls_;
+    std::array<LevelRes, 5> lvlsLow_; // FSNW v13 low-scale (0.5x) pyramid for MotionVerify
+    CPtr<ID3D12Resource> mvTmp0_;     // MotionInspector enc.0 out (4 slices FP16, mvW x mvH)
+    CPtr<ID3D12Resource> mvTmp1_;     // MotionInspector enc.2 out (4 slices FP16, mvW x mvH)
+    CPtr<ID3D12Resource> mvEmbLo_;    // MotionInspector Lo emb (4 slices FP16, mvW x mvH)
+    CPtr<ID3D12Resource> mvEmbHi_;    // MotionInspector Hi emb (4 slices FP16, mvW x mvH)
+    CPtr<ID3D12Resource> mvSelOut_;   // Selected flow + mask (2 slices FP16, mvW x mvH)
     CPtr<ID3D12Resource> encTmpS1_; // Intermediate at 1/2 res after s1.0 (v7/v8 only)
     std::array<CPtr<ID3D12Resource>, 4> encTmp_; // Intermediates for s2..s5 (v7) or s2..s4 (v8: [1..3])
 
@@ -246,6 +263,8 @@ private:
     uint32_t outFormat_ = 28;  // DXGI_FORMAT_R8G8B8A8_UNORM (matches FrameGen output)
     uint32_t outW_ = 0, outH_ = 0;
     uint32_t flowW_ = 0, flowH_ = 0;
+    uint32_t lowW_ = 0, lowH_ = 0;
+    uint32_t mvW_ = 0, mvH_ = 0;
     float    flowScale_ = 0.60f;
     uint32_t archId_ = 7;
     uint32_t numLayers_ = kNumLayersV7;
@@ -256,6 +275,10 @@ private:
     bool     hasA_ = false;
     bool     hasB_ = false;
     bool     midFlowValid_ = false;
+    bool     motionVerifyEnabled_ = true;
+    bool     hasLowA_ = false;
+    bool     hasLowB_ = false;
+    bool     midFlowUsesMv_ = false;
     CPtr<ID3D12Resource> prevD32Flow_; // FSNW v11 temporal flow prior [f01.xy, f10.xy] at 1/32 (1 slice FP16)
     bool     hasPrevFlow_ = false;
     uint64_t realPairSeq_ = 0;

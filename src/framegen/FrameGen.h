@@ -127,7 +127,7 @@ public:
     enum class Mode { Flow, Neural };
     void SetMode(Mode mode) { mode_ = mode; }
     void SetNeuralHlsl(bool enable);
-    void SetNeuralConfig(float flowScale, bool performanceMode);
+    void SetNeuralConfig(float flowScale, bool performanceMode, bool motionVerify = true);
     Mode GetMode() const { return mode_; }
 
     // Non-blocking D3D11 timestamp measurements (EMA, milliseconds).
@@ -279,6 +279,7 @@ private:
     bool neuralHlslEnabled_ = false;
     float neuralFlowScale_ = 0.75f;
     bool neuralPerformance_ = false;
+    bool motionVerify_ = true;
     bool neuralPyramidValid_ = false;
     uint32_t neuralPriorW_ = 0, neuralPriorH_ = 0;
     bool neuralHlslReady_ = false;

@@ -285,3 +285,50 @@ void CS_FastEnc_Conv4x4S4(uint3 tid : SV_DispatchThreadID) {
         gFeatOut[uint3(tid.xy, os2)] = LeakyRelu01(acc[os2]);
     }
 }
+
+// Entry 5 (FSNW v12/v13 / FlowFastNet v5 & MotionVerify): s4 — Conv6x6 stride=4 pad=1 from RGB -> 24ch (6 slices) + LeakyReLU(0.1)
+// Exact zero-padding outside [0, gSrcSize-1] matching PyTorch Conv2d(3, 24, kernel_size=6, stride=4, padding=1).
+[numthreads(8, 8, 1)]
+void CS_FastEnc_Conv6x6S4(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= gDstSize.x || tid.y >= gDstSize.y) return;
+
+    const uint base = gLayerOffsets[gLayerId];
+    const uint wStart = base + 6u; // 6 bias vec4s for 24ch
+    const float2 invSrc = 1.0f / float2(gSrcSize);
+    const int2 srcBase = int2(tid.xy) * 4 - int2(1, 1);
+    const int2 srcSz = int2(gSrcSize);
+
+    float16_t4 acc[6];
+    [unroll]
+    for (uint os0 = 0u; os0 < 6u; ++os0) {
+        acc[os0] = gWeights[base + os0];
+    }
+
+    for (uint ky = 0u; ky < 6u; ++ky) {
+        int sy = srcBase.y + (int)ky;
+        bool yOk = (sy >= 0 && sy < srcSz.y);
+        for (uint kx = 0u; kx < 6u; ++kx) {
+            int sx = srcBase.x + (int)kx;
+            if (!yOk || sx < 0 || sx >= srcSz.x) continue;
+
+            uint k = ky * 6u + kx;
+            float2 uv = (float2((float)sx, (float)sy) + 0.5f) * invSrc;
+            float3 c = gRgbIn.SampleLevel(gLinearClamp, uv, 0).rgb;
+            float16_t4 xv = float16_t4((float16_t)c.r, (float16_t)c.g, (float16_t)c.b, (float16_t)0.0h);
+
+            [unroll]
+            for (uint os = 0u; os < 6u; ++os) {
+                uint ocBase = os * 4u;
+                acc[os].x += dot(xv, gWeights[wStart + (ocBase + 0u) * 36u + k]);
+                acc[os].y += dot(xv, gWeights[wStart + (ocBase + 1u) * 36u + k]);
+                acc[os].z += dot(xv, gWeights[wStart + (ocBase + 2u) * 36u + k]);
+                acc[os].w += dot(xv, gWeights[wStart + (ocBase + 3u) * 36u + k]);
+            }
+        }
+    }
+
+    [unroll]
+    for (uint os2 = 0u; os2 < 6u; ++os2) {
+        gFeatOut[uint3(tid.xy, os2)] = LeakyRelu01(acc[os2]);
+    }
+}

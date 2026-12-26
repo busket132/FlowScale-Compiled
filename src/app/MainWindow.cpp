@@ -53,9 +53,9 @@ namespace lay {
     constexpr int TargetH  = 84;
     constexpr int OutputH  = 132;
 #if defined(FS_SURFACE_LIVE_AB)
-    constexpr int FgH      = 274;
+    constexpr int FgH      = 308;
 #else
-    constexpr int FgH      = 240;
+    constexpr int FgH      = 274;
 #endif
     constexpr int OverlayH = 150;
     constexpr int Gap      = 10;
@@ -419,6 +419,9 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (hit == HIT_SW_NEURAL_PERF) {
             ui_.neuralPerformance = !ui_.neuralPerformance;
             ApplySettingsLive();
+        } else if (hit == HIT_SW_MOTION_VERIFY) {
+            ui_.motionVerify = !ui_.motionVerify;
+            ApplySettingsLive();
 #if defined(FS_SURFACE_LIVE_AB)
         } else if (hit == HIT_SW_SURFACE_LIVE_AB) {
             if (!Engine::I().Running() && countdown_ == 0)
@@ -657,11 +660,13 @@ void MainWindow::Layout() {
                               mx + mw - Dp(lay::PanelPad),      p + Dp(142) + Dp(20) };
         geo_.swNeuralPerf = { mx + mw - Dp(lay::PanelPad) - sw, p + Dp(176),
                               mx + mw - Dp(lay::PanelPad),      p + Dp(176) + Dp(20) };
-        geo_.swDiagnostics = { mx + mw - Dp(lay::PanelPad) - sw, p + Dp(210),
-                               mx + mw - Dp(lay::PanelPad),      p + Dp(210) + Dp(20) };
+        geo_.swMotionVerify = { mx + mw - Dp(lay::PanelPad) - sw, p + Dp(210),
+                                mx + mw - Dp(lay::PanelPad),      p + Dp(210) + Dp(20) };
+        geo_.swDiagnostics = { mx + mw - Dp(lay::PanelPad) - sw, p + Dp(244),
+                               mx + mw - Dp(lay::PanelPad),      p + Dp(244) + Dp(20) };
 #if defined(FS_SURFACE_LIVE_AB)
-        geo_.swSurfaceLiveAb = { mx + mw - Dp(lay::PanelPad) - sw, p + Dp(244),
-                                 mx + mw - Dp(lay::PanelPad),      p + Dp(244) + Dp(20) };
+        geo_.swSurfaceLiveAb = { mx + mw - Dp(lay::PanelPad) - sw, p + Dp(278),
+                                 mx + mw - Dp(lay::PanelPad),      p + Dp(278) + Dp(20) };
 #endif
         y += Dp(lay::FgH + lay::Gap);
     }
@@ -875,13 +880,18 @@ void MainWindow::PaintMain() {
             ui_.neuralPerformance ? pal::Text : pal::Text2);
         DrawSwitch(geo_.swNeuralPerf, ui_.neuralPerformance, hover_ == HIT_SW_NEURAL_PERF);
 
-        Txt({ mx + Dp(lay::PanelPad), p + Dp(206), geo_.swDiagnostics.left - Dp(8), p + Dp(228) },
+        Txt({ mx + Dp(lay::PanelPad), p + Dp(206), geo_.swMotionVerify.left - Dp(8), p + Dp(228) },
+            L"MotionVerify (dual-scale inspector)", fLabel_,
+            ui_.motionVerify ? pal::Text : pal::Text2);
+        DrawSwitch(geo_.swMotionVerify, ui_.motionVerify, hover_ == HIT_SW_MOTION_VERIFY);
+
+        Txt({ mx + Dp(lay::PanelPad), p + Dp(240), geo_.swDiagnostics.left - Dp(8), p + Dp(262) },
             L"Save frame / flow diagnostics on stop", fLabel_,
             ui_.captureDiagnostics ? pal::Text : pal::Text2);
         DrawSwitch(geo_.swDiagnostics, ui_.captureDiagnostics, hover_ == HIT_SW_DIAGNOSTICS);
 #if defined(FS_SURFACE_LIVE_AB)
         const bool locked = running_ || countdown_ != 0;
-        Txt({ mx + Dp(lay::PanelPad), p + Dp(240), geo_.swSurfaceLiveAb.left - Dp(8), p + Dp(262) },
+        Txt({ mx + Dp(lay::PanelPad), p + Dp(274), geo_.swSurfaceLiveAb.left - Dp(8), p + Dp(296) },
             locked ? L"Live Surface A/B (locked until Stop)" : L"Live Surface A/B (Balanced x2)",
             fLabel_, locked ? pal::Text3 : surfaceLiveAb_ ? pal::Text : pal::Text2);
         DrawSwitch(geo_.swSurfaceLiveAb, surfaceLiveAb_, !locked && hover_ == HIT_SW_SURFACE_LIVE_AB);
@@ -911,6 +921,7 @@ int MainWindow::HitTest(int x, int y) const {
     if (InR(geo_.swDiagnostics, x, y)) return HIT_SW_DIAGNOSTICS;
     if (InR(geo_.swNeuralHlsl, x, y))  return HIT_SW_NEURAL_HLSL;
     if (InR(geo_.swNeuralPerf, x, y))  return HIT_SW_NEURAL_PERF;
+    if (InR(geo_.swMotionVerify, x, y)) return HIT_SW_MOTION_VERIFY;
 #if defined(FS_SURFACE_LIVE_AB)
     if (!running_ && countdown_ == 0 && InR(geo_.swSurfaceLiveAb, x, y))
         return HIT_SW_SURFACE_LIVE_AB;

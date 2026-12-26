@@ -29,7 +29,7 @@ private:
     struct Geo {
         RECT scaleBtn{}, plus{}, minus{};
         RECT slFlowScale{};                             // optical flow scale slider (25%-100%)
-        RECT swHud{}, swDiagnostics{}, swNeuralHlsl{}, swNeuralPerf{}; // switch rects
+        RECT swHud{}, swDiagnostics{}, swNeuralHlsl{}, swNeuralPerf{}, swMotionVerify{}; // switch rects
 #if defined(FS_SURFACE_LIVE_AB)
         RECT swSurfaceLiveAb{};
 #endif
@@ -40,7 +40,7 @@ private:
     enum {
         HIT_NONE = 0, HIT_SCALE, HIT_PLUS, HIT_MINUS,
         HIT_SL_FLOW_SCALE,
-        HIT_SW_HUD, HIT_SW_DIAGNOSTICS, HIT_SW_NEURAL_HLSL, HIT_SW_NEURAL_PERF,
+        HIT_SW_HUD, HIT_SW_DIAGNOSTICS, HIT_SW_NEURAL_HLSL, HIT_SW_NEURAL_PERF, HIT_SW_MOTION_VERIFY,
 #if defined(FS_SURFACE_LIVE_AB)
         HIT_SW_SURFACE_LIVE_AB,
 #endif

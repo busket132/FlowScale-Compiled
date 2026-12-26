@@ -2461,12 +2461,16 @@ void FrameGen::SetNeuralHlsl(bool enable) {
     }
 }
 
-void FrameGen::SetNeuralConfig(float flowScale, bool performanceMode) {
+void FrameGen::SetNeuralConfig(float flowScale, bool performanceMode, bool motionVerify) {
     const float clamped = std::clamp(flowScale, 0.25f, 1.0f);
     const bool scaleChanged = std::fabs(clamped - neuralFlowScale_) > 0.01f;
     const bool perfChanged = (performanceMode != neuralPerformance_);
     neuralFlowScale_ = clamped;
     neuralPerformance_ = performanceMode;
+    motionVerify_ = motionVerify;
+    if (ifrNet_.IsReady()) {
+        ifrNet_.SetMotionVerify(motionVerify_);
+    }
     if (scaleChanged && ifrNet_.IsReady() && dev_) {
         if (!ifrNet_.Resize(w_, h_, neuralFlowScale_)) {
             LOGW("FrameGen: IfrNetD3D12::Resize failed for flowScale=%.2f; resetting history", neuralFlowScale_);
@@ -2709,7 +2713,7 @@ bool FrameGen::InitNeuralHlsl() {
         return false;
     }
     const uint32_t version   = hdr[0];
-    if (version == 7 || version == 8 || version == 9 || version == 10 || version == 11) {
+    if (version == 7 || version == 8 || version == 9 || version == 10 || version == 11 || version == 12 || version == 13) {
         ifs.close();
         std::filesystem::path csoDir = std::filesystem::path("shaders") / "d3d12";
         if (exePath[0] != 0) {
@@ -2718,12 +2722,15 @@ bool FrameGen::InitNeuralHlsl() {
         const bool ok = ifrNet_.Init(dev_->Dev(), dev_->Ctx(), dev_->Adapter(),
                                      w_, h_, neuralFlowScale_,
                                      foundPath.wstring(), csoDir.wstring());
-        const char* archName = (version == 11) ? "FlowFastNet v4.6 Temporal"
+        const char* archName = (version == 13) ? "MotionVerify V1.3.2"
+                             : (version == 12) ? "FlowFastNet v5"
+                             : (version == 11) ? "FlowFastNet v4.6 Temporal"
                              : (version == 10) ? "FlowFastNet v4.5"
                              : (version == 9)  ? "FlowFastNet"
                              : (version == 8)  ? "FlowIFRNetLite"
                                                : "FlowIFRNet";
         if (ok) {
+            ifrNet_.SetMotionVerify(motionVerify_);
             neuralHlslReady_ = true;
             neuralHlslVersion_ = version;
             LOGI("Neural D3D12 %s (FSNW v%u) active from %s",
