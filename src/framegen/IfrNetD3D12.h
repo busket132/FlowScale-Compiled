@@ -62,7 +62,8 @@ public:
               uint32_t outH,
               float flowScale,
               const std::wstring& weightsPath,
-              const std::wstring& csoDir);
+              const std::wstring& csoDir,
+              unsigned scheduleMode = 4u);
 
     void Shutdown();
     bool IsReady() const { return ready_; }

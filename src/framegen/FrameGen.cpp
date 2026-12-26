@@ -2717,7 +2717,7 @@ bool FrameGen::InitNeuralHlsl() {
         }
         const bool ok = ifrNet_.Init(dev_->Dev(), dev_->Ctx(), dev_->Adapter(),
                                      w_, h_, neuralFlowScale_,
-                                     foundPath.wstring(), csoDir.wstring());
+                                     foundPath.wstring(), csoDir.wstring(), gpuSchedMode_);
         const char* archName = (version == 12 || version == 13) ? "FlowFastNet v5 (XeOpt)"
                              : (version == 11) ? "FlowFastNet v4.6 Temporal"
                              : (version == 10) ? "FlowFastNet v4.5"

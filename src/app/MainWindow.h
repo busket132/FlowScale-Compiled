@@ -93,7 +93,7 @@ private:
 
     static constexpr wchar_t kClass[] = L"FlowScaleMainWnd";
     // Logical (96 dpi) design size of the client area.
-    static constexpr int kClientW = 760, kClientH = 820, kSidebarW = 224;
+    static constexpr int kClientW = 760, kClientH = 860, kSidebarW = 224;
 
     // ---- window / DPI ----
     HWND     hwnd_ = nullptr;
@@ -103,7 +103,7 @@ private:
     float Dpf(float v) const { return v * float(dpi_) / 96.f; }
 
     // ---- native controls ----
-    enum { IDC_GPU = 101, IDC_FGMODE, IDC_FPS_CAP, IDC_PRESENT_MODE, IDC_PACING, IDC_OVERLAY_MODE, IDC_PRESET_NAME };
+    enum { IDC_GPU = 101, IDC_FGMODE, IDC_FPS_CAP, IDC_PRESENT_MODE, IDC_PACING, IDC_OVERLAY_MODE, IDC_GPU_SCHED, IDC_PRESET_NAME };
     std::optional<TargetWindow> activeTarget_;
     std::vector<GpuAdapterInfo> gpuAdapters_;
     ProfileStore profiles_;

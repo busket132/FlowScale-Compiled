@@ -879,6 +879,18 @@ static void TestResponsiveClock() {
     CHECK(!clock.Schedule(end,t,t+0.119,0.020,165,0,0.120).recovered);
     clock.Reset();
     CHECK(Near(clock.Schedule(0.0285,0.025,0.031,0.025,165,0,0.120).end,0.0535));
+    // Deferred single-GPU rebase must reserve gpuLeadSec for the intermediate frame
+    // instead of hardcoding 1 ms (negative control: 0.001 s leaves only 1 ms lead).
+    {
+        ResponsiveClock cLead, cNoLead;
+        const auto pLead   = cLead.Schedule(0.000, 0.024, 0.030, 0.024, 165, 0, 0.120, false, 0.010);
+        const auto pNoLead = cNoLead.Schedule(0.000, 0.024, 0.030, 0.024, 165, 0, 0.120, false, 0.001);
+        const double midLead   = 0.5 * (pLead.start + pLead.end);
+        const double midNoLead = 0.5 * (pNoLead.start + pNoLead.end);
+        CHECK(pLead.recovered && midLead >= 0.030 + 0.0099);
+        CHECK(pLead.end >= 0.030 + 0.010 + 0.0119);
+        CHECK(midNoLead < 0.030 + 0.002); // negative control
+    }
     end = 0.0535;
     for (int i=1; i<=1000; ++i) {
         double capture = 0.025+i*0.010;

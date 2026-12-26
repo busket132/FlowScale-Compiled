@@ -25,6 +25,7 @@ struct Settings {
     bool       neuralHlsl = true;           // use native HLSL neural interpolation (FlowMaskLite)
     float      flowScale = 0.75f;           // 0.25..1.00: neural flow grid scale (like lsfg-vk)
     bool       neuralPerformance = false;   // skip heaviest 1/2-res block for higher FPS
+    int        gpuSchedulingMode = 4;       // 4=Compute+Deferred, 3=Direct+Deferred, 2=Compute+Sync, 1=Direct+Sync
 #if defined(FS_SURFACE_LIVE_AB)
     bool       surfaceLiveAb = false;  // session-only UI choice; never saved in a preset
 #endif
@@ -51,6 +52,7 @@ struct Settings {
     static const wchar_t* FgQualityName(FgQuality q);
     static const wchar_t* PacingPresetName(PacingPreset p);
     static const wchar_t* OverlayModeName(OverlayMode m);
+    static const wchar_t* GpuSchedName(int mode);
 };
 
 } // namespace fs

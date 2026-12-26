@@ -22,6 +22,7 @@ std::string Settings::ToJson() const {
     j["predictive"]   = predictive;
     j["generatedOnlyOutput"] = generatedOnlyOutput;
     j["captureDiagnostics"] = captureDiagnostics;
+    j["gpuSchedulingMode"] = gpuSchedulingMode;
     j["neuralHlsl"] = neuralHlsl;
     j["flowScale"] = flowScale;
     j["neuralPerformance"] = neuralPerformance;
@@ -68,6 +69,8 @@ void Settings::FromJson(const std::string& text) {
         generatedOnlyOutput = v.get<bool>();
     if (auto v = get("captureDiagnostics"); v.is_boolean())
         captureDiagnostics = v.get<bool>();
+    if (auto v = get("gpuSchedulingMode"); v.is_number_integer())
+        gpuSchedulingMode = std::clamp(v.get<int>(), 1, 4);
     if (auto v = get("neuralHlsl"); v.is_boolean())
         neuralHlsl = v.get<bool>();
     if (auto v = get("flowScale"); v.is_number())
@@ -89,5 +92,13 @@ const wchar_t* Settings::FgModeName(FgMode m)       { return kFgNames[static_cas
 const wchar_t* Settings::FgQualityName(FgQuality q) { return kQualNames[static_cast<int>(q)]; }
 const wchar_t* Settings::PacingPresetName(PacingPreset p) { return kPacingNames[static_cast<int>(p)]; }
 const wchar_t* Settings::OverlayModeName(OverlayMode m) { return kOverlayNames[static_cast<int>(m)]; }
+const wchar_t* Settings::GpuSchedName(int mode) {
+    switch (mode) {
+        case 1:  return L"Direct + Sync (v1)";
+        case 2:  return L"Compute + Sync (v2)";
+        case 3:  return L"Direct + Deferred (v3, single-GPU alt)";
+        default: return L"Compute + Deferred (v4, recommended)";
+    }
+}
 
 } // namespace fs

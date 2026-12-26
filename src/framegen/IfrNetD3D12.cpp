@@ -234,7 +234,8 @@ bool IfrNetD3D12::Init(ID3D11Device* d3d11Dev,
                        uint32_t outH,
                        float flowScale,
                        const std::wstring& weightsPath,
-                       const std::wstring& csoDir) {
+                       const std::wstring& csoDir,
+                       unsigned scheduleMode) {
     Shutdown();
     if (!d3d11Dev || !d3d11Ctx || !adapter || outW == 0 || outH == 0) return false;
     d11Dev_ = d3d11Dev;
@@ -255,12 +256,7 @@ bool IfrNetD3D12::Init(ID3D11Device* d3d11Dev,
         return false;
     }
 
-    schedule_ = gpu::DefaultMode;
-    wchar_t mode[8]{};
-    const DWORD len = GetEnvironmentVariableW(L"FLOWSCALE_GPU_SCHED", mode, 8);
-    if (len == 1 && mode[0] >= L'0' && mode[0] <= L'4')
-        schedule_ = static_cast<unsigned>(mode[0] - L'0');
-    else if (len) LOGW("Ignoring invalid FLOWSCALE_GPU_SCHED (expected 0..4)");
+    schedule_ = std::min(scheduleMode, 4u);
     const unsigned requestedSchedule = schedule_;
     // 2. Command queue, allocator, list
     D3D12_COMMAND_QUEUE_DESC qd{};
@@ -554,6 +550,9 @@ bool IfrNetD3D12::CanSubmitPair(unsigned submissions) const {
     if (!ready_ || !schedule_ || !IsXeOptCompatible() || submissions > ringSize_) return true;
     const auto done = d12Fence_->GetCompletedValue();
     if (done == UINT64_MAX) throw std::runtime_error("D3D12 device removed during admission");
+    // In deferred mode never pile a 2nd neural pair onto D3D12 while the previous pair
+    // is still running (even if DiscardOutput cleared pendingDst_ after a late drop).
+    if (gpu::Deferred(schedule_) && lastD12Fence_ > 0 && done < lastD12Fence_) return false;
     return gpu::Available(ring_, ringSize_, ringIdx_, submissions, done);
 }
 

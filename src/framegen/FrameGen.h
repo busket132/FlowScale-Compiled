@@ -128,6 +128,7 @@ public:
     void SetMode(Mode mode) { mode_ = mode; }
     void SetNeuralHlsl(bool enable);
     void SetNeuralConfig(float flowScale, bool performanceMode);
+    void SetGpuSchedulingMode(unsigned mode) { gpuSchedMode_ = std::clamp(mode, 1u, 4u); }
     Mode GetMode() const { return mode_; }
 
     // Non-blocking D3D11 timestamp measurements (EMA, milliseconds).
@@ -353,6 +354,7 @@ private:
     // Additional optimization flags
     bool  aggressivePerformance_ = false;  // RTX 3070 laptop mode
     int   maxSearchSamples_ = 0;  // 0 = unlimited, >0 = cap for mobile
+    unsigned gpuSchedMode_ = 4u;
     IfrNetD3D12 ifrNet_;
 };
 

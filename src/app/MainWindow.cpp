@@ -53,9 +53,9 @@ namespace lay {
     constexpr int TargetH  = 84;
     constexpr int OutputH  = 132;
 #if defined(FS_SURFACE_LIVE_AB)
-    constexpr int FgH      = 274;
+    constexpr int FgH      = 312;
 #else
-    constexpr int FgH      = 240;
+    constexpr int FgH      = 278;
 #endif
     constexpr int OverlayH = 150;
     constexpr int Gap      = 10;
@@ -242,7 +242,7 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
         // Existing native controls keep the old HFONT until explicitly updated.
         const int controlIds[] = { IDC_GPU, IDC_FGMODE, IDC_FPS_CAP, IDC_PRESENT_MODE,
-                                   IDC_PACING, IDC_OVERLAY_MODE, IDC_PRESET_NAME };
+                                   IDC_PACING, IDC_OVERLAY_MODE, IDC_GPU_SCHED, IDC_PRESET_NAME };
         for (int id : controlIds) {
             if (HWND control = GetDlgItem(h, id))
                 SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(gfont_), TRUE);
@@ -343,7 +343,8 @@ LRESULT MainWindow::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             InvalidateRect(hwnd_, nullptr, FALSE);
         } else if (code == CBN_SELCHANGE &&
                    (id == IDC_FGMODE || id == IDC_PACING ||
-                    id == IDC_OVERLAY_MODE || id == IDC_PRESENT_MODE)) {
+                    id == IDC_OVERLAY_MODE || id == IDC_PRESENT_MODE ||
+                    id == IDC_GPU_SCHED)) {
             if (id == IDC_FGMODE) {
                 int selected = ComboBox_GetCurSel(GetDlgItem(hwnd_,IDC_FGMODE));
                 if (selected >= 0) ui_.fgMode = FgMode(selected);
@@ -659,9 +660,11 @@ void MainWindow::Layout() {
                               mx + mw - Dp(lay::PanelPad),      p + Dp(176) + Dp(20) };
         geo_.swDiagnostics = { mx + mw - Dp(lay::PanelPad) - sw, p + Dp(210),
                                mx + mw - Dp(lay::PanelPad),      p + Dp(210) + Dp(20) };
+        MoveChild(IDC_GPU_SCHED, mx + Dp(lay::PanelPad) + Dp(122), p + Dp(240),
+                  mw - 2 * Dp(lay::PanelPad) - Dp(122), Dp(26));
 #if defined(FS_SURFACE_LIVE_AB)
-        geo_.swSurfaceLiveAb = { mx + mw - Dp(lay::PanelPad) - sw, p + Dp(244),
-                                 mx + mw - Dp(lay::PanelPad),      p + Dp(244) + Dp(20) };
+        geo_.swSurfaceLiveAb = { mx + mw - Dp(lay::PanelPad) - sw, p + Dp(278),
+                                 mx + mw - Dp(lay::PanelPad),      p + Dp(278) + Dp(20) };
 #endif
         y += Dp(lay::FgH + lay::Gap);
     }
@@ -719,6 +722,7 @@ void MainWindow::BuildChildren() {
     mk(L"COMBOBOX", combo, IDC_FGMODE);
     mk(L"COMBOBOX", combo, IDC_PACING);
     mk(L"COMBOBOX", combo, IDC_OVERLAY_MODE);
+    mk(L"COMBOBOX", combo, IDC_GPU_SCHED);
     mk(L"EDIT", DWORD(WS_BORDER) | DWORD(ES_CENTER) | DWORD(ES_NUMBER), IDC_FPS_CAP);
     SetDlgItemTextW(hwnd_, IDC_FPS_CAP, L"0");
 
@@ -728,6 +732,9 @@ void MainWindow::BuildChildren() {
         ComboBox_AddString(GetDlgItem(hwnd_, IDC_PACING), Settings::PacingPresetName(PacingPreset(p)));
     for (int m = 0; m <= 1; ++m)
         ComboBox_AddString(GetDlgItem(hwnd_, IDC_OVERLAY_MODE), Settings::OverlayModeName(OverlayMode(m)));
+    // Order: index 0=mode 4 (recommended), 1=mode 3 (single-GPU alt), 2=mode 2, 3=mode 1
+    for (int mode : {4, 3, 2, 1})
+        ComboBox_AddString(GetDlgItem(hwnd_, IDC_GPU_SCHED), Settings::GpuSchedName(mode));
     ComboBox_AddString(GetDlgItem(hwnd_, IDC_PRESENT_MODE), L"VSync (wait for vertical refresh)");
     ComboBox_AddString(GetDlgItem(hwnd_, IDC_PRESENT_MODE), L"Adaptive VRR (immediate + tearing)");
     ComboBox_AddString(GetDlgItem(hwnd_, IDC_PRESENT_MODE), L"Default (no VSync, no tearing)");
@@ -879,9 +886,10 @@ void MainWindow::PaintMain() {
             L"Save frame / flow diagnostics on stop", fLabel_,
             ui_.captureDiagnostics ? pal::Text : pal::Text2);
         DrawSwitch(geo_.swDiagnostics, ui_.captureDiagnostics, hover_ == HIT_SW_DIAGNOSTICS);
+        caption(mx + Dp(lay::PanelPad), p + Dp(245), Dp(116), L"GPU queue (test)");
 #if defined(FS_SURFACE_LIVE_AB)
         const bool locked = running_ || countdown_ != 0;
-        Txt({ mx + Dp(lay::PanelPad), p + Dp(240), geo_.swSurfaceLiveAb.left - Dp(8), p + Dp(262) },
+        Txt({ mx + Dp(lay::PanelPad), p + Dp(274), geo_.swSurfaceLiveAb.left - Dp(8), p + Dp(296) },
             locked ? L"Live Surface A/B (locked until Stop)" : L"Live Surface A/B (Balanced x2)",
             fLabel_, locked ? pal::Text3 : surfaceLiveAb_ ? pal::Text : pal::Text2);
         DrawSwitch(geo_.swSurfaceLiveAb, surfaceLiveAb_, !locked && hover_ == HIT_SW_SURFACE_LIVE_AB);
@@ -959,6 +967,8 @@ void MainWindow::SyncComboSelections() {
     ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_FGMODE), int(ui_.fgMode));
     ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_PACING), int(ui_.pacingPreset));
     ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_OVERLAY_MODE), int(ui_.overlayMode));
+    const int schedIdx = std::clamp(4 - std::clamp(ui_.gpuSchedulingMode, 1, 4), 0, 3);
+    ComboBox_SetCurSel(GetDlgItem(hwnd_, IDC_GPU_SCHED), schedIdx);
     SetDlgItemInt(hwnd_, IDC_FPS_CAP, UINT(std::max(0, ui_.fpsCap)), FALSE);
 }
 
@@ -971,12 +981,14 @@ void MainWindow::CollectSettings(Settings& s) const {
     const int m = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_FGMODE));
     const int pacing = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_PACING));
     const int overlay = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_OVERLAY_MODE));
+    const int schedSel = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_GPU_SCHED));
     const int pm = ComboBox_GetCurSel(GetDlgItem(hwnd_, IDC_PRESENT_MODE));
     s.gpuAdapterLuid = (gpu > 0 && static_cast<size_t>(gpu - 1) < gpuAdapters_.size())
         ? gpuAdapters_[static_cast<size_t>(gpu - 1)].luid : 0;
     if (m >= 0) s.fgMode = FgMode(m);
     if (pacing >= 0) s.pacingPreset = static_cast<PacingPreset>(std::clamp(pacing, 0, 2));
     if (overlay >= 0) s.overlayMode = static_cast<OverlayMode>(std::clamp(overlay, 0, 1));
+    if (schedSel >= 0) s.gpuSchedulingMode = std::clamp(4 - schedSel, 1, 4);
     if (pm >= 0) s.presentMode = static_cast<PresentMode>(std::clamp(pm, 0, 2));
     s.fpsCap = int(GetDlgItemInt(hwnd_, IDC_FPS_CAP, nullptr, FALSE));
     s.targetHwnd = nullptr;
@@ -1275,6 +1287,7 @@ void MainWindow::StopEngine() {
 void MainWindow::UpdateStatus() {
     running_ = Engine::I().Running();
     if (HWND gpu = GetDlgItem(hwnd_, IDC_GPU)) EnableWindow(gpu, running_ ? FALSE : TRUE);
+    if (HWND gs = GetDlgItem(hwnd_, IDC_GPU_SCHED)) EnableWindow(gs, running_ ? FALSE : TRUE);
     if (countdown_ > 0) {
         statusText_ = L"Starting in " + std::to_wstring(countdown_)
                     + L" \x2014 switch to the app to capture (click SCALE to cancel)";

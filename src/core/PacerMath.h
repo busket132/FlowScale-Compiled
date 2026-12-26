@@ -117,7 +117,7 @@ public:
 
     Plan Schedule(double original, double captured, double ready, double dt,
                   double hz, size_t depth, double maxDelay,
-                  bool guardCadence = false) {
+                  bool guardCadence = false, double gpuLeadSec = 0.001) {
         // A single capture stall must not set the pace for the next six pairs.
         const size_t last = (cursor_ + intervals_.size() - 1) % intervals_.size();
         const double ceiling = count_ ? std::max(0.032, 1.3 * intervals_[last]) : dt;
@@ -131,8 +131,9 @@ public:
         // Time already spent getting the frame is not additional buffering.
         processing_ += 0.12*(std::clamp(ready-captured,0.0,0.016)-processing_);
         const double refresh = 1.0/std::clamp(hz,10.0,1000.0);
+        const double lead = std::clamp(gpuLeadSec,0.001,0.015);
         const double margin = std::clamp(0.45*interval,0.005,0.010);
-        const double target = std::min(maxDelay,0.5*interval+processing_+margin);
+        const double target = std::min(maxDelay,0.5*interval+processing_+std::max(margin,lead));
         const double error = captured+target-(original+interval);
         double span = interval + std::clamp(0.18*error,-0.2*interval,0.2*interval);
         // Only absorb brief bursts. At sustained overload never accumulate
@@ -150,11 +151,11 @@ public:
         }
 
         double start = original;
-        if (depth==0 && original+0.5*span < ready &&
-            ready+0.001+0.5*interval <= captured+maxDelay) {
+        if (depth==0 && original+0.5*span < ready + lead - 0.001 &&
+            ready+lead+0.5*interval <= captured+maxDelay) {
             // Rebasing already corrects phase. Do not stretch the pair again.
             span = std::min(span,interval);
-            start = ready+0.001-0.5*span;
+            start = ready+lead-0.5*span;
         }
         return {start,start+span,start>original,cadenceLimited};
     }

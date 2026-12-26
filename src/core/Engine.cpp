@@ -223,6 +223,7 @@ bool Engine::EnsureFrameGen(const Settings& s) {
         }
         frameGen_.ApplySettings(s.fgQuality, s.artifactSuppression, s.gridDensity);
         frameGen_.SetNeuralConfig(s.flowScale, s.neuralPerformance);
+        frameGen_.SetGpuSchedulingMode(static_cast<unsigned>(std::clamp(s.gpuSchedulingMode, 1, 4)));
         frameGen_.SetNeuralHlsl(s.neuralHlsl);
         return true;
     } catch (const std::exception& e) {
@@ -1025,8 +1026,13 @@ void Engine::PresentLoop(std::stop_token st) {
                     const bool guard = responsiveX2 && !effectiveVSync && !generatedOnlyOutput &&
                         s.fgQuality == FgQuality::Balanced;
                     if (s.pacingPreset == PacingPreset::Responsive && !adaptive && outputFactor == 2) {
+                        const bool deferredActive = (s.gpuSchedulingMode == 3 || s.gpuSchedulingMode == 4);
+                        const double flowMs = frameGen_.FlowGpuMs();
+                        const double gpuLead = (deferredActive && flowMs > 0.0)
+                            ? std::clamp(flowMs / 1000.0 + 0.0015, 0.002, 0.015)
+                            : 0.001;
                         auto plan = responsiveClock.Schedule(originalStart, captureTime, readyAt,
-                            delta, refresh, output.size(), kMaxPlayoutDelay, guard);
+                            delta, refresh, output.size(), kMaxPlayoutDelay, guard, gpuLead);
                         cadenceLimited = plan.cadenceLimited;
                         guardedPairs += guard;
                         cadenceLimitedPairs += cadenceLimited;
