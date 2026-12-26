@@ -23,7 +23,8 @@ groupshared float4 gsSum[3][64];
 [numthreads(64, 1, 1)]
 void CS_FrameRouter(uint gtid : SV_GroupIndex) {
     const bool isV8 = (gArchId == 8u);
-    const uint slices32 = isV8 ? 10u : 12u;
+    const bool isV12 = (gArchId == 12u);
+    const uint slices32 = (isV8 || isV12) ? 10u : 12u;
     const uint featVec4 = slices32 * 3u; // 30 (120ch) for v8, 36 (144ch) for v7
     const uint totalPixels = max(1u, gSize32.x * gSize32.y);
 
@@ -132,7 +133,8 @@ void CS_FrameRouter(uint gtid : SV_GroupIndex) {
 [numthreads(64, 1, 1)]
 void CS_BlendCondConvWeights(uint3 tid : SV_DispatchThreadID) {
     const bool isV8 = (gArchId == 8u);
-    const uint totalVec4 = isV8 ? MOE8_TOTAL_VEC4 : MOE_TOTAL_VEC4;
+    const bool isV12 = (gArchId == 12u);
+    const uint totalVec4 = isV12 ? MOE12_TOTAL_VEC4 : (isV8 ? MOE8_TOTAL_VEC4 : MOE_TOTAL_VEC4);
     uint idx = tid.x;
     if (idx >= totalVec4) return;
 
